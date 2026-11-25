@@ -15,7 +15,7 @@ from app import models
 from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
-from app.routers import auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, rtdn
+from app.routers import auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
 
 
 logger = logging.getLogger("app.lifecycle")
@@ -92,6 +92,7 @@ api.include_router(chat.router)
 api.include_router(social.router)
 api.include_router(transactions.router)
 api.include_router(calls.router)
+api.include_router(realtime_calls.router)
 api.include_router(rtdn.router)
 
 app = RequestLoggingMiddleware(api)

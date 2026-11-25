@@ -107,3 +107,11 @@ python -m pytest -q tests
 ```bash
 deactivate
 ```
+
+## LiveKit 1:1 video calls (foreground pilot)
+
+- Set `LIVEKIT_URL` (`wss://…`), `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` on the API service. The client must not receive the secret. Without these variables, the new routes return `503`; legacy call routes are unchanged.
+- Run the API and its existing `/api/ws/connect` endpoint in **one worker on one instance** for this pilot. Call membership, ringing timers, and connection leases are in memory, just like the WebSocket connection registry. Do not scale horizontally before moving call state and WS fan-out to shared infrastructure. A process restart ends in-flight sessions rather than restoring them.
+- `POST /api/call/realtime` creates a ringing call for `peer_id` after verifying the peer and checking blocks. `ws_event_realtime_call` notifies both clients of state changes and never carries LiveKit credentials.
+- `POST /api/call/realtime/{call_id}` accepts `status`, `accept`, `join`, or `end` as its `action`. Both routes use the existing Authorization header plus `X-ChatStar-Call-Client`, a per-app-session UUID. Only the originating client and the callee client that accepts can receive a room-scoped token, and they can do so only after acceptance. Ringing expires in 30 seconds. Clients refresh accepted call leases through `status`; without a heartbeat for 40 seconds, the call ends.
+- No charging, legacy call records, system push, or background ringing in this pilot.
