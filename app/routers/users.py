@@ -9,11 +9,13 @@ from sqlalchemy import desc, asc, func, select, delete
 import logging
 import random
 import datetime
+from time import time
 from typing import Literal, Optional
 
 from app.database import get_db, get_db_readonly
 from app.logging_config import log_event
-from app.online_status import get_online_status
+from app.online_status import LIVE
+from app.presence import get_user_online_statuses
 from app.models import Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
@@ -24,12 +26,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["users"])
 
 @router.get("/user/info")
-async def get_user_info(user: User = Depends(current_user_readonly)):
+async def get_user_info(user: User = Depends(current_user_readonly),
+                        db: AsyncSession = Depends(get_db_readonly, scope="function")):
     """Get current user information."""
-    return {"code": 200, "data": user.to_dict()}
+    statuses = await get_user_online_statuses(db, [user])
+    return {"code": 200, "data": user.to_dict() | {
+        "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
+    }}
 
 @router.post("/user/updateInfo")
-async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(current_user)):
+async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(current_user),
+                           db: AsyncSession = Depends(get_db, scope="function")):
     """Update current user information."""
     if data.avatar:
         user.avatar = data.avatar
@@ -37,7 +44,12 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         user.nickname = data.nickname
     if data.birthday:
         user.birthday = data.birthday
-    return {"code": 200, "data": user.to_dict()}
+    if data.do_not_disturb is not None:
+        user.do_not_disturb_until = int(time()) + 86400 if data.do_not_disturb else 0
+    statuses = await get_user_online_statuses(db, [user])
+    return {"code": 200, "data": user.to_dict() | {
+        "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
+    }}
 
 @router.get("/user/uploadUrl")
 async def get_upload_url(user: User = Depends(current_user_readonly), suffix: str = "png"):
@@ -189,6 +201,9 @@ async def get_users(
     media_map: dict[int, list] = {}
     for media in media_result.scalars().all():
         media_map.setdefault(media.user_id, []).append(media)
+    statuses = await get_user_online_statuses(db, anchors, live_media_user_ids={
+        uid for uid, media in media_map.items() if any(m.is_video and m.video_type != 0 for m in media)
+    })
 
     items = []
     random.shuffle(anchors)
@@ -198,24 +213,17 @@ async def get_users(
         anchor_dict["is_new"] = anchor.created_time is not None and anchor.created_time > int((datetime.datetime.now() - datetime.timedelta(days=90)).timestamp())
 
         media_list = []
-        live_list = []
         for m in media_map.get(anchor.user_id, []):
-            if m.is_video and m.video_type != 0:
-                live_list.append(m.to_dict())
-            else:
+            if not (m.is_video and m.video_type != 0):
                 media_list.append(m.to_dict())
-        is_live_status = bool(live_list) and (anchor.fans_count or 0) % 2 == 0
         anchor_dict["media_list"] = media_list
 
-        anchor_dict["online_status"] = get_online_status(
-            has_live_media=bool(live_list),
-            fans_count=anchor.fans_count,
-        )
+        anchor_dict["online_status"] = statuses[anchor.user_id]
 
         anchor_dict["is_followed"] = anchor.user_id in followed_ids
         anchor_dict["is_liked"] = anchor.user_id in liked_ids
         if is_live:
-            if is_live_status:
+            if anchor_dict["online_status"] == LIVE:
                 items.append(anchor_dict)
         else:
             items.append(anchor_dict)
@@ -309,10 +317,8 @@ async def get_user_detail(
     anchor_dict["is_followed"] = user.user_id in followed_ids
     anchor_dict["is_liked"] = user.user_id in liked_ids
 
-    anchor_dict["online_status"] = get_online_status(
-        has_live_media=bool(live_list),
-        fans_count=user.fans_count,
-    )
+    statuses = await get_user_online_statuses(db, [user], live_media_user_ids={user.user_id} if live_list else set())
+    anchor_dict["online_status"] = statuses[user.user_id]
 
     return {"code": 200, "data": anchor_dict}
 

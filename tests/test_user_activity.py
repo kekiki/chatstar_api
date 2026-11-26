@@ -24,7 +24,7 @@ def activity_api(tmp_path, monkeypatch):
 
     from app import activity, database
     from app.models import AppList, User
-    from app.routers import auth, chat, tasks, users
+    from app.routers import auth, calls, chat, social, tasks, users
     from app.security import create_token
 
     path = tmp_path / "activity.sqlite"
@@ -50,28 +50,28 @@ def activity_api(tmp_path, monkeypatch):
             async with sessions.begin() as db:
                 db.add_all([
                     AppList(package_name="com.example.activity"),
-                    User(user_id=42, is_anchor=False, is_reward_received=True),
-                    User(user_id=43, is_anchor=True, is_reward_received=True),
+                    User(user_id=42, is_anchor=False, is_reward_received=True, login_session_id="fixture"),
+                    User(user_id=43, is_anchor=True, is_reward_received=True, login_session_id="fixture"),
                 ])
             yield
         finally:
             await engine.dispose()
 
     def query(sql, params=()):
-        with closing(sqlite3.connect(path)) as conn:
+        with closing(sqlite3.connect(path)) as conn, conn:
             return conn.execute(sql, params).fetchall()
 
     def rows():
         return query("SELECT stat_date, user_id FROM daily_user_activity ORDER BY stat_date, user_id")
 
     def token(user_id):
-        return create_token({"sub": str(user_id)})
+        return create_token({"sub": str(user_id), "sid": "fixture"})
 
     app = FastAPI(lifespan=lifespan)
-    for router in (auth, chat, tasks, users):
+    for router in (auth, calls, chat, social, tasks, users):
         app.include_router(router.router)
     with TestClient(app) as client:
-        yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows,
+        yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
                               token=token, headers={"Authorization": f"Bearer {token(42)}"})
 
 
@@ -113,6 +113,142 @@ def test_new_guest_login_records_activity_with_one_connection(activity_api):
     assert response.status_code == 200
     user_id = response.json()["data"]["user"]["user_id"]
     assert api.rows() == [("2026-01-01", user_id)]
+
+
+def _login_headers(device_id):
+    return {"device-id": device_id, "package-name": "com.example.activity",
+            "cf-connecting-ip": "2001:db8::42", "user-agent": "ChatStar,1.0"}
+
+
+@pytest.mark.parametrize("method", ["Guest", "Google", "Password"])
+def test_latest_login_revokes_previous_http_and_websocket_session(activity_api, method):
+    from app.security import get_hash
+    from app.ws_manager import WS_SESSION_REPLACED, ws_manager
+
+    api = activity_api
+    api.query("UPDATE app_users SET device_id = ?, google_id = ?, password = ? WHERE user_id = 42",
+              ("registered-device", "google-42", get_hash("correct-password")))
+    body = {
+        "Guest": None,
+        "Google": {"user_id": "google-42", "nickname": "Test", "avatar": "",
+                   "email": "test@example.com", "access_token": "fixture"},
+        "Password": {"user_id": 42, "password": "correct-password"},
+    }[method]
+    # Guests only log into the original account using its registration device ID.
+    device = "registered-device" if method == "Guest" else "new-device"
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as old:
+        old.send_json({"action": "ping"})
+        assert old.receive_json()["event"] == "error"
+        if method == "Password":
+            denied = api.client.post("/api/auth/loginPassword", headers=_login_headers(device),
+                                     json=body | {"password": "wrong"})
+            assert denied.status_code == 401
+            assert api.client.get("/api/user/info", headers=api.headers).status_code == 200
+
+        response = api.client.post(f"/api/auth/login{method}", headers=_login_headers(device), json=body)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["user"]["user_id"] == 42
+        token = data["accessToken"]
+        assert token != api.token(42)
+        assert "login_session_id" not in data["user"]
+        assert not ws_manager.is_online(42)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            old.receive_json()
+        assert closed.value.code == WS_SESSION_REPLACED
+
+    assert api.client.get("/api/user/info", headers=api.headers).status_code == 401
+    assert api.client.post("/api/user/updateInfo", headers=api.headers,
+                           json={"nickname": "not applied"}).status_code == 401
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as stale:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            stale.receive_json()
+        assert closed.value.code == WS_SESSION_REPLACED
+    assert api.client.get("/api/user/info", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    with api.client.websocket_connect(f"/api/ws/connect?token={token}") as current:
+        current.send_json({"action": "ping"})
+        assert current.receive_json()["event"] == "error"
+    assert api.query("SELECT device_id FROM app_users WHERE user_id = 42") == [("registered-device",)]
+
+
+@pytest.mark.parametrize("check", ["poll", "send"])
+def test_socket_on_another_worker_cannot_receive_replaced_session_events(activity_api, monkeypatch, check):
+    from app.routers import chat
+    from app.ws_manager import WS_SESSION_REPLACED, WSManager
+
+    api = activity_api
+    remote_sockets = WSManager()
+    monkeypatch.setattr(chat, "ws_manager", remote_sockets)
+    api.query("UPDATE app_users SET device_id = 'same-device' WHERE user_id = 42")
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as old:
+        old.send_json({"action": "ping"})
+        assert old.receive_json()["event"] == "error"
+        response = api.client.post("/api/auth/loginGuest", headers=_login_headers("same-device"))
+        assert response.status_code == 200, response.text
+        assert remote_sockets.is_online(42)  # No in-process notification on this worker.
+        if check == "poll":
+            api.client.portal.call(remote_sockets.revalidate_connections)
+        else:
+            assert api.client.portal.call(remote_sockets.send_to_user, 42, "private", {}) == 0
+        assert not remote_sockets.is_online(42)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            old.receive_json()
+        assert closed.value.code == WS_SESSION_REPLACED
+
+
+def test_pre_upgrade_token_requires_relogin(activity_api):
+    from app.security import create_token
+
+    api = activity_api
+    token = create_token({"sub": "42"})
+    assert api.client.get("/api/user/info", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    with api.client.websocket_connect(f"/api/ws/connect?token={token}") as socket:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            socket.receive_json()
+        assert closed.value.code == 4401
+
+
+@pytest.mark.parametrize("method", ["Guest", "Google"])
+def test_new_account_login_replaces_session_on_next_login(activity_api, method):
+    api = activity_api
+    body = None if method == "Guest" else {
+        "user_id": "new-google-id", "nickname": "New", "avatar": "",
+        "email": "new@example.com", "access_token": "fixture",
+    }
+    responses = [api.client.post(f"/api/auth/login{method}",
+                                 headers=_login_headers("new-device"), json=body) for _ in range(2)]
+    for response in responses:
+        assert response.status_code == 200, response.text
+    first, latest = [response.json()["data"] for response in responses]
+    assert first["user"]["user_id"] == latest["user"]["user_id"]
+    assert first["accessToken"] != latest["accessToken"]
+    for data, expected in [(first, 401), (latest, 200)]:
+        response = api.client.get("/api/user/info", headers={"Authorization": data["accessToken"]})
+        assert response.status_code == expected
+
+
+def test_replacing_old_session_preserves_new_socket_during_disconnect(activity_api):
+    from app.ws_manager import WSManager
+
+    async def exercise():
+        manager = WSManager()
+        old_socket = AsyncMock()
+        current_socket = AsyncMock()
+
+        async def reconnect(**_):
+            await manager.connect(42, current_socket, "new-session")
+            await manager.disconnect(42, old_socket)
+
+        old_socket.close.side_effect = reconnect
+        await manager.connect(42, old_socket, "old-session")
+        await manager.revoke_session(42, "old-session")
+        await manager.revoke_session(42, "old-session")
+        assert manager.is_online(42)
+        current_socket.close.assert_not_called()
+        await manager.disconnect(42, current_socket)
+        assert not manager.is_online(42)
+
+    activity_api.client.portal.call(exercise)
 
 
 def test_websocket_connect_and_cross_midnight_message_record_activity(activity_api, monkeypatch):
@@ -171,3 +307,470 @@ def test_websocket_does_not_count_anchors_or_invalid_tokens(activity_api):
         with api.client.websocket_connect("/api/ws/connect?token=invalid"):
             pytest.fail("WebSocket accepted an invalid token")
     assert api.rows() == []
+
+
+def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, monkeypatch):
+    from app import presence
+    from app.models import Call, Media, User, UserFollow
+    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE
+    from app.routers import realtime_calls, users
+
+    api = activity_api
+    now = [1_800_000_000]
+    monkeypatch.setattr(users, "time", lambda: now[0])
+    monkeypatch.setattr(presence, "time", lambda: now[0])
+    monkeypatch.setattr(realtime_calls.sessions, "active", {})
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True, is_reward_received=True, login_session_id="fixture"),
+                Media(user_id=43, is_video=True, video_type=1),
+                Media(user_id=44, is_video=True, video_type=1),
+                UserFollow(user_id=42, follow_user_id=44),
+                Call(user_id=42, anchor_id=44, call_type=0, is_ended=True),
+            ])
+
+    api.client.portal.call(seed)
+    anchor_headers = {"Authorization": f"Bearer {api.token(44)}"}
+
+    def detail(user_id):
+        response = api.client.get("/api/user/getUserDetail", params={"user_id": user_id}, headers=api.headers)
+        return response.json()["data"]["online_status"]
+
+    def set_dnd(enabled):
+        response = api.client.post("/api/user/updateInfo", headers=anchor_headers, json={"do_not_disturb": enabled})
+        return response.json()["data"]
+
+    def connect(user_id):
+        return api.client.websocket_connect(f"/api/ws/connect?token={api.token(user_id)}")
+
+    assert detail(42) == detail(44) == OFFLINE
+    assert detail(43) == LIVE  # AI retains legacy media rules even without a socket.
+    assert set_dnd(True)["online_status"] == OFFLINE
+    assert set_dnd(False)["do_not_disturb_until"] == 0
+
+    with connect(42) as user_socket, connect(44) as anchor_socket:
+        for socket in (user_socket, anchor_socket):
+            socket.send_json({"action": "ping"})
+            socket.receive_json()
+
+        assert detail(42) == detail(44) == ONLINE
+        call = SimpleNamespace(state="ringing")
+        realtime_calls.sessions.active.update({42: call, 44: call})
+        assert detail(44) == ONLINE
+        call.state = "accepted"
+        assert detail(42) == detail(44) == BUSY
+
+        for route in ("/api/user/getUsers", "/api/user/follows"):
+            items = api.client.get(route, headers=api.headers).json()["data"]["items"]
+            assert {item["user_id"]: item["online_status"] for item in items}[44] == BUSY
+        records = api.client.get("/api/call/records", headers=api.headers).json()["data"]["items"]
+        assert records[0]["peer_info"]["online_status"] == BUSY
+
+        realtime_calls.sessions.active.clear()
+        state = set_dnd(True)
+        assert state["online_status"] == BUSY and state["do_not_disturb_until"] == now[0] + 86400
+        assert detail(44) == BUSY
+        now[0] += 86400
+        assert detail(44) == ONLINE
+
+    assert set_dnd(True)["do_not_disturb_until"] > now[0]
+    assert detail(44) == OFFLINE
+
+
+def test_paid_simulated_playback_makes_only_viewer_busy(activity_api):
+    from app.models import Call, SimulatedBilling, User
+    from app.online_status import BUSY, ONLINE
+
+    api = activity_api
+
+    async def set_period(period):
+        async with api.sessions.begin() as db:
+            if period == 0:
+                db.add_all([
+                    User(user_id=44, is_anchor=True, is_real=True, is_reward_received=True,
+                         login_session_id="fixture"),
+                    Call(id=1, user_id=42, anchor_id=44, call_type=0),
+                    SimulatedBilling(call_id=1, call_price=600, start_expires_at=datetime.now()),
+                ])
+            else:
+                billing = await db.get(SimulatedBilling, 1)
+                billing.billing_period = period
+                billing.paid_until = datetime.now() + timedelta(seconds=60 if period == 1 else -1)
+
+    def status(user_id):
+        return api.client.get("/api/user/info", headers={"Authorization": f"Bearer {api.token(user_id)}"}).json()["data"]["online_status"]
+
+    api.client.portal.call(set_period, 0)
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as viewer, \
+         api.client.websocket_connect(f"/api/ws/connect?token={api.token(44)}") as anchor:
+        for socket in (viewer, anchor):
+            socket.send_json({"action": "ping"})
+            socket.receive_json()
+        assert status(42) == ONLINE
+        api.client.portal.call(set_period, 1)
+        assert status(42) == BUSY and status(44) == ONLINE
+        api.client.portal.call(set_period, 2)
+        assert status(42) == ONLINE
+
+
+def test_presence_migration_keeps_existing_accounts_out_of_do_not_disturb(activity_api):
+    from sqlalchemy import create_engine, text
+
+    from app.database import _upgrade_user_presence
+
+    with create_engine("sqlite://").begin() as db:
+        db.execute(text("CREATE TABLE app_users (user_id INTEGER PRIMARY KEY)"))
+        db.execute(text("INSERT INTO app_users VALUES (42)"))
+        _upgrade_user_presence(db)
+        db.execute(text("UPDATE app_users SET do_not_disturb_until = 100 WHERE user_id = 42"))
+        _upgrade_user_presence(db)
+        db.execute(text("INSERT INTO app_users (user_id) VALUES (43)"))
+        assert db.execute(text("SELECT user_id, do_not_disturb_until FROM app_users ORDER BY user_id")).all() == [
+            (42, 100), (43, 0),
+        ]
+
+
+def test_login_session_migration_preserves_accounts_and_active_session(activity_api):
+    from sqlalchemy import create_engine, text
+
+    from app.database import _upgrade_user_login_session
+
+    with create_engine("sqlite://").begin() as db:
+        db.execute(text("CREATE TABLE app_users (user_id INTEGER PRIMARY KEY)"))
+        db.execute(text("INSERT INTO app_users VALUES (42), (43)"))
+        _upgrade_user_login_session(db)
+        db.execute(text("UPDATE app_users SET login_session_id = 'active' WHERE user_id = 43"))
+        _upgrade_user_login_session(db)
+        assert db.execute(text("SELECT user_id, login_session_id FROM app_users ORDER BY user_id")).all() == [
+            (42, None), (43, "active"),
+        ]
+
+
+def test_presence_subscription_snapshot_changes_and_cleanup(activity_api, monkeypatch):
+    from app import presence
+    from app.models import User
+    from app.online_status import BUSY, OFFLINE, ONLINE
+    from app.presence_subscriptions import presence_subscriptions
+    from app.routers import realtime_calls
+
+    api = activity_api
+    now = [1_800_000_000]
+    monkeypatch.setattr(presence, 'time', lambda: now[0])
+    monkeypatch.setattr(realtime_calls.sessions, 'active', {})
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add(User(user_id=44, is_anchor=True, is_real=True,
+                        is_reward_received=True, login_session_id='fixture'))
+    api.client.portal.call(seed)
+
+    def subscribe(ws, ids, revision):
+        ws.send_json({'action': 'subscribe_presence', 'data': {
+            'user_ids': ids, 'subscription_id': revision}})
+        packet = ws.receive_json()
+        assert packet['event'] == 'ws_event_presence'
+        assert packet['data']['subscription_id'] == revision
+        return {item['user_id']: item['online_status'] for item in packet['data']['items']}
+
+    def refresh():
+        api.client.portal.call(presence_subscriptions.refresh)
+
+    def changes(ws):
+        return {item['user_id']: item['online_status'] for item in ws.receive_json()['data']['items']}
+
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as viewer:
+        # AI anchors and unknown IDs are excluded. Ordinary users with is_real=False remain eligible.
+        assert subscribe(viewer, [42, 43, 44, 44, 999], 1) == {42: ONLINE, 44: OFFLINE}
+        refresh()
+        viewer.send_json({'action': 'ping'})
+        assert viewer.receive_json()['event'] == 'error'  # No unchanged-state broadcast.
+        with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as anchor:
+            anchor.send_json({'action': 'ping'})
+            anchor.receive_json()
+            refresh()
+            assert changes(viewer) == {44: ONLINE}
+            call = SimpleNamespace(state='accepted')
+            realtime_calls.sessions.active.update({42: call, 44: call})
+            refresh()
+            assert changes(viewer) == {42: BUSY, 44: BUSY}
+            realtime_calls.sessions.active.clear()
+            api.query('UPDATE app_users SET do_not_disturb_until=? WHERE user_id=44', (now[0] + 10,))
+            refresh()
+            assert changes(viewer) == {42: ONLINE}
+            now[0] += 10
+            refresh()
+            assert changes(viewer) == {44: ONLINE}
+        refresh()
+        assert changes(viewer) == {44: OFFLINE}
+        assert subscribe(viewer, [42], 2) == {42: ONLINE}
+        assert subscribe(viewer, [], 3) == {}
+        assert not presence_subscriptions._subscriptions
+    assert not presence_subscriptions._subscriptions
+
+
+@pytest.mark.parametrize('data', [None, {}, {'user_ids': '42'}, {'user_ids': [True]},
+                                    {'user_ids': [-1]}, {'user_ids': [2**64]},
+                                    {'user_ids': list(range(1, 52))},
+                                    {'user_ids': [42], 'subscription_id': True}])
+def test_presence_subscription_validates_actions(activity_api, data):
+    api = activity_api
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as socket:
+        socket.send_json({'action': 'subscribe_presence', 'data': data})
+        assert socket.receive_json()['event'] == 'error'
+        socket.send_json({'action': 'ping'})
+        assert socket.receive_json()['event'] == 'error'
+
+
+def test_presence_subscriptions_are_socket_scoped_and_revoked_with_session(activity_api):
+    from app.presence_subscriptions import presence_subscriptions
+    from app.ws_manager import ws_manager
+    api = activity_api
+    url = f'/api/ws/connect?token={api.token(42)}'
+    with api.client.websocket_connect(url) as first, api.client.websocket_connect(url) as second:
+        for socket, ids in ((first, [42]), (second, [43])):
+            socket.send_json({'action': 'subscribe_presence', 'data': {'user_ids': ids}})
+            packet = socket.receive_json()
+            assert len(packet['data']['items']) == (1 if ids == [42] else 0)
+        assert len(presence_subscriptions._subscriptions) == 1
+        # A remote login can revoke the idle subscription before the session monitor runs.
+        api.query("UPDATE app_users SET login_session_id='new-login' WHERE user_id=42")
+        api.client.portal.call(presence_subscriptions.refresh)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            first.receive_json()
+        assert closed.value.code == 4409
+        assert not presence_subscriptions._subscriptions
+        assert not ws_manager.is_online(42)
+
+
+def test_presence_monitor_pushes_without_client_polling(activity_api):
+    from app.presence_subscriptions import presence_subscriptions
+    api = activity_api
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as socket:
+        socket.send_json({'action': 'subscribe_presence', 'data': {'user_ids': [42]}})
+        assert socket.receive_json()['data']['items'] == [{'user_id': 42, 'online_status': 0}]
+        monitor = api.client.portal.start_task_soon(presence_subscriptions.monitor)
+        try:
+            api.query('UPDATE app_users SET do_not_disturb_until=9999999999 WHERE user_id=42')
+            assert socket.receive_json()['data']['items'] == [{'user_id': 42, 'online_status': 3}]
+        finally:
+            monitor.cancel()
+
+
+def test_presence_subscriptions_on_two_sockets_do_not_replace_each_other(activity_api):
+    from app.presence_subscriptions import presence_subscriptions
+    api = activity_api
+    url = f'/api/ws/connect?token={api.token(42)}'
+    with api.client.websocket_connect(url) as first, api.client.websocket_connect(url) as second:
+        for socket in (first, second):
+            socket.send_json({'action': 'subscribe_presence', 'data': {'user_ids': [42]}})
+            socket.receive_json()
+        assert len(presence_subscriptions._subscriptions) == 2
+        first.send_json({'action': 'subscribe_presence', 'data': {'user_ids': []}})
+        assert first.receive_json()['data']['items'] == []
+        assert len(presence_subscriptions._subscriptions) == 1
+        api.query('UPDATE app_users SET do_not_disturb_until=9999999999 WHERE user_id=42')
+        api.client.portal.call(presence_subscriptions.refresh)
+        assert second.receive_json()['data']['items'] == [{'user_id': 42, 'online_status': 3}]
+        first.send_json({'action': 'ping'})
+        assert first.receive_json()['event'] == 'error'
+    assert not presence_subscriptions._subscriptions
+
+
+def test_presence_subscription_accepts_fifty_ids(activity_api):
+    api = activity_api
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as socket:
+        socket.send_json({'action': 'subscribe_presence', 'data': {'user_ids': list(range(1, 51))}})
+        packet = socket.receive_json()
+        assert packet['event'] == 'ws_event_presence'
+        assert packet['data']['items'] == [{'user_id': 42, 'online_status': 0}]
+        socket.send_json({'action': 'subscribe_presence', 'data': {'user_ids': list(range(1, 52))}})
+        assert 'at most 50' in socket.receive_json()['data']['msg']
+
+
+class _PresenceSocket:
+    def __init__(self):
+        self.send_text = AsyncMock()
+        self.close = AsyncMock()
+
+
+@pytest.fixture
+def presence_registry(activity_api, monkeypatch):
+    from app import presence_subscriptions as module
+    from app.ws_manager import ws_manager
+
+    registry = module.PresenceSubscriptions()
+    monkeypatch.setattr(module, 'presence_subscriptions', registry)
+    sockets = []
+
+    async def connect():
+        socket = _PresenceSocket()
+        sockets.append(socket)
+        await ws_manager.connect(42, socket, 'fixture')
+        return socket
+
+    yield SimpleNamespace(registry=registry, connect=connect, module=module, api=activity_api)
+
+    async def cleanup():
+        for socket in sockets:
+            await ws_manager.disconnect(42, socket)
+
+    activity_api.client.portal.call(cleanup)
+
+
+def test_slow_presence_snapshot_allows_other_sockets_to_subscribe(presence_registry):
+    state = presence_registry
+
+    async def check():
+        slow, healthy = await state.connect(), await state.connect()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def send(payload):
+            started.set()
+            await release.wait()
+
+        slow.send_text.side_effect = send
+        pending = asyncio.create_task(state.registry.subscribe(42, 'fixture', slow, {42}, 1))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(state.registry.subscribe(42, 'fixture', healthy, {42}, 1), timeout=1)
+            healthy.send_text.assert_awaited_once()
+            assert not pending.done()
+        finally:
+            release.set()
+            await pending
+
+    state.api.client.portal.call(check)
+
+
+def test_slow_presence_refresh_allows_other_updates_and_new_subscriptions(presence_registry):
+    state = presence_registry
+
+    async def check():
+        slow, healthy = await state.connect(), await state.connect()
+        for socket in (slow, healthy):
+            await state.registry.subscribe(42, 'fixture', socket, {42}, 1)
+        started, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send_slow(payload):
+            started.set()
+            await release.wait()
+
+        async def send_healthy(payload):
+            delivered.set()
+
+        slow.send_text.side_effect = send_slow
+        healthy.send_text.side_effect = send_healthy
+        state.api.query('UPDATE app_users SET do_not_disturb_until=9999999999 WHERE user_id=42')
+        pending = asyncio.create_task(state.registry.refresh())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(delivered.wait(), timeout=1)
+            newcomer = await state.connect()
+            await asyncio.wait_for(state.registry.subscribe(42, 'fixture', newcomer, {42}, 1), timeout=1)
+            newcomer.send_text.assert_awaited_once()
+            assert not pending.done()
+        finally:
+            release.set()
+            await pending
+        assert state.registry._subscriptions[healthy].last == {42: 3}
+
+    state.api.client.portal.call(check)
+
+
+def test_replacing_presence_subscription_serializes_sends_and_ignores_old_work(presence_registry):
+    import json
+
+    state = presence_registry
+
+    async def check():
+        socket = await state.connect()
+        started, release = asyncio.Event(), asyncio.Event()
+        revisions = []
+
+        async def send(payload):
+            started.set()
+            await release.wait()
+            revisions.append(json.loads(payload)['data']['subscription_id'])
+
+        socket.send_text.side_effect = send
+        first = asyncio.create_task(state.registry.subscribe(42, 'fixture', socket, {42}, 1))
+        second = None
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            previous = state.registry._subscriptions[socket]
+            second = asyncio.create_task(state.registry.subscribe(42, 'fixture', socket, {42}, 2))
+
+            async def wait_for_replacement():
+                while state.registry._subscriptions[socket].subscription_id != 2:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_replacement(), timeout=1)
+            socket.send_text.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.gather(first, *([second] if second is not None else []))
+        assert revisions == [1, 2]
+        current = state.registry._subscriptions[socket]
+        await state.registry._send(socket, previous, {42: 1})
+        assert state.registry._subscriptions[socket] is current
+        assert revisions == [1, 2]
+
+    state.api.client.portal.call(check)
+
+
+@pytest.mark.parametrize('close_fails', [False, True])
+def test_presence_send_timeout_closes_socket_and_allows_reconnect(presence_registry, monkeypatch, close_fails):
+    from app.ws_manager import ws_manager
+
+    state = presence_registry
+    monkeypatch.setattr(state.module, 'PRESENCE_SEND_TIMEOUT', 0.01)
+
+    async def check():
+        socket = await state.connect()
+        blocked = asyncio.Event()
+        async def send(payload):
+            await blocked.wait()
+
+        socket.send_text.side_effect = send
+        if close_fails:
+            socket.close.side_effect = RuntimeError('transport already closed')
+        await state.registry.subscribe(42, 'fixture', socket, {42}, 1)
+        socket.close.assert_awaited_once_with(code=1011)
+        assert socket not in state.registry._subscriptions
+        assert not ws_manager.is_online(42)
+        replacement = await state.connect()
+        await state.registry.subscribe(42, 'fixture', replacement, {42}, 2)
+        replacement.send_text.assert_awaited_once()
+        assert ws_manager.is_online(42)
+
+    state.api.client.portal.call(check)
+
+
+def test_presence_monitor_checks_every_five_seconds(presence_registry, monkeypatch):
+    state = presence_registry
+    assert state.module.PRESENCE_REFRESH_INTERVAL == 5
+    clock = SimpleNamespace(now=0.0)
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        clock.now += delay
+        if len(delays) == 3:
+            raise asyncio.CancelledError
+
+    async def refresh():
+        clock.now += 2
+
+    monkeypatch.setattr(state.registry, 'refresh', refresh)
+    monkeypatch.setattr(state.module, 'asyncio', SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock.now), sleep=sleep,
+    ))
+
+    async def check():
+        with pytest.raises(asyncio.CancelledError):
+            await state.registry.monitor()
+        assert delays == [5, 3, 3]
+
+    state.api.client.portal.call(check)

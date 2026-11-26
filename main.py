@@ -17,6 +17,7 @@ from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
 from app.routers import auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
+from app.ws_manager import ws_manager
 
 
 logger = logging.getLogger("app.lifecycle")
@@ -41,12 +42,19 @@ async def lifespan(app: FastAPI):
         pass
     else:
         recovery = asyncio.create_task(realtime_calls.sessions.maintain(settings))
+    from app.presence_subscriptions import presence_subscriptions
+    presence_monitor = asyncio.create_task(presence_subscriptions.monitor())
+    socket_monitor = asyncio.create_task(ws_manager.monitor_sessions())
     try:
         yield
     finally:
+        socket_monitor.cancel()
+        presence_monitor.cancel()
+        tasks = [socket_monitor, presence_monitor]
         if recovery is not None:
             recovery.cancel()
-            await asyncio.gather(recovery, return_exceptions=True)
+            tasks.append(recovery)
+        await asyncio.gather(*tasks, return_exceptions=True)
         log_event(logger, logging.INFO, "app.stopped")
 
 api = FastAPI(

@@ -60,7 +60,7 @@ def reward_api(tmp_path, monkeypatch):
         def insert_users(*users):
             async def insert():
                 async with sessions.begin() as db:
-                    db.add_all([User(**user) for user in users])
+                    db.add_all([User(login_session_id="fixture", **user) for user in users])
 
             client.portal.call(insert)
 
@@ -89,7 +89,8 @@ def reward_api(tmp_path, monkeypatch):
 
         yield SimpleNamespace(insert=insert_users, login=login, connect=connect, delete=delete,
                               wallet=wallet, query=query, sessions=sessions, run=client.portal.call,
-                              init_db=database.init_db_tables, token=lambda uid: create_token({"sub": str(uid)}))
+                              init_db=database.init_db_tables,
+                              token=lambda uid: create_token({"sub": str(uid), "sid": "fixture"}))
 
 
 def test_same_device_cannot_claim_again_after_deletion_and_reregistration(reward_api):

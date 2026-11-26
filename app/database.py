@@ -130,6 +130,26 @@ def _upgrade_call_billing(sync_conn):
                 sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
 
 
+def _upgrade_user_presence(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('app_users')}
+    if 'do_not_disturb_until' not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(
+            f'ALTER TABLE app_users ADD COLUMN{guard} do_not_disturb_until INTEGER NOT NULL DEFAULT 0'
+        ))
+
+
+def _upgrade_user_login_session(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('app_users')}
+    if 'login_session_id' not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} login_session_id VARCHAR(32)'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -139,6 +159,8 @@ async def init_db_tables():
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
+        await conn.run_sync(_upgrade_user_presence)
+        await conn.run_sync(_upgrade_user_login_session)
         await conn.run_sync(_upgrade_call_billing)
         await conn.run_sync(backfill_claimed_devices)
 

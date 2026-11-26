@@ -22,3 +22,4 @@ class UpdateUserInfoRequest(BaseModel):
     avatar: Optional[str] = None        # 头像
     nickname: Optional[str] = None      # 昵称
     birthday: Optional[int] = None      # 生日（Unix时间戳）
+    do_not_disturb: Optional[bool] = None  # 开启后 24 小时自动关闭

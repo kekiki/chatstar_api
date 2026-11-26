@@ -28,6 +28,7 @@ class User(Base):
     agent = Column(String(255), default="")
     birthday = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp() - 86400 * 365 * 25))
     password = Column(String(255))
+    login_session_id = Column(String(32))
     total = Column(Integer, default=0)
     firebase_token = Column(String(255))
     is_reward_received = Column(Boolean, default=False)
@@ -43,6 +44,7 @@ class User(Base):
     like_count = Column(Integer, default=0)
     call_price = Column(Integer, default=3600)
     is_real = Column(Boolean, nullable=False, default=False, server_default=false())
+    do_not_disturb_until = Column(Integer, nullable=False, default=0, server_default="0")
     tags = Column(String)
     info = Column(String)
 

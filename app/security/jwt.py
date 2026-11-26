@@ -17,6 +17,7 @@ from app.database import get_db, get_db_readonly
 from app.models import User
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256", "bcrypt", "sha256_crypt"], deprecated="auto")
+LOGIN_REQUIRED_DETAIL = "Please sign in again"
 
 
 def verify_password(plain: str, hashed: str) -> bool:
@@ -44,22 +45,23 @@ def _extract_token(authorization: Optional[str]) -> str:
     return authorization
 
 
-async def _resolve_user(authorization: Optional[str], db: AsyncSession) -> User:
-    token_str = _extract_token(authorization)
+def decode_login_token(token: str) -> tuple[int, str]:
     try:
-        payload = jwt.decode(token_str, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(401, "Invalid authorization")
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        session_id = payload.get("sid")
+        if not isinstance(session_id, str) or not session_id:
+            raise HTTPException(401, LOGIN_REQUIRED_DETAIL)
+        return int(payload["sub"]), session_id
+    except (JWTError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(401, "Invalid token") from exc
 
-        result = await db.execute(select(User).where(User.user_id == int(user_id)))
-        user = result.scalar_one_or_none()
-        if not user:
-            raise HTTPException(401, "User not found")
 
-        return user
-    except JWTError as e:
-        raise HTTPException(401, f"Invalid token: {str(e)}")
+async def _resolve_user(authorization: Optional[str], db: AsyncSession) -> User:
+    user_id, session_id = decode_login_token(_extract_token(authorization))
+    user = await db.scalar(select(User).where(User.user_id == user_id))
+    if user is None or user.login_session_id != session_id:
+        raise HTTPException(401, "Login session is no longer active")
+    return user
 
 
 async def current_user(

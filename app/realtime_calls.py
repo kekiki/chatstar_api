@@ -24,23 +24,25 @@ MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
 MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
-RENEWAL_RETRY_DELAYS = (0.25, 0.75)
+PARTICIPANT_RETRY_DELAYS = (0.25, 0.75)
+PARTICIPANT_RETRY_TIMEOUT_SECONDS = 8
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
-async def participants_for_renewal(config, room: str) -> dict:
-    """Retry temporary LiveKit RoomService failures before ending a paid call."""
-    for delay in (*RENEWAL_RETRY_DELAYS, None):
-        try:
-            return await config.participants(room)
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
-            if delay is None:
-                raise
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code not in (429, 502, 503, 504) or delay is None:
-                raise
-        await asyncio.sleep(delay)
+async def participants_with_retry(config, room: str) -> dict:
+    """Bound the total time spent rechecking the room before a debit."""
+    async with asyncio.timeout(PARTICIPANT_RETRY_TIMEOUT_SECONDS):
+        for delay in (*PARTICIPANT_RETRY_DELAYS, None):
+            try:
+                return await config.participants(room)
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                if delay is None:
+                    raise
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (429, 502, 503, 504) or delay is None:
+                    raise
+            await asyncio.sleep(delay)
     raise RuntimeError('LiveKit participant retry exhausted')
 
 
@@ -279,8 +281,9 @@ class RealtimeCalls:
         self._start_cleanup(call.id, config, call.ended_at, delete=accepted, call=call)
 
     async def _bill(self, call: RealtimeCall, config: LiveKitConfig) -> None:
-        async def connected():
-            peers = await config.participants(call.room)
+        async def connected(*, retry=False):
+            peers = (await participants_with_retry(config, call.room) if retry
+                     else await config.participants(call.room))
             pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
             return pair if all(pair) else None
 
@@ -348,7 +351,7 @@ class RealtimeCalls:
             async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
                 await call.media_confirmed.wait()
             phase = 'verify_participants'
-            confirmed = await connected()
+            confirmed = await connected(retry=True)
             if call.state != 'accepted':
                 return
             if (confirmed is None
@@ -390,16 +393,14 @@ class RealtimeCalls:
                     continue
 
                 try:
-                    peers = await participants_for_renewal(config, call.room)
-                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
+                    peers = await connected(retry=True)
+                except (TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
                         httpx.HTTPStatusError) as exc:
                     log_event(logger, logging.WARNING, 'realtime_call.renewal_check_unavailable',
                               call_id=call.id, error_type=type(exc).__name__)
                     self.finish(call, 'media_failed', config,
                                 reason='renewal_livekit_unavailable')
                     return
-                pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
-                peers = pair if all(pair) else None
                 if call.state != 'accepted':
                     return
                 if peers is None or not all(map(can_subscribe, peers)):

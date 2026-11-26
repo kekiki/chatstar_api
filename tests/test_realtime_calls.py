@@ -29,7 +29,8 @@ def signaling(monkeypatch):
     monkeypatch.setattr(routes, 'sessions', store)
     db = SimpleNamespace(
         close=AsyncMock(),
-        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, is_anchor=True, nickname='', avatar='')),
+        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, is_anchor=True,
+                                                     nickname='', avatar='', do_not_disturb_until=0)),
     )
 
     async def test_user(x_test_user: int = Header(None)):
@@ -49,23 +50,50 @@ def headers(user, device=None):
     return {'x-test-user': str(user), 'X-ChatStar-Call-Client': (device or uuid4()).hex}
 
 
-def test_renewal_participant_check_retries_transient_room_service_errors(monkeypatch):
-    from app.realtime_calls import participants_for_renewal
+def test_direct_invite_does_not_ring_peer_in_do_not_disturb(signaling):
+    from time import time
+
+    app, store, delivered, _, db = signaling
+    db.scalar.return_value.do_not_disturb_until = int(time()) + 60
 
     async def run():
-        monkeypatch.setattr('app.realtime_calls.RENEWAL_RETRY_DELAYS', (0, 0))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            response = await client.post('/api/call/realtime', headers=headers(1),
+                                         json={'peer_id': 2, 'billing_version': 3})
+            assert response.json()['data'] == {'state': 'busy'}
+            assert not store.active
+            delivered.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_renewal_participant_check_retries_transient_room_service_errors(monkeypatch):
+    from app.realtime_calls import participants_with_retry
+
+    async def run():
+        monkeypatch.setattr('app.realtime_calls.PARTICIPANT_RETRY_DELAYS', (0, 0))
         result = {'1': {'state': 'ACTIVE'}, '2': {'state': 'ACTIVE'}}
         participants = AsyncMock(side_effect=[httpx.ConnectTimeout('transient'), result])
         config = SimpleNamespace(participants=participants)
 
-        assert await participants_for_renewal(config, 'room') == result
+        assert await participants_with_retry(config, 'room') == result
         assert participants.await_count == 2
 
         participants.reset_mock(side_effect=True)
         participants.side_effect = httpx.ConnectTimeout('unavailable')
         with pytest.raises(httpx.ConnectTimeout):
-            await participants_for_renewal(config, 'room')
+            await participants_with_retry(config, 'room')
         assert participants.await_count == 3
+
+        async def slow_room_service(_):
+            await asyncio.Future()
+
+        monkeypatch.setattr('app.realtime_calls.PARTICIPANT_RETRY_TIMEOUT_SECONDS', 0.01)
+        participants.reset_mock(side_effect=True)
+        participants.side_effect = slow_room_service
+        with pytest.raises(TimeoutError):
+            await participants_with_retry(config, 'room')
+        participants.assert_awaited_once_with('room')
 
     asyncio.run(run())
 
@@ -348,7 +376,8 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
     from app.routers import realtime_calls as routes
 
     app, store, delivered, _, db = signaling
-    db.scalar.return_value = SimpleNamespace(user_id=1, is_anchor=False, call_price=900, nickname='', avatar='')
+    db.scalar.return_value = SimpleNamespace(user_id=1, is_anchor=False, call_price=900, nickname='', avatar='',
+                                             do_not_disturb_until=0)
 
     async def anchor_user():
         return SimpleNamespace(user_id=2, is_anchor=True, call_price=601.99, balance=0, nickname='', avatar='')

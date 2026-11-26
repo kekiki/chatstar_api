@@ -10,23 +10,22 @@ import random
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, BackgroundTasks
-from jose import JWTError, jwt
 from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.activity import track_user_activity
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
-from app.config import ALGORITHM, SECRET_KEY
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal, get_db
 from app.models import Gift, User, ChatMessage, Call, SimulatedBilling, RealtimeBilling
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
 from app.security import current_user
+from app.security.jwt import LOGIN_REQUIRED_DETAIL, decode_login_token
 from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
 from app.wallet import locked_wallet
 from app.welcome_rewards import grant_welcome_reward
-from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
+from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, WS_SESSION_REPLACED, ws_manager
 from app.openai_client import ai_client
 
 logger = logging.getLogger(__name__)
@@ -433,23 +432,30 @@ async def solicit_chat_task(user_id: int):
 #     return {"code": 200, "data": [m.to_dict() | {"user_id": peer_id, 'is_self_sent': m.sender_id == user.user_id} for m in messages]}
 
 
-def _decode_ws_token(token: str) -> Optional[int]:
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        sub = payload.get("sub")
-        return int(sub) if sub else None
-    except (JWTError, ValueError):
-        return None
+async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None = None,
+                            session_id: str = "") -> dict | None:
+    """Handle client actions, including replacement of the visible presence set."""
+    from app.presence_subscriptions import MAX_PRESENCE_IDS, presence_subscriptions
 
-
-async def _handle_ws_action(user_id: int, raw: str) -> dict:
-    """Handle a client action frame; returns an ack payload."""
     try:
         frame = json.loads(raw)
     except ValueError:
         return {"event": "error", "data": {"msg": "invalid json"}}
+    if not isinstance(frame, dict):
+        return {"event": "error", "data": {"msg": "invalid action frame"}}
     action = frame.get("action")
-
+    if action == "subscribe_presence" and websocket is not None:
+        data = frame.get("data")
+        if not isinstance(data, dict):
+            return {"event": "error", "data": {"msg": "data must be an object"}}
+        ids = data.get("user_ids")
+        revision = data.get("subscription_id", 0)
+        if (not isinstance(ids, list) or len(ids) > MAX_PRESENCE_IDS
+                or any(type(uid) is not int or uid <= 0 or uid > 9223372036854775807 for uid in ids)
+                or type(revision) is not int or revision < 0):
+            return {"event": "error", "data": {"msg": f"user_ids must contain at most {MAX_PRESENCE_IDS} positive IDs and subscription_id must be a nonnegative integer"}}
+        await presence_subscriptions.subscribe(user_id, session_id, websocket, set(ids), revision)
+        return None
     # 启动命令已经添加了心跳
     # if action == "ping":
     #     return {"event": "pong", "data": {}}
@@ -491,19 +497,31 @@ async def _handle_ws_action(user_id: int, raw: str) -> dict:
 @router.websocket("/ws/connect")
 async def ws_connect(websocket: WebSocket, token: str = Query(...)):
     """Receive chat and notification events and replay undelivered human chat on connect."""
-    user_id = _decode_ws_token(token)
-    if not user_id:
+    try:
+        user_id, session_id = decode_login_token(token)
+    except HTTPException as exc:
         log_event(logger, logging.WARNING, "websocket.rejected", reason="invalid_token")
+        if exc.detail == LOGIN_REQUIRED_DETAIL:
+            # A signed pre-upgrade token needs a close frame so Flutter can log out.
+            await websocket.accept()
         await websocket.close(code=4401)
         return
     await websocket.accept()
-    await ws_manager.connect(user_id, websocket)
-    log_event(logger, logging.INFO, "websocket.connected", user_id=user_id)
-    # 启动话术任务(多端连接复用同一个)
-    task = _solicit_tasks.get(user_id)
-    if task is None or task.done():
-        _solicit_tasks[user_id] = asyncio.create_task(solicit_chat_task(user_id))
     try:
+        async with AsyncSessionLocal() as db:
+            current_session = await db.scalar(
+                select(User.login_session_id).where(User.user_id == user_id).with_for_update())
+            if current_session == session_id:
+                await ws_manager.connect(user_id, websocket, session_id)
+        if current_session != session_id:
+            await websocket.close(code=WS_SESSION_REPLACED)
+            return
+
+        log_event(logger, logging.INFO, "websocket.connected", user_id=user_id)
+        # Reconnects in the same login session share one opener task.
+        task = _solicit_tasks.get(user_id)
+        if task is None or task.done():
+            _solicit_tasks[user_id] = asyncio.create_task(solicit_chat_task(user_id))
         # await websocket.send_text(json.dumps({
         #             "event": "init",
         #             "data": {},
@@ -538,10 +556,16 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         # stay registered to receive pushes (e.g. an incoming video call).
         while True:
             raw = await websocket.receive_text()
-            ack = await _handle_ws_action(user_id, raw)
+            async with AsyncSessionLocal() as db:
+                current_session = await db.scalar(select(User.login_session_id).where(User.user_id == user_id))
+            if current_session != session_id:
+                await ws_manager.revoke_session(user_id, session_id)
+                return
+            ack = await _handle_ws_action(user_id, raw, websocket, session_id)
             if activity_user is not None:
                 await track_user_activity(*activity_user)
-            await websocket.send_text(json.dumps(ack, ensure_ascii=False))
+            if ack is not None:
+                await websocket.send_text(json.dumps(ack, ensure_ascii=False))
     except WebSocketDisconnect:
         pass
     except Exception:

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import random
 from typing import Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from sqlalchemy import select, func
@@ -19,6 +20,7 @@ from app.ip_location import IPLocationResult, ip_location
 from app.models import AppList, AppReview, BlackWhiteDevice, BlackWhiteIp, BlackWhiteUser, User, UserFollow, UserLike
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
+from app.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -146,7 +148,7 @@ async def _check_review_user(db: AsyncSession, user_id: int, device_id: str, age
     return is_review_user
 
 
-async def _create_user(request: Request, db: AsyncSession, package_name: str, google_user: Optional[GoogleUserInfo] = None) -> dict:
+async def _create_user(request: Request, db: AsyncSession, package_name: str, google_user: Optional[GoogleUserInfo] = None) -> tuple[User, dict]:
     """Create a new user in the database."""
     device_id = request.headers.get("device-id")
     agent = request.headers.get("user-agent")
@@ -205,10 +207,11 @@ async def _create_user(request: Request, db: AsyncSession, package_name: str, go
     db.add(user)
 
     user_dict = user.to_dict()
+    user_dict["do_not_disturb_until"] = user.do_not_disturb_until or 0
     counts = await _get_user_counts(db, user_id)
     user_dict.update(counts)
 
-    return user_dict
+    return user, user_dict
 
 
 async def _get_user_counts(db: AsyncSession, user_id: int) -> dict:
@@ -251,10 +254,33 @@ async def _query_user(request: Request, db: AsyncSession, package_name: str, use
 
     user.is_review = is_review
     user_dict = user.to_dict()
+    user_dict["do_not_disturb_until"] = user.do_not_disturb_until
     counts = await _get_user_counts(db, user.user_id)
     user_dict.update(counts)
 
     return user_dict
+
+
+async def _login_response(db: AsyncSession, user: User, user_dict: dict,
+                          background_tasks: BackgroundTasks, method: str, *, registered: bool = False):
+    user_id, is_anchor = user.user_id, user.is_anchor
+    previous_session = None
+    if not registered:
+        # Serialize with other logins and with WebSocket registration, even across workers.
+        previous_session = await db.scalar(
+            select(User.login_session_id).where(User.user_id == user_id).with_for_update()
+        )
+    session_id = uuid4().hex
+    user.login_session_id = session_id
+    token = create_token({"sub": str(user_id), "sid": session_id})
+    await db.commit()
+    if previous_session:
+        # Target the replaced session, not sockets already opened by a newer login.
+        await ws_manager.revoke_session(user_id, previous_session)
+    schedule_user_activity(background_tasks, user_id, is_anchor)
+    log_event(logger, logging.INFO, "auth.register" if registered else "auth.login",
+              login_method=method, user_id=user_id)
+    return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
 
 
 @router.post("/auth/loginGoogle")
@@ -281,16 +307,10 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
 
     if user:
         user_dict = await _query_user(request, db, package_name, user)
-        token = create_token({"sub": str(user.user_id)})
-        schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
-        log_event(logger, logging.INFO, "auth.login", login_method="google", user_id=user.user_id)
-        return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+        return await _login_response(db, user, user_dict, background_tasks, "google")
 
-    user_dict = await _create_user(request, db, package_name, data)
-    token = create_token({"sub": str(user_dict["user_id"])})
-    schedule_user_activity(background_tasks, user_dict["user_id"], user_dict["is_anchor"])
-    log_event(logger, logging.INFO, "auth.register", login_method="google", user_id=user_dict["user_id"])
-    return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+    user, user_dict = await _create_user(request, db, package_name, data)
+    return await _login_response(db, user, user_dict, background_tasks, "google", registered=True)
 
 
 @router.post("/auth/loginGuest")
@@ -311,16 +331,10 @@ async def login_guest(request: Request, background_tasks: BackgroundTasks, db: A
     user = result.scalars().first()
     if user:
         user_dict = await _query_user(request, db, package_name, user)
-        token = create_token({"sub": str(user.user_id)})
-        schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
-        log_event(logger, logging.INFO, "auth.login", login_method="guest", user_id=user.user_id)
-        return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+        return await _login_response(db, user, user_dict, background_tasks, "guest")
 
-    user_dict = await _create_user(request, db, package_name, None)
-    token = create_token({"sub": str(user_dict["user_id"])})
-    schedule_user_activity(background_tasks, user_dict["user_id"], user_dict["is_anchor"])
-    log_event(logger, logging.INFO, "auth.register", login_method="guest", user_id=user_dict["user_id"])
-    return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+    user, user_dict = await _create_user(request, db, package_name, None)
+    return await _login_response(db, user, user_dict, background_tasks, "guest", registered=True)
 
 
 @router.post("/auth/loginPassword")
@@ -346,7 +360,4 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
         raise HTTPException(status_code=401, detail="Invalid password")
 
     user_dict = await _query_user(request, db, package_name, user)
-    token = create_token({"sub": str(user.user_id)})
-    schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
-    log_event(logger, logging.INFO, "auth.login", login_method="password", user_id=user.user_id)
-    return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+    return await _login_response(db, user, user_dict, background_tasks, "password")

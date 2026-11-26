@@ -1,6 +1,7 @@
 """Authenticated signaling and room credentials for LiveKit 1:1 calls."""
 import logging
 import os
+from time import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -82,6 +83,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     opposite_role = User.is_anchor.is_not(True) if caller_is_anchor else User.is_anchor.is_(True)
     query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked)
     if is_match:
+        query = query.where(User.do_not_disturb_until <= int(time()))
         if not caller_is_anchor:
             query = query.where(User.call_price >= 0)
         if caller_is_anchor:
@@ -90,6 +92,8 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     peer = await db.scalar(query.limit(1))
     if peer is None or bool(peer.is_anchor) == caller_is_anchor:
         return ok({'state': 'no_match'}) if is_match else invite_unavailable('peer_ineligible')
+    if (peer.do_not_disturb_until or 0) > int(time()):
+        return ok({'state': 'no_match' if is_match else 'busy'})
     try:
         price = call_price(user.call_price if caller_is_anchor else peer.call_price)
     except (ValueError, OverflowError):

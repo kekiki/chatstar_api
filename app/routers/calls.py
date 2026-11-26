@@ -4,11 +4,12 @@ from sqlalchemy import func, or_, select, update
 from typing import Optional
 
 from app.call_fees import (
-    CallDebit, MATCH_FREE_SECONDS, RTC_CALL_TYPES, anchor_income, apply_call_debit, call_price as whole_price,
-    call_wallets, change_anchor_income, initial_debit, refund_call_debit,
+    CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
+    CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
+    initial_debit, refund_call_debit,
 )
 from app.logging_config import log_event
-from app.online_status import get_online_status
+from app.presence import get_user_online_statuses
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
 from app.models import User, Call, Media, RealtimeBilling, SimulatedBilling
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE, TRANSACTION_REFUND
@@ -31,10 +32,6 @@ import datetime
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["calls"])
 
-CALL_TYPE_CALL=0
-CALL_TYPE_AIB=1
-CALL_TYPE_MATCH=2
-CALL_TYPE_LIVE=3
 SIMULATED_START_WINDOW = datetime.timedelta(minutes=2)
 
 
@@ -97,7 +94,7 @@ async def prepare_call(
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Select a video and quote a price without taking a card or diamonds."""
-    if data.call_type not in (CALL_TYPE_CALL, CALL_TYPE_AIB, CALL_TYPE_MATCH):
+    if data.call_type not in SIMULATED_CALL_TYPES:
         raise HTTPException(status_code=400, detail="Not a simulated call type")
     if user.is_anchor:
         raise HTTPException(status_code=400, detail="Simulated calls require a regular user and an anchor video")
@@ -554,12 +551,7 @@ async def get_call_records(
         peer_result = await db.execute(select(User).where(User.user_id.in_(peer_ids)))
         peers = {peer.user_id: peer for peer in peer_result.scalars().all()}
 
-    media_result = await db.execute(
-        select(Media).where(Media.user_id.in_(peer_ids))
-    )
-    media_map: dict[int, list] = {}
-    for media in media_result.scalars().all():
-        media_map.setdefault(media.user_id, []).append(media)
+    online_statuses = await get_user_online_statuses(db, list(peers.values()))
 
     items = []
     for call, billing in calls:
@@ -585,16 +577,6 @@ async def get_call_records(
             })
             continue
 
-        live_list = []
-        for m in media_map.get(peer.user_id, []):
-            if m.is_video and m.video_type != 0:
-                live_list.append(m.to_dict())
-
-        online_status = get_online_status(
-            has_live_media=bool(live_list),
-            fans_count=peer.fans_count,
-        )
-
         items.append({
             "call_id": call.id,
             "peer_id": call.anchor_id,
@@ -609,7 +591,7 @@ async def get_call_records(
                 "nickname": peer.nickname,
                 "avatar": peer.avatar,
                 "is_real": bool(peer.is_real),
-                "online_status": online_status,
+                "online_status": online_statuses[peer.user_id],
             } if peer else None,
         })
 

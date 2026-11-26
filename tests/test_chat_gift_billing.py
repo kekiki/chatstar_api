@@ -42,9 +42,11 @@ def billing_api(tmp_path, monkeypatch):
                 await conn.run_sync(database.Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add_all([
-                    User(user_id=10, balance=20, chat_card_num=1, is_reward_received=True),
+                    User(user_id=10, balance=20, chat_card_num=1, is_reward_received=True,
+                         login_session_id="fixture"),
                     User(user_id=20, balance=0, is_anchor=True),
-                    User(user_id=30, balance=0, is_anchor=True, is_real=True, is_reward_received=True),
+                    User(user_id=30, balance=0, is_anchor=True, is_real=True, is_reward_received=True,
+                         login_session_id="fixture"),
                     Gift(id=1, gift_name="Rose", gift_price=15),
                 ])
             yield
@@ -67,7 +69,7 @@ def billing_api(tmp_path, monkeypatch):
                 return conn.execute(sql).fetchall()
 
         def connect(user_id):
-            token = create_token({"sub": str(user_id)})
+            token = create_token({"sub": str(user_id), "sid": "fixture"})
             return client.websocket_connect(f"/api/ws/connect?token={token}")
 
         yield SimpleNamespace(client=client, query=query, connect=connect, chat_reply=chat_reply,

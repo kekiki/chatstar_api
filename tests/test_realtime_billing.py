@@ -225,7 +225,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
 
                 clock.now = deadline
                 if renewal_media == 'transient_service_error':
-                    monkeypatch.setattr(service, 'RENEWAL_RETRY_DELAYS', (0,))
+                    monkeypatch.setattr(service, 'PARTICIPANT_RETRY_DELAYS', (0,))
                     config.participants.side_effect = [httpx.ConnectTimeout('temporary'), peers]
                     while call.payment.period == 1:
                         await asyncio.sleep(0.001)
@@ -234,7 +234,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                     assert call.state == 'accepted'
                     return
                 if renewal_media == 'persistent_service_error':
-                    monkeypatch.setattr(service, 'RENEWAL_RETRY_DELAYS', (0,))
+                    monkeypatch.setattr(service, 'PARTICIPANT_RETRY_DELAYS', (0,))
                     config.participants.side_effect = httpx.ConnectTimeout('unavailable')
                     await call.billing_task
                     assert call.state == 'media_failed'
@@ -303,7 +303,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 return {'1': pair['1']}
             if outcome == 'room_service_timeout':
                 raise httpx.ReadTimeout('RoomService unavailable throughout setup')
-            if outcome == 'connected' and times_called in (1, 3):
+            if outcome == 'connected' and times_called in (1, 3, 5):
                 raise httpx.ReadTimeout('Transient RoomService timeout')
             return pair
 

@@ -119,6 +119,33 @@ deactivate
 - 非审核账户首次通过 WebSocket 连接时，按注册时保存的 `device_id` 发放 100 钻石、3 张通话卡、3 张匹配卡和 5 张聊天卡。设备领奖表只保留设备 ID 的摘要，不跟随账户删除；同一个设备 ID 换号或删号重注册不能再领。无有效设备 ID 不发奖。
 - 启动时从现存已领取账户回填设备领奖表。上线前已删除且无法找回设备 ID 的历史账户无法回填；如果客户端重装或修改后提交了不同的设备 ID，后端会把它当作新设备。
 
+## 用户在线状态
+
+- `online_status`：`0` 在线、`1` 离线、`2` 直播、`3` 忙线。AI 主播（`is_anchor=true` 且 `is_real=false`）保持原有状态规则。真实主播和普通用户未连接 WebSocket 时一律离线；已连接时，通话中或勿扰中为忙线，其余在线。
+- 通过 `POST /api/user/updateInfo` 提交 `{"do_not_disturb": true}` 开启 24 小时勿扰，提交 `false` 立即关闭。自己的资料返回 `do_not_disturb_until`（Unix 秒，`0` 表示关闭）。勿扰期间不接收实时通话邀请。
+- 真人状态查询和订阅推送使用同一套计算规则。服务端每 5 秒批量检查当前被订阅的账号，首次订阅返回快照，之后只推送发生变化的状态，包含上下线、接通/结束通话、勿扰切换及到期、模拟通话付费时间到期。
+- Flutter 在线圆点、直播标签和通话按钮通过共享组件管理订阅，覆盖发现、会话列表、聊天页、用户详情、粉丝、关注、喜欢、黑名单和通话记录。仅在当前路由的可见区域内订阅，列表滑出、切换标签、页面覆盖、进入后台和组件销毁时释放。同一账号在多个可见组件中出现时合并为一项，重连后恢复当前可见集合。Flutter 单连接按进入可见区域的顺序最多提交 50 个账号，名额释放后自动补入仍可见的候选账号。
+- 订阅保存在当前进程的连接表中，部署继续使用单 worker、单实例。状态变化通常在约 5 秒内推送，客户端可见区域检测有短暂的合并延迟。
+
+### 在线状态订阅协议
+
+在已鉴权的 `/api/ws/connect` 上发送完整可见账号集合，每次发送会替换该连接的上一组订阅。`user_ids` 最多 50 个正整数，空数组清空订阅。服务端自动去重并过滤 AI 主播和不存在的账号，普通用户即使 `is_real=false` 也可订阅。
+
+```json
+{"action":"subscribe_presence","data":{"user_ids":[42,44],"subscription_id":1}}
+```
+
+服务端使用以下事件返回初始快照和后续增量，`subscription_id` 原样返回。Flutter 每次更新集合及重连都会递增此值，并忽略过期响应。取消订阅会收到空快照，连接断开或登录会话失效时服务端清理该连接的订阅。不同连接并发推送，同一连接按顺序发送。推送失败或超过 3 秒时，清理连接并使用 `1011` 关闭，Flutter 自动重连并恢复当前可见订阅。
+
+```json
+{"event":"ws_event_presence","data":{"subscription_id":1,"items":[{"user_id":42,"online_status":0},{"user_id":44,"online_status":3}]}}
+```
+
+## 单设备登录
+
+- 每个账号只保留最后一次成功登录的会话。Google、密码和游客登录都会换发 Token；旧 Token 访问受保护的接口返回 HTTP 401，旧 WebSocket 会以 `4409` 关闭，新版 Flutter 退出到登录页，不再重试旧连接。其他后端实例上的空闲旧连接由每 5 秒一次的检查关闭，发送消息前也会核对会话。
+- 启动时自动新增 `app_users.login_session_id`。升级前签发的 Token 不含会话 ID，部署后已有客户端需要重新登录一次。登录不会修改注册时的 `device_id`，不影响游客账户匹配或设备首次奖励。
+
 ## LiveKit 1:1 video calls (foreground pilot)
 
 - Set `LIVEKIT_URL` (`wss://…`), `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` on the API service. The client must not receive the secret. Without these variables, the new routes return `503`; legacy call routes are unchanged.
