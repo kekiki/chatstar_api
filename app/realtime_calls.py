@@ -276,7 +276,9 @@ class RealtimeCalls:
             return pair
 
         def can_subscribe(participant):
-            return participant.get('permission', {}).get('canSubscribe')
+            permission = participant.get('permission') or {}
+            # LiveKit's Twirp response can use proto field names.
+            return permission.get('canSubscribe', permission.get('can_subscribe')) is True
 
         async def publish_payment(payment):
             call.payment_ack.clear()

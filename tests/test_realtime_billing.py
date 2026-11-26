@@ -167,7 +167,8 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
     asyncio.run(run())
 
 
-def test_rtc_restores_subscriptions_during_paid_period_without_recharging(environment, monkeypatch):
+@pytest.mark.parametrize('subscribe_field', ['canSubscribe', 'can_subscribe'])
+def test_rtc_restores_subscriptions_during_paid_period_without_recharging(environment, monkeypatch, subscribe_field):
     from app import realtime_calls as service
     from app.realtime_billing import MeterUpdate
 
@@ -178,12 +179,12 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
         monkeypatch.setattr(service, 'now', lambda: clock.now)
         restored = asyncio.Event()
         rejoined = asyncio.Event()
-        peers = {str(user): {'permission': {'canSubscribe': False}, 'tracks': [
+        peers = {str(user): {'permission': {subscribe_field: False}, 'tracks': [
             {'source': 'CAMERA', 'sid': f'video-{user}'}, {'source': 'MICROPHONE', 'sid': f'audio-{user}'},
         ]} for user in (1, 2)}
 
         async def grant(_room, user, _peer):
-            peers[str(user)]['permission']['canSubscribe'] = True
+            peers[str(user)]['permission'][subscribe_field] = True
             if rejoined.is_set():
                 restored.set()
 
@@ -208,16 +209,16 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
                     await asyncio.sleep(0.001)
                 assert await store.acknowledge_payment(call, 1, 'a', call.payment.period)
                 rejoined.set()
-                peers['2'] = peers['2'] | {'permission': {'canSubscribe': False}}
+                peers['2'] = peers['2'] | {'permission': {subscribe_field: False}}
                 await restored.wait()
-                assert peers['2']['permission']['canSubscribe']
+                assert peers['2']['permission'][subscribe_field]
                 assert config.open_media.await_args.args == (call.room, 2, peers['1'])
                 assert config.open_media.await_count == 3
                 meter.debit.assert_not_awaited()
 
                 # An unsubscribed participant after the deadline must not trigger a new debit.
                 clock.now = deadline
-                peers['2']['permission']['canSubscribe'] = False
+                peers['2']['permission'][subscribe_field] = False
                 await call.billing_task
                 assert call.state == 'ended'
                 meter.debit.assert_not_awaited()

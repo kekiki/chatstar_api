@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
 from app.models import Gift, GiftRecord, User
@@ -89,8 +90,13 @@ async def send_gift(
         receiver_id=receiver.user_id,
     )
     db.add(record)
+    receiver_is_ai = is_ai_anchor(receiver)
+    message = None
+    if not receiver_is_ai:
+        message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
 
+    message_id = message.id if message is not None else None
     gift_sender_id = user.user_id
     anchor_id = receiver.user_id
     gift_id = gift.id
@@ -104,7 +110,10 @@ async def send_gift(
     if receiver_is_anchor:
         background_tasks.add_task(ws_manager.send_to_user, anchor_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
-    background_tasks.add_task(background_chat_task, sender_id=anchor_id, receiver_id=gift_sender_id)
+    if receiver_is_ai:
+        background_tasks.add_task(background_chat_task, sender_id=anchor_id, receiver_id=gift_sender_id)
+    else:
+        background_tasks.add_task(deliver_pending_chat_messages, anchor_id, message_id=message_id)
 
     return {
         "code": 200,
@@ -117,18 +126,14 @@ async def background_chat_task(sender_id: int, receiver_id: int):
         delay_sec = random.uniform(5, 20)
         await asyncio.sleep(delay_sec)
 
-        reply_text = random.choice(GIFT_REPLY_MESSAGES)
         async with AsyncSessionLocal() as db:
-            result = await db.execute(select(User).where(User.user_id == receiver_id))
-            anchor = result.scalar_one_or_none()
-            if not anchor:
-                # logger.warning("AI reply skipped, receiver not found user_id=%s", receiver_id)
+            participants = await db.scalars(select(User).where(User.user_id.in_((sender_id, receiver_id))))
+            users = {user.user_id: user for user in participants}
+            anchor, recipient = users.get(sender_id), users.get(receiver_id)
+            if not is_ai_anchor(anchor) or recipient is None or recipient.is_review:
                 return
 
-            if anchor.is_review:
-                # logger.warning("AI reply skipped, receiver offline user_id=%s", receiver_id)
-                return
-            
+            reply_text = random.choice(GIFT_REPLY_MESSAGES)
             await send_chat_message(db=db, sender_id=sender_id, receiver_id=receiver_id, msg_type='text', content=reply_text)
             await db.commit()
     except Exception:

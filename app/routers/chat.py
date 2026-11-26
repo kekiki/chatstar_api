@@ -1,6 +1,5 @@
 """
-Chat routes: history via REST, everything else over WebSocket.
-WebSocket is also used by the notification service (balance/order/gift pack pushes).
+Send chat messages via REST and deliver them over WebSocket.
 """
 import asyncio
 import datetime
@@ -16,6 +15,7 @@ from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.activity import track_user_activity
+from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.config import ALGORITHM, SECRET_KEY
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal, get_db
@@ -23,10 +23,12 @@ from app.models import Gift, User, ChatMessage, Call, SimulatedBilling, Realtime
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT, TRANSACTION_NEW_REWARD, ASSET_CALL_CARD, ASSET_MATCH_CARD
 from app.schemas import SendMessageRequest
 from app.security import current_user
-from app.tools import add_transaction, send_chat_message, userinfo_assets_payload, send_new_user_reward_notification, send_new_user_welcome_notification
+from app.tools import (
+    add_transaction, send_chat_message, send_new_user_reward_notification,
+    send_new_user_welcome_notification, send_userinfo_assets_notification, userinfo_assets_payload,
+)
 from app.wallet import locked_wallet
-from app.ws_manager import ws_manager
-from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED
+from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 from app.openai_client import ai_client
 
 logger = logging.getLogger(__name__)
@@ -54,15 +56,7 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
         gift = await db.get(Gift, data.gift_id)
         if not gift:
             raise HTTPException(404, "Gift not found")
-        payload = {
-            "gift_id": gift.id,
-            "gift_name": gift.gift_name,
-            "gift_icon": gift.gift_icon,
-            "gift_price": gift.gift_price,
-            "gift_animation": gift.gift_animation,
-            "count": max(1, data.gift_count),
-        }
-        return json.dumps(payload, ensure_ascii=False)
+        return gift_message_content(gift, max(1, data.gift_count))
     raise HTTPException(400, f"unsupported msg_type: {data.msg_type}")
 
 
@@ -112,6 +106,7 @@ async def send_message(
 
     sender_id = user.user_id
     receiver_id = data.receiver_id
+    receiver = None
     anchor_income = 0
     if not call_active and not user.is_review:
         # Lock both wallets in a stable order; only ordinary users pay to message.
@@ -138,28 +133,30 @@ async def send_message(
                                       transaction_type=TRANSACTION_CHAT, db=db, notify=False)
                 anchor_income = CHAT_MESSAGE_DIAMOND_COST
 
-    message = ChatMessage(
-        msg_no=uuid.uuid4().hex,
-        sender_id=user.user_id,
-        receiver_id=data.receiver_id,
-        msg_type=data.msg_type,
-        content=content,
-    )
+    if receiver is None:
+        receiver = await db.scalar(select(User).where(User.user_id == receiver_id))
+        if receiver is None:
+            raise HTTPException(status_code=404, detail="Receiver not found")
 
-    db.add(message)
+    message = store_chat_message(db, sender_id, receiver_id, data.msg_type, content)
     await db.flush()
 
     message_dict = message.to_dict()
     before_id = message.id
     receiver_assets = userinfo_assets_payload(receiver) if anchor_income else None
+    receiver_is_ai = is_ai_anchor(receiver)
+    should_auto_reply = receiver_is_ai and not receiver.is_review
 
     await db.commit()
 
     if anchor_income:
         background_tasks.add_task(ws_manager.send_to_user, receiver_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
-    # 所有消息类型均触发AI异步回复(图片/视频/礼物转成事件描述让AI自然反应)
-    background_tasks.add_task(background_chat_task, sender_id=sender_id, receiver_id=receiver_id, content=content, before_id=before_id, msg_type=data.msg_type)
+    if should_auto_reply:
+        background_tasks.add_task(background_chat_task, sender_id=sender_id, receiver_id=receiver_id,
+                                  content=content, before_id=before_id, msg_type=data.msg_type)
+    elif not receiver_is_ai:
+        background_tasks.add_task(deliver_pending_chat_messages, receiver_id, message_id=before_id)
 
     return {"code": 200, "data": message_dict}
 
@@ -223,10 +220,7 @@ async def background_chat_task(sender_id: int, receiver_id: int, content: str, b
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(User).where(User.user_id == receiver_id))
             anchor = result.scalar_one_or_none()
-            if not anchor:
-                return
-
-            if anchor.is_review:
+            if not is_ai_anchor(anchor) or anchor.is_review:
                 return
 
             lang_code = anchor.language_code
@@ -317,7 +311,7 @@ async def _user_replied_today(db: AsyncSession, user_id: int) -> bool:
 
 
 async def _pick_random_anchor(db: AsyncSession, user_id: int, recent_anchor_ids: set) -> Optional[User]:
-    """随机选取一位在线池中的主播, 尽量避开近期已发过的。"""
+    """随机选取一位主播（含真人主播），避开近期已发过的。"""
     conds = [User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id]
     if recent_anchor_ids:
         conds.append(User.user_id.not_in(recent_anchor_ids))
@@ -498,16 +492,7 @@ async def _handle_ws_action(user_id: int, raw: str) -> dict:
 
 @router.websocket("/ws/connect")
 async def ws_connect(websocket: WebSocket, token: str = Query(...)):
-    """WebSocket endpoint for chat and notifications.
-
-    Client -> Server actions:
-      {"action": "ping"}
-      {"action": "read_messages", "data": {"peer_id": 123}}
-      {"action": "get_conversations"}
-    Server -> Client events:
-      init / chat_message / offline_messages / conversations /
-      read_ack / pong / error
-    """
+    """Receive chat and notification events and replay undelivered human chat on connect."""
     user_id = _decode_ws_token(token)
     if not user_id:
         log_event(logger, logging.WARNING, "websocket.rejected", reason="invalid_token")
@@ -530,6 +515,7 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
             result = await db.execute(select(User).where(User.user_id == user_id))
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor) if user is not None else None
+            replay_offline = user is not None and not is_ai_anchor(user)
             if user and not user.is_review and not user.is_reward_received:
                 user = await locked_wallet(db, user_id)
                 if user and not user.is_review and not user.is_reward_received:
@@ -553,21 +539,8 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
                     await send_userinfo_assets_notification(user)
                     await send_new_user_reward_notification(user)
 
-        #     result = await db.execute(
-        #         select(ChatMessage)
-        #         .where(ChatMessage.receiver_id == user_id, ChatMessage.is_delivered.is_(False))
-        #         .order_by(ChatMessage.id.asc())
-        #         .limit(500)
-        #     )
-        #     offline_msgs = result.scalars().all()
-        #     if offline_msgs:
-        #         await websocket.send_text(json.dumps({
-        #             "event": "offline_messages",
-        #             "data": [m.to_dict() | {"user_id": m.sender_id if m.sender_id != user_id else m.receiver_id, 'is_self_sent': m.sender_id == user_id} for m in offline_msgs],
-        #         }, ensure_ascii=False))
-        #         for m in offline_msgs:
-        #             m.is_delivered = True
-        #         await db.commit()
+        if replay_offline:
+            await deliver_pending_chat_messages(user_id)
 
         # Record only after the connection setup session has been released.
         if activity_user is not None:

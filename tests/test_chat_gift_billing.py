@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager, closing
 import sqlite3
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi import Depends, FastAPI, Header
 from fastapi.testclient import TestClient
@@ -19,15 +20,20 @@ def billing_api(tmp_path, monkeypatch):
         monkeypatch.setenv(key, "test")
 
     from app import database
-    from app.models import Call, Gift, SimulatedBilling, User
-    from app.routers import chat, gifts
+    from app.models import Gift, User
+    from app.routers import chat, gifts, transactions
+    from app.security.jwt import create_token
 
     path = tmp_path / "chat-gift-billing.sqlite"
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
     sessions = async_sessionmaker(engine, autoflush=False)
     monkeypatch.setattr(database, "AsyncSessionLocal", sessions)
-    monkeypatch.setattr(chat, "background_chat_task", lambda **kwargs: None)
-    monkeypatch.setattr(gifts, "background_chat_task", lambda **kwargs: None)
+    monkeypatch.setattr(chat, "AsyncSessionLocal", sessions)
+    chat_reply, gift_reply = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(chat, "background_chat_task", chat_reply)
+    monkeypatch.setattr(gifts, "background_chat_task", gift_reply)
+    monkeypatch.setattr(chat, "solicit_chat_task", AsyncMock())
+    monkeypatch.setattr(chat, "track_user_activity", AsyncMock())
 
     @asynccontextmanager
     async def lifespan(_):
@@ -36,9 +42,9 @@ def billing_api(tmp_path, monkeypatch):
                 await conn.run_sync(database.Base.metadata.create_all)
             async with sessions.begin() as db:
                 db.add_all([
-                    User(user_id=10, balance=20, chat_card_num=1),
+                    User(user_id=10, balance=20, chat_card_num=1, is_reward_received=True),
                     User(user_id=20, balance=0, is_anchor=True),
-                    User(user_id=30, balance=0, is_anchor=True),
+                    User(user_id=30, balance=0, is_anchor=True, is_real=True, is_reward_received=True),
                     Gift(id=1, gift_name="Rose", gift_price=15),
                 ])
             yield
@@ -51,14 +57,36 @@ def billing_api(tmp_path, monkeypatch):
     app = FastAPI(lifespan=lifespan)
     app.include_router(chat.router)
     app.include_router(gifts.router)
+    app.include_router(transactions.router)
     app.dependency_overrides[chat.current_user] = current_user
     app.dependency_overrides[gifts.current_user] = current_user
+    app.dependency_overrides[transactions.current_user_readonly] = current_user
     with TestClient(app) as client:
         def query(sql):
             with closing(sqlite3.connect(path)) as conn, conn:
                 return conn.execute(sql).fetchall()
 
-        yield SimpleNamespace(client=client, query=query)
+        def connect(user_id):
+            token = create_token({"sub": str(user_id)})
+            return client.websocket_connect(f"/api/ws/connect?token={token}")
+
+        yield SimpleNamespace(client=client, query=query, connect=connect, chat_reply=chat_reply,
+                              gift_reply=gift_reply, sessions=sessions)
+
+
+def test_transactions_are_paginated_newest_first(billing_api):
+    billing_api.query("""INSERT INTO app_transactions (id, user_id, amount, created_time) VALUES
+        (1, 10, -10, '2026-01-02 12:00:00'),
+        (2, 10, -15, '2026-01-02 12:00:00'),
+        (3, 10, 100, '2026-01-01 12:00:00'),
+        (4, 20, 15, '2026-01-03 12:00:00')
+    """)
+    for page, expected_ids in enumerate(([2], [1], [3]), start=1):
+        response = billing_api.client.get("/api/user/transactions", params={"page": page, "page_size": 1})
+        assert response.status_code == 200
+        data = response.json()["data"]
+        assert data["total"] == 3
+        assert [item["id"] for item in data["items"]] == expected_ids
 
 
 def test_chat_card_charges_user_and_credits_anchor(billing_api):
@@ -111,3 +139,103 @@ def test_gift_payment_credits_anchor(billing_api):
     assert billing_api.query("SELECT user_id, amount, transaction_type FROM app_transactions ORDER BY id") == [
         (10, -15, 1), (20, 15, 1)
     ]
+
+
+@pytest.mark.parametrize("message", [
+    {"content": "hello"},
+    {"msg_type": "image", "media_url": "https://example.test/image.jpg"},
+    {"msg_type": "video", "media_url": "https://example.test/video.mp4"},
+    {"msg_type": "gift", "gift_id": 1, "gift_count": 2},
+])
+def test_chat_to_real_anchor_delivers_original_message_without_ai_reply(billing_api, message):
+    api = billing_api
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        ws.receive_json()  # Wait for socket setup before sending.
+        response = api.client.post("/api/chat/send", json={"receiver_id": 30, **message}).json()
+        assert response["code"] == 200
+        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
+        assert ws.receive_json() == {
+            "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 10},
+        }
+    assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 1)]
+    api.chat_reply.assert_not_awaited()
+
+
+def test_real_anchor_reply_is_delivered_to_ordinary_user_without_ai_reply(billing_api):
+    api = billing_api
+    with api.connect(10) as ws:
+        ws.send_json({"action": "ping"})
+        ws.receive_json()
+        response = api.client.post("/api/chat/send", headers={"user-id": "30"},
+                                   json={"receiver_id": 10, "content": "real reply"}).json()
+        assert response["code"] == 200
+        assert ws.receive_json() == {
+            "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 30},
+        }
+    assert api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
+    api.chat_reply.assert_not_awaited()
+
+
+def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
+    api = billing_api
+    api.query("UPDATE app_users SET balance = 50 WHERE user_id = 10")
+    response = api.client.post("/api/user/sendGift", json={"user_id": 30, "gift_id": 1, "num": 2})
+    assert response.json() == {"code": 200, "data": {}}
+    assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 0)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        push = ws.receive_json()
+        assert push["event"] == "ws_event_send_chat_message"
+        assert push["data"]["type"] == "gift"
+        assert push["data"]["user_id"] == 10
+        assert push["data"]["content"] == {
+            "gift_id": 1, "gift_name": "Rose", "gift_price": 15, "count": 2,
+            "gift_icon": None, "gift_animation": None,
+        }
+        assert ws.receive_json()["event"] == "error"  # Socket loop resumed after replay.
+
+    assert api.query("SELECT is_delivered FROM chat_messages") == [(1,)]
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        assert ws.receive_json()["event"] == "error"  # Delivered messages are not replayed again.
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    api.gift_reply.assert_not_awaited()
+
+
+def test_paid_gift_to_online_real_anchor_only_delivers_after_success(billing_api):
+    api = billing_api
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        ws.receive_json()
+        gift = {"user_id": 30, "gift_id": 1}
+        assert api.client.post("/api/user/sendGift", json=gift | {"num": 2}).json()["code"] == 2001
+        assert api.client.post("/api/user/sendGift", json=gift).json()["code"] == 200
+        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
+        push = ws.receive_json()
+        assert push["event"] == "ws_event_send_chat_message"
+        assert push["data"]["type"] == "gift"
+        assert push["data"]["content"]["count"] == 1
+    assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 1)]
+    api.gift_reply.assert_not_awaited()
+
+
+def test_ai_anchor_keeps_chat_and_paid_gift_auto_replies(billing_api):
+    api = billing_api
+    assert api.client.post("/api/chat/send", json={"receiver_id": 20, "content": "hello"}).json()["code"] == 200
+    assert api.client.post("/api/user/sendGift", json={"user_id": 20, "gift_id": 1}).json()["code"] == 200
+    api.chat_reply.assert_awaited_once()
+    api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)
+
+
+def test_solicitation_can_select_real_anchor(billing_api):
+    from app.routers.chat import _pick_random_anchor
+
+    async def pick_with_ai_anchor_excluded():
+        async with billing_api.sessions() as db:
+            return await _pick_random_anchor(db, 10, {20})
+
+    anchor = billing_api.client.portal.call(pick_with_ai_anchor_excluded)
+    assert anchor is not None and anchor.user_id == 30 and anchor.is_real
