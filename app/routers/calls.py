@@ -1,10 +1,11 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from typing import Optional
 
 from app.call_fees import (
-    CallDebit, MATCH_FREE_SECONDS, RTC_CALL_TYPES, apply_call_debit, initial_debit,
+    CallDebit, MATCH_FREE_SECONDS, RTC_CALL_TYPES, anchor_income, apply_call_debit, call_price as whole_price,
+    call_wallets, change_anchor_income, initial_debit, refund_call_debit,
 )
 from app.logging_config import log_event
 from app.online_status import get_online_status
@@ -39,6 +40,10 @@ SIMULATED_START_WINDOW = datetime.timedelta(minutes=2)
 
 def _call_now():
     return datetime.datetime.now()
+
+
+def _legacy_segment_seconds(call):
+    return MATCH_FREE_SECONDS if call.call_type == CALL_TYPE_MATCH and not call.is_paid else 60
 
 
 def _simulated_payment_state(billing: SimulatedBilling, now):
@@ -94,19 +99,21 @@ async def prepare_call(
     """Select a video and quote a price without taking a card or diamonds."""
     if data.call_type not in (CALL_TYPE_CALL, CALL_TYPE_AIB, CALL_TYPE_MATCH):
         raise HTTPException(status_code=400, detail="Not a simulated call type")
+    if user.is_anchor:
+        raise HTTPException(status_code=400, detail="Simulated calls require a regular user and an anchor video")
 
     is_match = data.call_type == CALL_TYPE_MATCH
     query = select(Media, User.call_price).join(User, User.user_id == Media.user_id).where(
         Media.video_type == 1, Media.is_video.is_(True), Media.url != "",
+        User.is_anchor.is_(True), User.call_price >= 0,
     )
     if not is_match:
         query = query.where(Media.user_id == data.peer_id)
     candidates = (await db.execute(query)).all()
     if not candidates:
         raise HTTPException(status_code=400, detail="No call video available")
-    media, price = random.choice(candidates)
-    if price is None or price < 0:
-        raise HTTPException(status_code=400, detail="Invalid call price")
+    media, quoted_price = random.choice(candidates)
+    price = whole_price(quoted_price)
     if initial_debit(user, price, is_match) is None:
         return {"code": 2001, "msg": "Insufficient balance"}
 
@@ -120,6 +127,7 @@ async def prepare_call(
 @router.post("/call/create")
 async def createCall(
     data: CreateCallRequest,
+    background: BackgroundTasks,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function")
 ):
@@ -127,42 +135,49 @@ async def createCall(
 
     if data.call_type in RTC_CALL_TYPES:
         raise HTTPException(status_code=400, detail="Use the real-time call endpoint")
+    if data.call_type != CALL_TYPE_LIVE and user.is_anchor:
+        raise HTTPException(status_code=400, detail="Simulated calls require a regular payer")
 
     used_card = False
     call_price = 0
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
-        media_result = await db.execute(select(Media).where(Media.video_type == 1, Media.is_video == True))
+        media_result = await db.execute(select(Media).join(User, User.user_id == Media.user_id).where(
+            Media.video_type == 1, Media.is_video.is_(True), User.is_anchor.is_(True), User.call_price >= 0))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create match call failed")
     
-        await locked_wallet(db, user.user_id)
-        await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
+        media = random.choice(medias)
+        user, anchor = await call_wallets(db, user.user_id, media.user_id)
+        if user is None:
+            raise HTTPException(status_code=409, detail="Invalid call participants")
         debit = initial_debit(user, 0, True)
         if debit is None:
             log_event(logger, logging.INFO, "call.rejected", operation="create",
                       user_id=user.user_id, reason="insufficient_balance", call_type=data.call_type)
             return {"code": 2001, "msg": "Insufficient balance"}
-        await apply_call_debit(db, user, debit, True)
+        await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
+        await apply_call_debit(db, user, debit, True, notify=False)
+        _notify_assets_after_commit(background, user)
         used_card = debit.used_card
-
-        media = random.choice(medias)
-        result = await db.execute(select(User).where(User.user_id == media.user_id))
-        anchor = result.scalar_one_or_none()
-        if not anchor:
-            raise HTTPException(status_code=404, detail="User not found")
-
-        call_price = anchor.call_price
+        try:
+            call_price = whole_price(anchor.call_price)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid call price") from exc
         free_seconds = MATCH_FREE_SECONDS
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
             url=media.url,
             call_type=data.call_type,
+            legacy_first_diamond_charge=0,
+            legacy_call_price=call_price,
+            created_time=_call_now(),
+            updated_time=_call_now(),
         )
         db.add(call)
-        await send_user_be_followed_or_liked_notification(user, anchor, db)
+        await send_user_be_followed_or_liked_notification(user, anchor, db, background=background)
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
@@ -221,24 +236,29 @@ async def createCall(
         }
     
     else:
-        result = await db.execute(select(User).where(User.user_id == data.peer_id))
-        anchor = result.scalar_one_or_none()
-        if not anchor:
-            raise HTTPException(status_code=404, detail="User not found")
-
         media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type == 1, Media.is_video == True))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create call failed")
 
-        call_price = anchor.call_price
-        await locked_wallet(db, user.user_id)
+        user, anchor = await call_wallets(db, user.user_id, data.peer_id)
+        if user is None:
+            raise HTTPException(status_code=409, detail="Invalid call participants")
+        try:
+            call_price = whole_price(anchor.call_price)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid call price") from exc
         debit = initial_debit(user, call_price, False)
         if debit is None:
             log_event(logger, logging.INFO, "call.rejected", operation="create",
                       user_id=user.user_id, reason="insufficient_balance", call_type=data.call_type)
             return {"code": 2001, "msg": "Insufficient balance"}
-        await apply_call_debit(db, user, debit, False)
+        await apply_call_debit(db, user, debit, False, notify=False)
+        income = anchor_income(debit, call_price, is_match=False, first=True)
+        await change_anchor_income(db, anchor, income, False)
+        _notify_assets_after_commit(background, user)
+        if income:
+            _notify_assets_after_commit(background, anchor)
         used_card = debit.used_card
         free_seconds = debit.initial_free_seconds
         is_paid = not used_card
@@ -250,9 +270,13 @@ async def createCall(
             url=media.url,
             call_type=data.call_type,
             is_paid=is_paid,
+            legacy_first_diamond_charge=0 if used_card else debit.amount,
+            legacy_call_price=call_price,
+            created_time=_call_now(),
+            updated_time=_call_now(),
         )
         db.add(call)
-        await send_user_be_followed_or_liked_notification(user, anchor, db)
+        await send_user_be_followed_or_liked_notification(user, anchor, db, background=background)
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
@@ -280,9 +304,9 @@ async def renewCall(
         if data.billing_period < billing.billing_period or now < billing.paid_until:
             return _simulated_payment_state(billing, now)
 
-        wallet = await locked_wallet(db, user.user_id)
+        wallet, anchor = await call_wallets(db, call.user_id, call.anchor_id)
         if wallet is None:
-            raise HTTPException(status_code=404, detail="User not found")
+            raise HTTPException(status_code=409, detail="Invalid call participants")
         if (wallet.balance or 0) < billing.call_price:
             call.is_ended = True
             call.updated_time = billing.paid_until
@@ -291,13 +315,17 @@ async def renewCall(
                                         int(_simulated_duration(billing, call.updated_time)))
             return {"code": 2001, "msg": "Insufficient balance"}
         debit = CallDebit(ASSET_DIAMOND, billing.call_price, 60)
-        await apply_call_debit(db, wallet, debit, call.call_type == CALL_TYPE_MATCH, notify=False)
+        is_match = call.call_type == CALL_TYPE_MATCH
+        await apply_call_debit(db, wallet, debit, is_match, notify=False)
+        await change_anchor_income(db, anchor, debit.amount, is_match)
         now = _call_now()
         billing.billing_period += 1
         billing.paid_until = now + datetime.timedelta(seconds=debit.seconds)
         call.updated_time = now
         call.is_paid = True
         _notify_assets_after_commit(background, wallet)
+        if debit.amount:
+            _notify_assets_after_commit(background, anchor)
         return _simulated_payment_state(billing, now)
 
     result = await db.execute(select(User).where(User.user_id == call.anchor_id))
@@ -305,8 +333,8 @@ async def renewCall(
     if not anchor:
         raise HTTPException(status_code=404, detail="Anchor not found")
         
-    await locked_wallet(db, user.user_id)
     if call.call_type == CALL_TYPE_LIVE:
+        await locked_wallet(db, user.user_id)
         if (call.updated_time - call.created_time).total_seconds() < 30:
             live_price = int(anchor.call_price * 3)
             if (user.balance or 0) >= live_price:
@@ -322,10 +350,31 @@ async def renewCall(
         if call.is_ended:
             raise HTTPException(status_code=404, detail="Call did ended")
 
-        if (user.balance or 0) >= anchor.call_price:
-            await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, anchor.call_price, 60),
-                                   call.call_type == CALL_TYPE_MATCH)
-            call.updated_time = datetime.datetime.now()
+        # The old client sends only call_id. Lock the call and treat all
+        # repeated requests within the same paid window as successful no-ops.
+        now = _call_now()
+        paid_until = call.legacy_paid_until or (
+            max(call.created_time, call.updated_time) + datetime.timedelta(seconds=_legacy_segment_seconds(call))
+        )
+        if now < paid_until:
+            return {"code": 200, "data": {}}
+        user, anchor = await call_wallets(db, call.user_id, call.anchor_id)
+        if user is None:
+            raise HTTPException(status_code=409, detail="Invalid call participants")
+        try:
+            price = call.legacy_call_price if call.legacy_call_price is not None else whole_price(anchor.call_price)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid call price") from exc
+        if (user.balance or 0) >= price:
+            is_match = call.call_type == CALL_TYPE_MATCH
+            await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match, notify=False)
+            await change_anchor_income(db, anchor, price, is_match)
+            if price:
+                _notify_assets_after_commit(background, user)
+                _notify_assets_after_commit(background, anchor)
+            call.updated_time = _call_now()
+            call.legacy_paid_until = call.updated_time + datetime.timedelta(seconds=60)
+            call.legacy_call_price = price
             call.is_paid = True
         else:
             log_event(logger, logging.INFO, "call.rejected", operation="renew",
@@ -355,9 +404,9 @@ async def startCall(
         if now >= billing.start_expires_at:
             raise HTTPException(status_code=409, detail="Call preparation expired")
 
-        wallet = await locked_wallet(db, user.user_id)
+        wallet, anchor = await call_wallets(db, call.user_id, call.anchor_id)
         if wallet is None:
-            raise HTTPException(status_code=404, detail="User not found")
+            raise HTTPException(status_code=409, detail="Invalid call participants")
         now = _call_now()
         if now >= billing.start_expires_at:
             raise HTTPException(status_code=409, detail="Call preparation expired")
@@ -368,6 +417,9 @@ async def startCall(
         if is_match:
             await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
         await apply_call_debit(db, wallet, debit, is_match, notify=False)
+        income = anchor_income(debit, billing.call_price, is_match=is_match, first=True)
+        await change_anchor_income(db, anchor, income, is_match)
+        billing.first_income_credited = income > 0
         now = _call_now()
         billing.used_card = debit.used_card
         billing.free_seconds = debit.initial_free_seconds
@@ -377,13 +429,20 @@ async def startCall(
         call.updated_time = now
         call.is_paid = not is_match and not debit.used_card
         _notify_assets_after_commit(background, wallet)
-        anchor = await db.scalar(select(User).where(User.user_id == call.anchor_id))
-        if anchor is not None:
-            await send_user_be_followed_or_liked_notification(wallet, anchor, db, background=background)
+        if income:
+            _notify_assets_after_commit(background, anchor)
+        await send_user_be_followed_or_liked_notification(wallet, anchor, db, background=background)
         log_event(logger, logging.INFO, "call.playback_started", user_id=user.user_id, call_id=call.id)
         return _simulated_payment_state(billing, now)
 
-    call.created_time = datetime.datetime.now()
+    if call.call_type == CALL_TYPE_LIVE:
+        call.created_time = datetime.datetime.now()
+    elif call.is_ended:
+        raise HTTPException(status_code=409, detail="Call is not active")
+    elif call.legacy_paid_until is None:
+        call.created_time = _call_now()
+        call.updated_time = call.created_time
+        call.legacy_paid_until = call.created_time + datetime.timedelta(seconds=_legacy_segment_seconds(call))
     log_event(logger, logging.DEBUG, "call.started", user_id=user.user_id, call_id=call.id)
     return {
         "code": 200,
@@ -417,21 +476,30 @@ async def endCall(
         duration = (call.updated_time - call.created_time).total_seconds()
 
     if not data.user_hangup and call.is_paid and (ended_at - call.created_time).total_seconds() < 30:
-        if billing is None:
+        if billing is None and call.legacy_first_diamond_charge is None:
             anchor = await db.scalar(select(User).where(User.user_id == call.anchor_id))
             if not anchor:
                 raise HTTPException(status_code=404, detail="Anchor not found")
             # Legacy calls did not store the debited price. Preserve their ledger behavior.
             await add_transaction(user, anchor.call_price, asset_type=ASSET_DIAMOND,
                                   transaction_type=TRANSACTION_REFUND, db=db)
-        elif billing.call_price > 0:
-            wallet = await locked_wallet(db, user.user_id)
-            if wallet is None:
-                raise HTTPException(status_code=404, detail="User not found")
-            wallet.balance = (wallet.balance or 0) + billing.call_price
-            await add_transaction(wallet, billing.call_price, asset_type=ASSET_DIAMOND,
-                                  transaction_type=TRANSACTION_REFUND, db=db, notify=False)
-            _notify_assets_after_commit(background, wallet)
+        else:
+            if billing is None:
+                refund_price = call.legacy_first_diamond_charge
+                reverse_income = refund_price > 0
+            else:
+                refund_price = billing.call_price if billing.billing_period == 1 and not billing.used_card else 0
+                reverse_income = billing.first_income_credited
+            ids = (call.user_id, call.anchor_id) if reverse_income else (call.user_id,)
+            if refund_price <= 0:
+                ids = ()
+            wallets = {uid: await locked_wallet(db, uid) for uid in sorted(ids)}
+            if (wallet := wallets.get(call.user_id)) is not None:
+                await refund_call_debit(db, wallet, CallDebit(ASSET_DIAMOND, refund_price, 60))
+                _notify_assets_after_commit(background, wallet)
+            if (anchor := wallets.get(call.anchor_id)) is not None:
+                await change_anchor_income(db, anchor, -refund_price, False)
+                _notify_assets_after_commit(background, anchor)
 
     if call.call_type == CALL_TYPE_CALL:
         await add_task_progress(db, user.user_id, TYPE_ACTIVE_CALL, int(duration))
@@ -467,7 +535,8 @@ async def get_call_records(
             SimulatedBilling.call_id == Call.id, SimulatedBilling.billing_period == 0,
         ).correlate(Call).exists(),
         ~select(RealtimeBilling.session_id).where(
-            RealtimeBilling.call_id == Call.id, RealtimeBilling.opened.is_(False),
+            RealtimeBilling.call_id == Call.id, or_(RealtimeBilling.opened.is_(False),
+                (RealtimeBilling.billing_period == 1) & (RealtimeBilling.applied_period == 0)),
         ).exists(),
     )
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))

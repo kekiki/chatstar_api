@@ -8,13 +8,14 @@ from sqlalchemy import select, update
 
 from app import database
 from app.call_fees import (
-    CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, CallDebit, apply_call_debit, initial_debit,
+    CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, CallDebit, anchor_income, apply_call_debit, call_wallets,
+    change_anchor_income, initial_debit, refund_call_debit,
 )
 from app.models import Call, RealtimeBilling
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
-from app.models.transaction import ASSET_CALL_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_REFUND
+from app.models.transaction import ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
-from app.tools import add_transaction, send_userinfo_assets_notification
+from app.tools import send_userinfo_assets_notification
 from app.wallet import locked_wallet
 
 
@@ -28,11 +29,12 @@ class MeterUpdate:
     used_card: bool
     free_seconds: int
     opened: bool
+    period: int = 1
 
     def to_wire(self, price, is_match):
         return {'remaining_ms': max(0, math.ceil((self.paid_until - now()).total_seconds() * 1000)),
                 'used_card': self.used_card, 'free_seconds': self.free_seconds,
-                'call_price': price, 'is_match': is_match}
+                'call_price': price, 'is_match': is_match, 'billing_period': self.period}
 
 
 class RealtimeMeter:
@@ -47,65 +49,91 @@ class RealtimeMeter:
         async with self.factory.begin() as db:
             if await db.get(RealtimeBilling, call.id) is None:
                 db.add(RealtimeBilling(session_id=call.id, caller_id=call.caller, callee_id=call.callee,
-                                       is_match=call.is_match, price=call.price))
+                                       payer_id=call.payer_id, is_match=call.is_match, price=call.price,
+                                       billing_period=0, applied_period=0))
 
-    async def debit(self, session_id: str) -> MeterUpdate | None:
-        """Lock the meter and wallet. Repeated work in the same interval is a no-op."""
-        wallet = None
+    @staticmethod
+    def _parties(row):
+        payer = row.payer_id if row.payer_id is not None else row.caller_id
+        return payer, row.callee_id if payer == row.caller_id else row.caller_id
+
+    async def open(self, session_id: str) -> MeterUpdate | None:
+        """Charge and credit the first segment together after both clients confirm reception."""
+        wallets = []
         async with self.factory(expire_on_commit=False) as db, db.begin():
             row = await self._locked_meter(db, session_id)
             if row is None or row.finished:
                 return None
-            if row.paid_until is not None and (not row.opened or now() < row.paid_until):
+            if row.opened:
                 return self._snapshot(row)
-
-            payer = await locked_wallet(db, row.caller_id)
+            payer_id, anchor_id = self._parties(row)
+            payer, anchor = await call_wallets(db, payer_id, anchor_id)
             if payer is None:
                 return None
-            first = row.call_id is None
-            if first:
-                debit = initial_debit(payer, row.price, row.is_match)
-                if debit is None:
-                    return None
-                started = now()
-                call = Call(user_id=row.caller_id, anchor_id=row.callee_id, url='',
-                            call_type=CALL_TYPE_RTC_MATCH if row.is_match else CALL_TYPE_RTC,
-                            created_time=started, updated_time=started, is_paid=not debit.used_card)
-                db.add(call)
-                await db.flush()
-                row.call_id = call.id
-                row.first_asset, row.first_amount, row.first_seconds = debit.asset, debit.amount, debit.seconds
-                row.paid_until = started + dt.timedelta(seconds=debit.seconds)
-            else:
-                if (payer.balance or 0) < row.price:
-                    return None
-                debit = CallDebit(ASSET_DIAMOND, row.price, 60)
-                row.paid_until = now() + dt.timedelta(seconds=60)
-                call = await db.get(Call, row.call_id)
-                call.is_paid = True
+            debit = initial_debit(payer, row.price, row.is_match)
+            if debit is None:
+                return None
+            started = now()
+            call = Call(user_id=payer_id, anchor_id=anchor_id, url='',
+                        call_type=CALL_TYPE_RTC_MATCH if row.is_match else CALL_TYPE_RTC,
+                        created_time=started, updated_time=started, is_paid=not row.is_match and not debit.used_card)
+            db.add(call)
+            await db.flush()
+            row.call_id = call.id
+            row.first_asset, row.first_amount, row.first_seconds = debit.asset, debit.amount, debit.seconds
+            row.paid_until = started + dt.timedelta(seconds=debit.seconds)
+            row.opened = True
+            row.billing_period = 1
+            row.applied_period = 0
             await apply_call_debit(db, payer, debit, row.is_match, notify=False)
+            income = anchor_income(debit, row.price, is_match=row.is_match, first=True)
+            await change_anchor_income(db, anchor, income, row.is_match)
+            wallets = [payer] if debit.amount else []
+            if income:
+                wallets.append(anchor)
             result = self._snapshot(row)
-            if debit.amount:
-                wallet = payer
-        if wallet is not None:
-            await self._notify(wallet)
+        await self._notify(*wallets)
         return result
 
-    async def open(self, session_id: str) -> MeterUpdate:
+    async def debit(self, session_id: str) -> MeterUpdate | None:
+        """Renew an opened call. Repeated work in the same interval is a no-op."""
+        wallets = []
+        async with self.factory(expire_on_commit=False) as db, db.begin():
+            row = await self._locked_meter(db, session_id)
+            if row is None or row.finished or not row.opened or row.billing_period is None:
+                return None
+            if row.applied_period != row.billing_period or now() < row.paid_until:
+                return self._snapshot(row)
+            payer_id, anchor_id = self._parties(row)
+            payer, anchor = await call_wallets(db, payer_id, anchor_id)
+            if payer is None or (payer.balance or 0) < row.price:
+                return None
+            debit = CallDebit(ASSET_DIAMOND, row.price, 60)
+            call = await db.get(Call, row.call_id)
+            row.previous_paid_until = row.paid_until
+            row.billing_period += 1
+            row.last_renewed_at = now()
+            row.paid_until = row.last_renewed_at + dt.timedelta(seconds=60)
+            call.is_paid = True
+            await apply_call_debit(db, payer, debit, row.is_match, notify=False)
+            await change_anchor_income(db, anchor, debit.amount, row.is_match)
+            if debit.amount:
+                wallets = [payer, anchor]
+            result = self._snapshot(row)
+        await self._notify(*wallets)
+        return result
+
+    async def acknowledge(self, session_id: str, period: int) -> bool:
+        """Persist the payer device's receipt, idempotently for the same period."""
         async with self.factory.begin() as db:
             row = await self._locked_meter(db, session_id)
-            if not row.opened:
-                started = now()
-                call = await db.get(Call, row.call_id)
-                call.created_time = call.updated_time = started
-                row.paid_until = started + dt.timedelta(seconds=row.first_seconds)
-                row.opened = True
-                if row.is_match:
-                    await add_task_progress(db, row.caller_id, TYPE_MATCH_TIMES)
-            return self._snapshot(row)
+            if row is None or row.finished or not row.opened or row.billing_period != period:
+                return False
+            row.applied_period = period
+            return True
 
     async def finish(self, session_id: str, ended_at: dt.datetime):
-        wallet = None
+        wallets = []
         async with self.factory(expire_on_commit=False) as db, db.begin():
             row = await self._locked_meter(db, session_id)
             if row is None or row.finished:
@@ -114,27 +142,51 @@ class RealtimeMeter:
             if row.call_id is None:
                 return
             call = await db.get(Call, row.call_id)
-            if row.opened:
+            payer_id, anchor_id = self._parties(row)
+            pending = row.billing_period is not None and row.applied_period != row.billing_period
+            if row.opened and not (pending and row.billing_period == 1):
+                if pending:
+                    # The new period committed, but the payer never confirmed it.
+                    # This decision does not depend on process-local call state.
+                    wallets = await self._reverse(db, row, payer_id, anchor_id,
+                                                  CallDebit(ASSET_DIAMOND, row.price, 60), row.price)
+                    row.paid_until = row.previous_paid_until
+                    row.billing_period = row.applied_period
+                    call.is_paid = row.applied_period > 1 or (not row.is_match and row.first_asset == ASSET_DIAMOND)
                 call.is_ended = True
                 call.updated_time = max(call.created_time, min(ended_at, row.paid_until))
-                if not row.is_match:
-                    await add_task_progress(db, row.caller_id, TYPE_ACTIVE_CALL,
+                if row.is_match:
+                    if row.payer_id is not None:  # Older calls recorded this at open.
+                        await add_task_progress(db, payer_id, TYPE_MATCH_TIMES)
+                else:
+                    await add_task_progress(db, payer_id, TYPE_ACTIVE_CALL,
                                             int((call.updated_time - call.created_time).total_seconds()))
             else:
-                # A debit may commit just before LiveKit fails to open media.
-                # Refund the exact asset once, and do not leave a bogus history item.
-                if row.first_amount:
-                    wallet = await locked_wallet(db, row.caller_id)
-                    if wallet is not None:
-                        field = {ASSET_DIAMOND: 'balance', ASSET_CALL_CARD: 'call_card_num',
-                                 ASSET_MATCH_CARD: 'match_card_num'}[row.first_asset]
-                        setattr(wallet, field, (getattr(wallet, field) or 0) + row.first_amount)
-                        await add_transaction(wallet, row.first_amount, row.first_asset, TRANSACTION_REFUND,
-                                              db, notify=False)
+                # A never-acknowledged first segment (or a pre-v2 pending debit)
+                # does not count as a call and must credit back both wallets.
+                debit = self._first_debit(row)
+                income = anchor_income(debit, row.price, is_match=row.is_match, first=True) if row.opened else 0
+                wallets = await self._reverse(db, row, payer_id, anchor_id, debit, income)
                 await db.delete(call)
                 row.call_id = None
-        if wallet is not None:
-            await self._notify(wallet)
+                row.opened = False
+        await self._notify(*wallets)
+
+    @staticmethod
+    def _first_debit(row):
+        return CallDebit(row.first_asset, row.first_amount, row.first_seconds)
+
+    @staticmethod
+    async def _reverse(db, row, payer_id, anchor_id, debit, income):
+        # Refund the wallets originally charged/credited even if roles changed meanwhile.
+        wallets = {}
+        for user_id in sorted({uid for uid, amount in ((payer_id, debit.amount), (anchor_id, income)) if amount}):
+            wallets[user_id] = await locked_wallet(db, user_id)
+        if (payer := wallets.get(payer_id)) is not None:
+            await refund_call_debit(db, payer, debit)
+        if (anchor := wallets.get(anchor_id)) is not None:
+            await change_anchor_income(db, anchor, -income, row.is_match)
+        return [wallet for wallet in wallets.values() if wallet is not None]
 
     async def orphaned(self) -> list[str]:
         async with self.factory() as db:
@@ -158,12 +210,16 @@ class RealtimeMeter:
     @staticmethod
     def _snapshot(row) -> MeterUpdate:
         used_card = row.first_asset != ASSET_DIAMOND
-        return MeterUpdate(row.paid_until, used_card, row.first_seconds if row.is_match or used_card else 0, row.opened)
+        return MeterUpdate(row.paid_until, used_card, row.first_seconds if row.is_match or used_card else 0,
+                           row.opened, row.billing_period or 1)
 
     @staticmethod
-    async def _notify(wallet):
+    async def _notify(*wallets):
+        if not wallets:
+            return
         try:
-            await asyncio.wait_for(send_userinfo_assets_notification(wallet), timeout=1)
+            await asyncio.wait_for(asyncio.gather(*(send_userinfo_assets_notification(wallet) for wallet in wallets),
+                                                  return_exceptions=True), timeout=1)
         except Exception:
             # A push failure must not change the outcome of a committed debit.
             pass

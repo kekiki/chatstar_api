@@ -111,6 +111,25 @@ def _upgrade_app_users(sync_conn) -> None:
     ))
 
 
+def _upgrade_call_billing(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table, ddl in {
+        'realtime_call_billing': {'payer_id': 'INTEGER', 'last_renewed_at': 'TIMESTAMP',
+                                  'previous_paid_until': 'TIMESTAMP', 'billing_period': 'INTEGER',
+                                  'applied_period': 'INTEGER'},
+        'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
+        'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
+                      'legacy_paid_until': 'TIMESTAMP'},
+    }.items():
+        columns = {column['name'] for column in inspector.get_columns(table)}
+        for name, definition in ddl.items():
+            if name not in columns:
+                sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -119,6 +138,7 @@ async def init_db_tables():
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
+        await conn.run_sync(_upgrade_call_billing)
 
 
 # Use function-scoped Depends for these HTTP sessions. Routes and their auth

@@ -1,5 +1,6 @@
 """Process-local signaling for foreground calls, colocated with the WS manager."""
 import asyncio
+import datetime as dt
 import logging
 import time
 from dataclasses import dataclass, field
@@ -13,12 +14,15 @@ from app.ws_manager import ws_manager
 from app.realtime_billing import MeterUpdate, RealtimeMeter, now
 
 EVENT = 'ws_event_realtime_call'
+BILLING_VERSION = 3
 RING_SECONDS = 30
 LEASE_SECONDS = 40
 TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
 MEDIA_READY_SECONDS = 35
+MEDIA_CONFIRM_SECONDS = 8
 MEDIA_POLL_SECONDS = 3
+PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
 
 
@@ -91,12 +95,22 @@ class RealtimeCall:
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
     price: int = 0
     is_match: bool = False
+    payer_id: int = field(kw_only=True)
+    verifying_media: bool = False
+    media_receivers: set[int] = field(default_factory=set)
+    media_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    ended_at: dt.datetime | None = None
     payment: MeterUpdate | None = None
+    payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     billing_task: asyncio.Task | None = field(default=None, repr=False)
 
     @property
     def room(self) -> str:
         return 'chatstar-1v1-' + self.id
+
+    @property
+    def payer(self) -> int:
+        return self.payer_id
 
 
 class RealtimeCalls:
@@ -135,12 +149,13 @@ class RealtimeCalls:
             self.calls.pop(call.id, None)
 
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
-                     device: str, config: LiveKitConfig, *, price: int = 0, is_match: bool = False) -> dict:
+                     device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
+                     is_match: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
-                            price=price, is_match=is_match)
+                            price=price, is_match=is_match, payer_id=payer_id)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
@@ -151,10 +166,13 @@ class RealtimeCalls:
             raise
         if call.state != 'ringing':
             return self.snapshot(call, caller, device)
-        delivered = await self._emit(callee, {
+        invitation = {
             'call_id': call.id, 'state': 'ringing', 'caller_id': caller,
-            'caller_name': caller_name, 'caller_avatar': caller_avatar,
-        })
+            'caller_name': caller_name, 'caller_avatar': caller_avatar, 'billing_version': BILLING_VERSION,
+        }
+        if callee == call.payer:
+            invitation['offer'] = {'call_price': call.price, 'is_match': call.is_match}
+        delivered = await self._emit(callee, invitation)
         if not delivered and call.state == 'ringing':
             self.finish(call, 'unavailable', config)
         return self.snapshot(call, caller, device)
@@ -171,14 +189,32 @@ class RealtimeCalls:
         state = call.state
         if user in call.devices and call.devices[user] != device:
             state = 'handled_elsewhere'
-        if state == 'caller_balance_insufficient' and user != call.caller:
+        if state == 'payer_balance_insufficient' and user != call.payer:
             state = 'ended'
         data = {'call_id': call.id, 'state': state}
         if state == 'accepted':
-            data.update(media_open=call.payment is not None, billing_version=1)
-            if user == call.caller and call.payment is not None:
+            data.update(media_open=call.payment is not None, billing_version=BILLING_VERSION,
+                        media_verifying=call.verifying_media and call.payment is None)
+            if user == call.payer and call.payment is not None:
                 data['payment'] = call.payment.to_wire(call.price, call.is_match)
         return data
+
+    def confirm_media(self, call: RealtimeCall, user: int, device: str) -> None:
+        if call.verifying_media and call.devices.get(user) == device and call.state == 'accepted':
+            call.media_receivers.add(user)
+            if call.media_receivers == {call.caller, call.callee}:
+                call.media_confirmed.set()
+
+    async def acknowledge_payment(self, call: RealtimeCall, user: int, device: str, period: int) -> bool:
+        if (user != call.payer or call.devices.get(user) != device or call.state != 'accepted'
+                or call.payment is None or call.payment.period != period):
+            return False
+        if not call.payment_ack.is_set():
+            if not await self.meter.acknowledge(call.id, period):
+                return False
+            if call.payment is not None and call.payment.period == period:
+                call.payment_ack.set()
+        return True
 
     def heartbeat(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
         if self.snapshot(call, user, device)['state'] != 'accepted':
@@ -210,12 +246,13 @@ class RealtimeCalls:
             return
         accepted = call.state == 'accepted'
         call.state = state
+        call.ended_at = now()
         self.active.pop(call.caller, None)
         self.active.pop(call.callee, None)
         call.expires = asyncio.get_running_loop().time() + TERMINAL_SECONDS
         self._schedule(call, config)
         self._publish(call)
-        self._start_cleanup(call.id, config, now(), delete=accepted, billing_task=call.billing_task)
+        self._start_cleanup(call.id, config, call.ended_at, delete=accepted, call=call)
 
     async def _bill(self, call: RealtimeCall, config: LiveKitConfig) -> None:
         async def connected(initial=False):
@@ -234,6 +271,13 @@ class RealtimeCalls:
         def can_subscribe(participant):
             return participant.get('permission', {}).get('canSubscribe')
 
+        async def publish_payment(payment):
+            call.payment_ack.clear()
+            call.payment = payment
+            self._publish(call)
+            async with asyncio.timeout(PAYMENT_ACK_SECONDS):
+                await call.payment_ack.wait()
+
         try:
             async with asyncio.timeout(MEDIA_READY_SECONDS):
                 while call.state == 'accepted':
@@ -245,12 +289,6 @@ class RealtimeCalls:
                     return
                 if call.state != 'accepted':
                     return
-                debit = await self.meter.debit(call.id)
-                if call.state != 'accepted':
-                    return
-                if debit is None:
-                    self.finish(call, 'caller_balance_insufficient', config)
-                    return
                 results = await asyncio.gather(config.open_media(call.room, call.caller, pair[1]),
                                      config.open_media(call.room, call.callee, pair[0]),
                                      return_exceptions=True)
@@ -261,8 +299,27 @@ class RealtimeCalls:
                         or not all(map(can_subscribe, peers))):
                     self.finish(call, 'media_failed', config)
                     return
-                call.payment = await self.meter.open(call.id)
+                call.verifying_media = True
                 self._publish(call)
+                async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
+                    await call.media_confirmed.wait()
+                confirmed = await connected(initial=True)
+                if call.state != 'accepted':
+                    return
+                if confirmed is None or not all(map(can_subscribe, confirmed)) or any(
+                    before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed)
+                ):
+                    self.finish(call, 'media_failed', config)
+                    return
+                # Both authenticated clients have actually received media. Only now
+                # finalize the first debit and credit the anchor.
+                payment = await self.meter.open(call.id)
+                if call.state != 'accepted':
+                    return
+                if payment is None:
+                    self.finish(call, 'payer_balance_insufficient', config)
+                    return
+            await publish_payment(payment)
 
             while call.state == 'accepted':
                 remaining = (call.payment.paid_until - now()).total_seconds()
@@ -292,28 +349,28 @@ class RealtimeCalls:
                     return
                 payment = await self.meter.debit(call.id)
                 if payment is None:
-                    self.finish(call, 'caller_balance_insufficient', config)
+                    self.finish(call, 'payer_balance_insufficient', config)
                     return
-                call.payment = payment
-                if call.state == 'accepted':
-                    self._publish(call)
+                if call.state == 'accepted' and payment.period > call.payment.period:
+                    await publish_payment(payment)
         except Exception:
             logger.warning('realtime_call.billing_or_media_failed', extra={'call_id': call.id})
             self.finish(call, 'media_failed', config)
 
-    def _start_cleanup(self, call_id, config, ended_at, *, delete=True, billing_task=None):
+    def _start_cleanup(self, call_id, config, ended_at, *, delete=True, call=None):
         if call_id in self._finalizing:
             return
         self._finalizing.add(call_id)
+        billing_task = call.billing_task if call is not None else None
         if billing_task is not None and billing_task is not asyncio.current_task():
             billing_task.cancel()
-        self._spawn(self._cleanup(call_id, config, ended_at, delete=delete, billing_task=billing_task))
+        self._spawn(self._cleanup(call_id, config, ended_at, delete=delete, call=call))
 
-    async def _cleanup(self, call_id, config, ended_at, *, delete=True, billing_task=None):
+    async def _cleanup(self, call_id, config, ended_at, *, delete=True, call=None):
         async def settle():
-            if billing_task is not None:
+            if call is not None and call.billing_task is not None:
                 # Let an in-flight debit commit or roll back before settling the meter.
-                await asyncio.gather(billing_task, return_exceptions=True)
+                await asyncio.gather(call.billing_task, return_exceptions=True)
             await self.meter.finish(call_id, ended_at)
 
         async def close_room():
@@ -340,7 +397,7 @@ class RealtimeCalls:
                 for call_id in await self.meter.orphaned():
                     call = self.calls.get(call_id)
                     if call is None or call.state not in ('ringing', 'accepted'):
-                        self._start_cleanup(call_id, config, now())
+                        self._start_cleanup(call_id, config, call.ended_at if call else now(), call=call)
             except Exception:
                 logger.warning('realtime_call.recovery_failed')
             await asyncio.sleep(15)
@@ -348,5 +405,5 @@ class RealtimeCalls:
     def _publish(self, call: RealtimeCall) -> None:
         # Never include room credentials on the multi-device WebSocket.
         for user in (call.caller, call.callee):
-            state = call.state if user == call.caller or call.state != 'caller_balance_insufficient' else 'ended'
-            self._spawn(self._emit(user, {'call_id': call.id, 'state': state}))
+            state = call.state if user == call.payer or call.state != 'payer_balance_insufficient' else 'ended'
+            self._spawn(self._emit(user, {'call_id': call.id, 'state': state, 'billing_version': BILLING_VERSION}))

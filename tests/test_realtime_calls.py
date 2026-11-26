@@ -28,14 +28,14 @@ def signaling(monkeypatch):
     monkeypatch.setattr(routes, 'sessions', store)
     db = SimpleNamespace(
         close=AsyncMock(),
-        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, nickname='', avatar='')),
+        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, is_anchor=True, nickname='', avatar='')),
     )
 
     async def test_user(x_test_user: int = Header(None)):
         if x_test_user is None:
             raise HTTPException(401)
         return SimpleNamespace(user_id=x_test_user, nickname='Caller', avatar='',
-                               balance=1000, call_card_num=0, match_card_num=0)
+                               balance=1000, call_card_num=0, match_card_num=0, is_anchor=False)
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -49,6 +49,8 @@ def headers(user, device=None):
 
 
 def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signaling):
+    from app.realtime_billing import MeterUpdate, now
+
     app, store, delivered, cleanup, _ = signaling
 
     async def scenario():
@@ -56,18 +58,19 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
             caller, callee, other_callee_device, outsider = (headers(uid) for uid in (1, 2, 2, 3))
             path = '/api/call/realtime'
             assert (await client.post(path, headers={'X-ChatStar-Call-Client': uuid4().hex},
-                                      json={'peer_id': 2, 'billing_version': 1})).status_code == 401
-            invite = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})
+                                      json={'peer_id': 2, 'billing_version': 3})).status_code == 401
+            invite = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 3})
             call_id = invite.json()['data']['call_id']
             assert invite.json()['data']['state'] == 'ringing'
             assert delivered.await_args.args == (2, 'ws_event_realtime_call', {
                 'call_id': call_id, 'state': 'ringing', 'caller_id': 1,
-                'caller_name': 'Caller', 'caller_avatar': '',
+                'caller_name': 'Caller', 'caller_avatar': '', 'billing_version': 3,
             })
-            assert (await client.post(path, headers=headers(4), json={'peer_id': 2, 'billing_version': 1})).json()['data'] == {'state': 'busy'}
+            assert (await client.post(path, headers=headers(4), json={'peer_id': 2, 'billing_version': 3})).json()['data'] == {'state': 'busy'}
 
-            async def update(device, action):
-                return await client.post(f'{path}/{call_id}', headers=device, json={'action': action})
+            async def update(device, action, **fields):
+                return await client.post(f'{path}/{call_id}', headers=device,
+                                         json={'action': action, 'billing_version': 3, **fields})
 
             assert (await update(outsider, 'join')).status_code == 404
             assert (await update(headers(1), 'status')).status_code == 404
@@ -91,6 +94,14 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
                     'canPublish': True, 'canPublishSources': ['camera', 'microphone'], 'canPublishData': False,
                 }
 
+            call = store.calls[call_id]
+            call.payment = MeterUpdate(now(), False, 0, True, period=1)
+            assert not (await update(callee, 'paymentApplied', billing_period=1)).json()['data']['payment_applied']
+            assert not (await update(caller, 'paymentApplied', billing_period=2)).json()['data']['payment_applied']
+            assert (await update(caller, 'paymentApplied', billing_period=1)).json()['data']['payment_applied']
+            assert (await update(caller, 'paymentApplied', billing_period=1)).json()['data']['payment_applied']
+            store.meter.acknowledge.assert_awaited_once_with(call_id, 1)
+
             assert (await update(caller, 'end')).json()['data']['state'] == 'ended'
             assert (await update(callee, 'join')).json()['data'] == {'call_id': call_id, 'state': 'ended'}
             assert not store.active
@@ -113,17 +124,17 @@ def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
             path = '/api/call/realtime'
 
             async def invite():
-                return (await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})).json()['data']
+                return (await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 3})).json()['data']
 
             for device, status in ((callee, 'rejected'), (caller, 'canceled')):
                 call = await invite()
-                reply = await client.post(f"{path}/{call['call_id']}", headers=device, json={'action': 'end'})
+                reply = await client.post(f"{path}/{call['call_id']}", headers=device, json={'action': 'end', 'billing_version': 3})
                 assert reply.json()['data']['state'] == status
 
             # Run the same callback that the ring timer invokes without sleeping.
             call_id = (await invite())['call_id']
             store._expire(store.calls[call_id], config())
-            result = await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'status'})
+            result = await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'status', 'billing_version': 3})
             assert result.json()['data']['state'] == 'timeout'
 
             delivered.return_value = 0
@@ -146,7 +157,7 @@ def test_heartbeat_from_one_client_does_not_keep_other_client_alive(signaling):
     async def scenario():
         settings = config()
         caller, callee = uuid4().hex, uuid4().hex
-        invitation = await store.create(1, 2, 'Caller', '', caller, settings)
+        invitation = await store.create(1, 2, 'Caller', '', caller, settings, payer_id=1)
         call = store.calls[invitation['call_id']]
         store.accept(call, 2, callee, settings)
         initial_deadline = call.expires
@@ -216,7 +227,7 @@ def test_invitation_checks_recipients_realtime_capability(signaling):
                 await connection.run_sync(Base.metadata.create_all)
             async with AsyncSession(engine, expire_on_commit=False) as db:
                 legacy = User(user_id=2)
-                realtime = User(user_id=3, is_real=True, call_price=600)
+                realtime = User(user_id=3, is_real=True, is_anchor=True, call_price=600)
                 db.add_all([legacy, realtime])
                 await db.commit()
                 assert legacy.to_dict()['is_real'] is False
@@ -230,16 +241,16 @@ def test_invitation_checks_recipients_realtime_capability(signaling):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
                 caller = headers(1)
                 path = '/api/call/realtime'
-                result = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})
+                result = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 3})
                 assert result.json()['data'] == {'state': 'unavailable'}
                 assert not store.active
                 delivered.assert_not_called()
 
-                result = await client.post(path, headers=caller, json={'peer_id': 3, 'billing_version': 1})
+                result = await client.post(path, headers=caller, json={'peer_id': 3, 'billing_version': 3})
                 assert result.json()['data']['state'] == 'ringing'
                 delivered.assert_awaited_once()
                 call_id = result.json()['data']['call_id']
-                await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'end'})
+                await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'end', 'billing_version': 3})
                 if store.tasks:
                     await asyncio.gather(*store.tasks)
         finally:
@@ -261,20 +272,113 @@ def test_matching_respects_presence_and_requires_billing_protocol(signaling, mon
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
             legacy = await client.post(path, headers=caller, json={'peer_id': 2})
             assert legacy.json()['data'] == {'state': 'unavailable'}
-            offline = await client.post(path, headers=caller, json={'billing_version': 1})
+            v2 = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 2})
+            assert v2.json()['data'] == {'state': 'unavailable'}
+            offline = await client.post(path, headers=caller, json={'billing_version': 3, 'mode': 'match'})
             assert offline.json()['data'] == {'state': 'no_match'}
             db.scalar.assert_not_awaited()
             delivered.assert_not_awaited()
 
             online.update((1, 2))
-            matched = (await client.post(path, headers=caller, json={'billing_version': 1})).json()['data']
+            matched = (await client.post(path, headers=caller, json={'billing_version': 3, 'mode': 'match'})).json()['data']
             assert matched['state'] == 'ringing' and matched['peer_id'] == 2
             call = store.calls[matched['call_id']]
             assert call.is_match and call.price == 600
             store.meter.reserve.assert_awaited_once_with(call)
             store.meter.debit.assert_not_awaited()
-            await client.post(f'{path}/{call.id}', headers=caller, json={'action': 'end'})
+            await client.post(f'{path}/{call.id}', headers=caller, json={'action': 'end', 'billing_version': 3})
             if store.tasks:
                 await asyncio.gather(*tuple(store.tasks))
 
     asyncio.run(scenario())
+
+
+def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, monkeypatch):
+    from app.realtime_billing import MeterUpdate, now
+    from app.routers import realtime_calls as routes
+
+    app, store, delivered, _, db = signaling
+    db.scalar.return_value = SimpleNamespace(user_id=1, is_anchor=False, call_price=900, nickname='', avatar='')
+
+    async def anchor_user():
+        return SimpleNamespace(user_id=2, is_anchor=True, call_price=601.99, balance=0, nickname='', avatar='')
+
+    app.dependency_overrides[routes.current_user_readonly] = anchor_user
+    monkeypatch.setattr(routes.ws_manager, 'online_user_ids', lambda: {1, 2})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            device = uuid4()
+            path = '/api/call/realtime'
+            for args in ({'peer_id': 1}, {'mode': 'match'}):
+                reply = await client.post(path, headers=headers(2, device), json=args | {'billing_version': 3})
+                call = store.calls[reply.json()['data']['call_id']]
+                assert call.payer_id == 1 and call.price == 601
+                assert delivered.await_args.args[-1]['offer'] == {'call_price': 601, 'is_match': 'mode' in args}
+                call.state = 'accepted'
+                call.devices[1] = 'payer'
+                call.payment = MeterUpdate(now(), True, 60, True)
+                assert 'payment' not in store.snapshot(call, 2, device.hex)
+                assert store.snapshot(call, 1, 'payer')['payment']['call_price'] == 601
+                call.state = 'payer_balance_insufficient'
+                assert store.snapshot(call, 2, device.hex)['state'] == 'ended'
+                assert store.snapshot(call, 1, 'payer')['state'] == 'payer_balance_insufficient'
+                store.active.clear()
+
+    asyncio.run(run())
+
+
+def test_anchor_matching_only_rings_affordable_users(signaling, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from app.database import Base
+    from app.models import User
+    from app.routers.realtime_calls import current_user_readonly, get_db_readonly, ws_manager
+
+    app, store, delivered, _, _ = signaling
+    online = {1, 3}
+    monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
+
+    async def anchor():
+        return SimpleNamespace(user_id=2, nickname='Anchor', avatar='', is_anchor=True, call_price=600, balance=0)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with AsyncSession(engine) as db:
+                db.add_all([
+                    User(user_id=1, is_real=True, balance=399, match_card_num=0),
+                    User(user_id=3, is_real=True, balance=0, match_card_num=1),
+                    User(user_id=4, is_real=True, balance=400, match_card_num=0),
+                ])
+                await db.commit()
+
+            async def read_db():
+                async with AsyncSession(engine) as db:
+                    yield db
+
+            app.dependency_overrides[current_user_readonly] = anchor
+            app.dependency_overrides[get_db_readonly] = read_db
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                path = '/api/call/realtime'
+                device = headers(2)
+                data = {'mode': 'match', 'billing_version': 3}
+                for eligible in (3, 4):
+                    online.clear()
+                    online.update((1, eligible))
+                    reply = (await client.post(path, headers=device, json=data)).json()['data']
+                    assert reply['peer_id'] == eligible
+                    assert delivered.await_args.args[0] == eligible
+                    await client.post(f"{path}/{reply['call_id']}", headers=device,
+                                      json={'action': 'end', 'billing_version': 3})
+                online.clear()
+                online.add(1)
+                assert (await client.post(path, headers=device, json=data)).json()['data'] == {'state': 'no_match'}
+        finally:
+            while store.tasks:
+                await asyncio.gather(*tuple(store.tasks), return_exceptions=True)
+            await engine.dispose()
+
+    asyncio.run(run())

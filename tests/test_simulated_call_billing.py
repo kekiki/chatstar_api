@@ -82,7 +82,7 @@ def playback_api(tmp_path, monkeypatch):
             return query("SELECT balance, call_card_num, match_card_num FROM app_users WHERE user_id = 42")[0]
 
         def ledger():
-            return query("SELECT amount, asset_type, transaction_type FROM app_transactions ORDER BY id")
+            return query("SELECT amount, asset_type, transaction_type FROM app_transactions WHERE user_id = 42 ORDER BY id")
 
         yield SimpleNamespace(client=client, post=post, prepare=prepare, advance=advance,
                               query=query, wallet=wallet, ledger=ledger, records=records)
@@ -121,6 +121,7 @@ def test_ordinary_card_is_debited_once_after_playback(playback_api):
     replay = api.post("start", call_id=call_id).json()["data"]
     assert replay == first | {"remaining_ms": 55000}
     assert api.wallet() == (1500, 0, 1)
+    assert api.query("SELECT balance FROM app_users WHERE user_id = 43") == [(600,)]
     assert api.ledger() == [(-1, 2, 4)]
     assert [item["call_id"] for item in api.records()] == [call_id]
 
@@ -154,6 +155,7 @@ def test_match_preserves_20_seconds_and_renewals_are_idempotent(playback_api, wi
     assert api.ledger() == []
     first = api.post("start", call_id=call_id).json()["data"]
     assert first == {"used_card": with_card, "free_seconds": 20, "billing_period": 1, "remaining_ms": 20000}
+    assert api.query("SELECT balance FROM app_users WHERE user_id = 43") == [(0,)]
     assert api.query("SELECT progress FROM app_task_records") == [(1,)]
     api.advance(19.999)
     assert api.post("renew", call_id=call_id, billing_period=1).json()["data"]["remaining_ms"] == 1
@@ -167,6 +169,7 @@ def test_match_preserves_20_seconds_and_renewals_are_idempotent(playback_api, wi
     api.advance(60)
     assert api.post("renew", call_id=call_id, billing_period=1).json()["data"]["remaining_ms"] == 0
     assert api.ledger() == [first_transaction, (-600, 0, 5)]
+    assert api.query("SELECT balance FROM app_users WHERE user_id = 43") == [(600,)]
 
 
 def test_old_create_and_live_keep_their_existing_contract(playback_api):
@@ -176,6 +179,9 @@ def test_old_create_and_live_keep_their_existing_contract(playback_api):
     assert legacy["used_card"] is True
     assert api.ledger() == [(-1, 2, 4)]
     assert api.post("start", call_id=legacy["call_id"]).json()["data"] == {}
+    assert api.post("renew", call_id=legacy["call_id"]).json()["data"] == {}
+    assert api.ledger() == [(-1, 2, 4)]
+    api.advance(60)
     assert api.post("renew", call_id=legacy["call_id"]).json()["data"] == {}
     assert api.ledger() == [(-1, 2, 4), (-600, 0, 4)]
     assert api.post("prepare", call_type=3, peer_id=43).status_code == 400
@@ -202,6 +208,7 @@ def test_parallel_start_and_renew_debit_once(playback_api):
         assert renewals[0] == renewals[1]
         assert renewals[0]["data"]["billing_period"] == 2
         assert api.ledger() == [(-1, 2, 4), (-600, 0, 4)]
+        assert api.query("SELECT amount FROM app_transactions WHERE user_id = 43 ORDER BY id") == [(600,), (600,)]
 
 
 def test_early_disconnect_credits_the_locked_price_once(playback_api, monkeypatch):
@@ -211,7 +218,7 @@ def test_early_disconnect_credits_the_locked_price_once(playback_api, monkeypatc
     asset_updates = []
 
     async def capture_assets(user_id, event, data):
-        if event == "ws_event_user_assets_changed":
+        if event == "ws_event_user_assets_changed" and user_id == 42:
             asset_updates.append((data["balance"], api.wallet()[0]))
 
     monkeypatch.setattr(ws_manager, "send_to_user", capture_assets)
@@ -219,6 +226,7 @@ def test_early_disconnect_credits_the_locked_price_once(playback_api, monkeypatc
     call_id = api.prepare()
     assert api.post("start", call_id=call_id).json()["code"] == 200
     assert api.wallet() == (900, 0, 1)
+    assert api.query("SELECT balance FROM app_users WHERE user_id = 43") == [(600,)]
     api.query("UPDATE app_users SET call_price = 1200 WHERE user_id = 43")
     api.advance(5)
     for _ in range(2):
@@ -226,6 +234,8 @@ def test_early_disconnect_credits_the_locked_price_once(playback_api, monkeypatc
     assert api.wallet() == (1500, 0, 1)
     assert api.ledger() == [(-600, 0, 4), (600, 0, 8)]
     assert asset_updates == [(900, 900), (1500, 1500)]
+    assert api.query("SELECT balance FROM app_users WHERE user_id = 43") == [(0,)]
+    assert api.query("SELECT amount FROM app_transactions WHERE user_id = 43 ORDER BY id") == [(600,), (-600,)]
 
 
 @pytest.mark.parametrize("finish,expected_seconds", [("end", 60), ("failed_renewal", 60), ("late_renewal", 70)])
@@ -245,3 +255,56 @@ def test_duration_and_active_task_exclude_unpaid_time(playback_api, finish, expe
         assert api.post("end", call_id=call_id, user_hangup=True).json()["code"] == 200
     assert api.records()[0]["duration_seconds"] == expected_seconds
     assert api.query("SELECT progress FROM app_task_records") == [(expected_seconds,)]
+
+
+def test_simulated_price_truncates_and_only_regular_users_pay(playback_api):
+    api = playback_api
+    assert api.client.post('/api/call/prepare', headers={'user-id': '43'},
+                           json={'peer_id': 42, 'call_type': 0}).status_code == 400
+    api.query('UPDATE app_users SET call_price = 600.99 WHERE user_id = 43')
+    api.query('UPDATE app_users SET call_card_num = 0 WHERE user_id = 42')
+    call_id = api.prepare()
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    assert api.wallet()[0] == 900
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(600,)]
+    assert api.query('SELECT amount FROM app_transactions ORDER BY id') == [(-600,), (600,)]
+
+
+def test_legacy_direct_refund_reverses_original_income(playback_api):
+    api = playback_api
+    api.query('UPDATE app_users SET call_card_num = 0 WHERE user_id = 42')
+    created = api.post('create', call_type=0, peer_id=43).json()['data']
+    assert api.wallet()[0] == 900
+    api.query('UPDATE app_users SET call_price = 1200 WHERE user_id = 43')
+    api.post('start', call_id=created['call_id'])
+    assert api.post('end', call_id=created['call_id'], user_hangup=False).json()['code'] == 200
+    assert api.wallet()[0] == 1500
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(0,)]
+    assert api.query('SELECT amount FROM app_transactions ORDER BY id') == [(-600,), (600,), (600,), (-600,)]
+
+
+@pytest.mark.parametrize('call_type,first_seconds', [(0, 60), (2, 20)])
+def test_legacy_renew_checks_window_and_locks_original_quote(playback_api, call_type, first_seconds):
+    api = playback_api
+    created = api.post('create', call_type=call_type, peer_id=43).json()['data']
+    call_id = created['call_id']
+    assert created['used_card']
+    assert api.post('renew', call_id=call_id).json() == {'code': 200, 'data': {}}
+    assert api.wallet()[0] == 1500
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    api.query('UPDATE app_users SET call_price = 1200 WHERE user_id = 43')
+    api.advance(first_seconds - 1)
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.wallet()[0] == 1500
+    api.advance(1)
+    for _ in range(3):
+        assert api.post('renew', call_id=call_id).json() == {'code': 200, 'data': {}}
+    assert api.wallet()[0] == 900
+    api.advance(59)
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.wallet()[0] == 900
+    api.advance(1)
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.wallet()[0] == 300
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(1800 if call_type == 0 else 1200,)]

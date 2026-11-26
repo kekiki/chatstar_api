@@ -40,27 +40,37 @@ def test_first_and_later_debits(environment, tmp_path, monkeypatch, is_match, wi
             async with factory.begin() as db:
                 db.add(User(user_id=1, balance=650 + (first_amount if not with_card else 0),
                             call_card_num=int(with_card), match_card_num=int(with_card)))
-            await meter.reserve(SimpleNamespace(id='test', caller=1, callee=2, price=600, is_match=is_match))
+                db.add(User(user_id=2, is_anchor=True))
+            await meter.reserve(SimpleNamespace(id='test', caller=2, callee=1, payer_id=1, price=600, is_match=is_match))
             async with factory() as db:
                 assert not (await db.scalars(select(Transaction))).all()
-            first, dup = await asyncio.gather(meter.debit('test'), meter.debit('test'))
-            assert first == dup
-            opened = await meter.open('test')
+            assert await meter.debit('test') is None
+            opened, dup = await asyncio.gather(meter.open('test'), meter.open('test'))
+            assert opened == dup
+            async with factory() as db:
+                assert await db.scalar(select(User.balance).where(User.user_id == 2)) == (0 if is_match else 600)
             assert opened.used_card == with_card
             assert opened.paid_until == fixed_time + timedelta(seconds=seconds)
+            assert await meter.acknowledge('test', opened.period)
             clock.now += timedelta(seconds=seconds - 1)
             assert await meter.debit('test') == opened
             clock.now += timedelta(seconds=1)
             renewal, dup = await asyncio.gather(meter.debit('test'), meter.debit('test'))
             assert renewal == dup
             assert renewal.paid_until == clock.now + timedelta(seconds=60)
+            assert renewal.period == 2
+            assert not await meter.acknowledge('test', opened.period)
+            assert await meter.acknowledge('test', renewal.period)
             clock.now += timedelta(seconds=60)
             assert await meter.debit('test') is None
             await meter.finish('test', clock.now)
             async with factory() as db:
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
-                assert [(r.asset_type, r.amount) for r in rows] == [(first_asset, -first_amount), (0, -600)]
+                assert [(r.asset_type, r.amount) for r in rows if r.user_id == 1] == [(first_asset, -first_amount), (0, -600)]
+                assert [r.amount for r in rows if r.user_id == 2] == ([600] if is_match else [600, 600])
+                assert await db.scalar(select(User.balance).where(User.user_id == 2)) == (600 if is_match else 1200)
                 call = await db.scalar(select(Call))
+                assert (call.user_id, call.anchor_id) == (1, 2)
                 assert call.is_ended and call.call_type == (5 if is_match else 4)
         finally:
             await engine.dispose()
@@ -85,20 +95,20 @@ def test_gift_refreshes_wallet_after_concurrent_rtc_debit(environment, tmp_path)
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
             async with factory.begin() as db:
-                db.add_all([User(user_id=1, balance=1000), User(user_id=2), Gift(id=1, gift_price=100)])
-            await meter.reserve(SimpleNamespace(id='test', caller=1, callee=2, price=600, is_match=False))
+                db.add_all([User(user_id=1, balance=1000), User(user_id=2, is_anchor=True), Gift(id=1, gift_price=100)])
+            await meter.reserve(SimpleNamespace(id='test', caller=1, callee=2, payer_id=1, price=600, is_match=False))
 
             async with factory() as db:
                 user = await db.scalar(select(User).where(User.user_id == 1))
                 assert user.balance == 1000
-                assert await meter.debit('test') is not None
+                assert await meter.open('test') is not None
                 data = SendGiftRequest(user_id=2, gift_id=1)
                 result = await send_gift(data, BackgroundTasks(), user, db)
                 assert result['code'] == 200
 
             async with factory() as db:
                 assert await db.scalar(select(User.balance).where(User.user_id == 1)) == 300
-                assert list(await db.scalars(select(Transaction.amount).order_by(Transaction.id))) == [-600, -100]
+                assert list(await db.scalars(select(Transaction.amount).where(Transaction.user_id == 1).order_by(Transaction.id))) == [-600, -100]
         finally:
             await engine.dispose()
 
@@ -133,7 +143,7 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
         config = SimpleNamespace(delete_room=AsyncMock(side_effect=delete_room))
         store = RealtimeCalls(AsyncMock(return_value=1), meter)
         store._bill = _bill
-        invitation = await store.create(1, 2, '', '', 'a', config)
+        invitation = await store.create(1, 2, '', '', 'a', config, payer_id=1)
         call = store.calls[invitation['call_id']]
         store.accept(call, 2, 'b', config)
         try:
@@ -181,29 +191,35 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
         deadline = clock.now + timedelta(seconds=60)
         meter = SimpleNamespace(reserve=AsyncMock(), finish=AsyncMock(), room_closed=AsyncMock(),
                                 debit=AsyncMock(return_value=MeterUpdate(deadline, False, 0, False)),
-                                open=AsyncMock(return_value=MeterUpdate(deadline, False, 0, True)))
+                                open=AsyncMock(return_value=MeterUpdate(deadline, False, 0, True)),
+                                acknowledge=AsyncMock(return_value=True))
         store = service.RealtimeCalls(AsyncMock(return_value=1), meter)
-        invitation = await store.create(1, 2, '', '', 'a', config)
+        invitation = await store.create(1, 2, '', '', 'a', config, payer_id=1)
         call = store.calls[invitation['call_id']]
         store.accept(call, 2, 'b', config)
         try:
             async with asyncio.timeout(2):
+                while not call.verifying_media:
+                    await asyncio.sleep(0.001)
+                store.confirm_media(call, 1, 'a')
+                store.confirm_media(call, 2, 'b')
                 while call.payment is None:
                     await asyncio.sleep(0.001)
+                assert await store.acknowledge_payment(call, 1, 'a', call.payment.period)
                 rejoined.set()
                 peers['2'] = peers['2'] | {'permission': {'canSubscribe': False}}
                 await restored.wait()
                 assert peers['2']['permission']['canSubscribe']
                 assert config.open_media.await_args.args == (call.room, 2, peers['1'])
                 assert config.open_media.await_count == 3
-                meter.debit.assert_awaited_once_with(call.id)
+                meter.debit.assert_not_awaited()
 
                 # An unsubscribed participant after the deadline must not trigger a new debit.
                 clock.now = deadline
                 peers['2']['permission']['canSubscribe'] = False
                 await call.billing_task
                 assert call.state == 'ended'
-                meter.debit.assert_awaited_once_with(call.id)
+                meter.debit.assert_not_awaited()
         finally:
             store.end(call, 1, 'a', config)
             while store.tasks:
@@ -212,15 +228,17 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('outcome', ['never_connected', 'grant_failed', 'connected'])
+@pytest.mark.parametrize('outcome', ['never_connected', 'grant_failed', 'one_receiver', 'no_ack', 'connected'])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, outcome):
     from app.database import Base
     from app.models import Call, User, Transaction
     from app.realtime_billing import RealtimeMeter
     from app import realtime_calls as service
 
-    if outcome == 'never_connected':
-        monkeypatch.setattr(service, 'MEDIA_READY_SECONDS', 0.05)
+    if outcome in ('never_connected', 'one_receiver'):
+        monkeypatch.setattr(service, 'MEDIA_READY_SECONDS', 0.1)
+    if outcome == 'no_ack':
+        monkeypatch.setattr(service, 'PAYMENT_ACK_SECONDS', 0.1)
 
     async def run():
         engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "rtc.sqlite"}')
@@ -245,18 +263,33 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, outcome):
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
             async with factory.begin() as db:
-                db.add(User(user_id=1, call_card_num=1))
-            invitation = await store.create(1, 2, '', '', 'a', config, price=600)
+                db.add_all([User(user_id=1, call_card_num=1), User(user_id=2, is_anchor=True)])
+            invitation = await store.create(1, 2, '', '', 'a', config, payer_id=1, price=600)
             call = store.calls[invitation['call_id']]
             assert store.snapshot(call, 1, 'a')['state'] == 'ringing'
             store.accept(call, 2, 'b', config)
             assert not store.snapshot(call, 1, 'a')['media_open']
             async with asyncio.timeout(3):
+                if outcome in ('one_receiver', 'no_ack', 'connected'):
+                    while not call.verifying_media:
+                        await asyncio.sleep(.001)
+                    assert store.snapshot(call, 1, 'a')['media_verifying']
+                    store.confirm_media(call, 1, 'a')
+                    store.confirm_media(call, 2, 'wrong_device')
+                    assert call.media_receivers == {1}
+                    async with factory() as db:
+                        assert await db.scalar(select(Transaction)) is None
+                    if outcome != 'one_receiver':
+                        store.confirm_media(call, 2, 'b')
                 if outcome == 'connected':
                     while call.payment is None and call.state == 'accepted':
                         await asyncio.sleep(.01)
                     assert store.snapshot(call, 1, 'a')['payment']['used_card']
                     assert 'payment' not in store.snapshot(call, 2, 'b')
+                    assert not await store.acknowledge_payment(call, 2, 'b', 1)
+                    assert not await store.acknowledge_payment(call, 1, 'wrong_device', 1)
+                    assert await store.acknowledge_payment(call, 1, 'a', 1)
+                    assert await store.acknowledge_payment(call, 1, 'a', 1)
                     store.end(call, 1, 'a', config)
                 else:
                     assert call.billing_task is not None
@@ -265,12 +298,174 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, outcome):
                 while store.tasks:
                     await asyncio.gather(*tuple(store.tasks), return_exceptions=True)
             async with factory() as db:
-                assert (await db.scalar(select(User))).call_card_num == int(outcome != 'connected')
+                assert (await db.scalar(select(User).where(User.user_id == 1))).call_card_num == int(outcome != 'connected')
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
-                amounts = {'never_connected': [], 'grant_failed': [-1, 1], 'connected': [-1]}
+                amounts = {'never_connected': [], 'grant_failed': [], 'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600]}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == (outcome == 'connected')
             config.delete_room.assert_awaited_once_with(call.room)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('phase', ['first', 'renewal'])
+def test_hangup_after_commit_reverses_unpublished_segment(environment, tmp_path, monkeypatch, phase):
+    from app import realtime_billing as billing, realtime_calls as service
+    from app.database import Base
+    from app.models import Call, Transaction, User
+
+    clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+    monkeypatch.setattr(service, 'now', lambda: clock.now)
+    monkeypatch.setattr(service, 'MEDIA_POLL_SECONDS', 0.005)
+
+    async def run():
+        engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "hangup.sqlite"}')
+        factory = async_sessionmaker(engine)
+        meter = billing.RealtimeMeter(factory)
+        payout_committed = asyncio.Event()
+        block = phase == 'first'
+
+        async def halt_after_commit(*wallets):
+            if wallets and block and not payout_committed.is_set():
+                payout_committed.set()
+                await asyncio.Future()
+
+        monkeypatch.setattr(meter, '_notify', halt_after_commit)
+        peers = {str(uid): {'permission': {}, 'tracks': [{'source': 'CAMERA'}, {'source': 'MICROPHONE'}]}
+                 for uid in (1, 2)}
+
+        async def grant(_, uid, __):
+            peers[str(uid)]['permission']['canSubscribe'] = True
+
+        config = SimpleNamespace(participants=AsyncMock(return_value=peers),
+                                 open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock())
+        store = service.RealtimeCalls(AsyncMock(return_value=1), meter)
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(user_id=1, balance=1000, call_card_num=1), User(user_id=2, is_anchor=True)])
+            invite = await store.create(2, 1, '', '', 'anchor', config, payer_id=1, price=600)
+            call = store.calls[invite['call_id']]
+            store.accept(call, 1, 'payer', config)
+            async with asyncio.timeout(3):
+                while not call.verifying_media:
+                    await asyncio.sleep(.001)
+                store.confirm_media(call, 2, 'anchor')
+                store.confirm_media(call, 1, 'payer')
+                if phase == 'renewal':
+                    while call.payment is None:
+                        await asyncio.sleep(.001)
+                    assert await store.acknowledge_payment(call, 1, 'payer', call.payment.period)
+                    block = True
+                    clock.now = call.payment.paid_until
+                await payout_committed.wait()
+                async with factory() as db:
+                    amounts = list(await db.scalars(select(User.balance).order_by(User.user_id)))
+                    assert amounts == ([1000, 600] if phase == 'first' else [400, 1200])
+                # Wall time is already after the segment's timestamp. The
+                # payer has not acknowledged receipt of this period.
+                clock.now += timedelta(milliseconds=10)
+                store.end(call, 1, 'payer', config)
+                while store.tasks:
+                    await asyncio.gather(*tuple(store.tasks), return_exceptions=True)
+            await meter.finish(call.id, clock.now)  # Retrying cleanup must not refund twice.
+            async with factory() as db:
+                user, anchor = (await db.scalars(select(User).order_by(User.user_id))).all()
+                record = await db.scalar(select(Call))
+                rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
+                assert user.balance == 1000
+                if phase == 'first':
+                    assert user.call_card_num == 1 and anchor.balance == 0 and record is None
+                    assert [(r.user_id, r.amount) for r in rows] == [(1, -1), (2, 600), (1, 1), (2, -600)]
+                else:
+                    assert user.call_card_num == 0 and anchor.balance == 600
+                    assert record.is_ended and not record.is_paid
+                    assert (record.updated_time - record.created_time).total_seconds() == 60
+                    assert [(r.user_id, r.amount) for r in rows] == [
+                        (1, -1), (2, 600), (1, -600), (2, 600), (1, 600), (2, -600)]
+            config.delete_room.assert_awaited_once_with(call.room)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_billing_schema_migration_preserves_existing_calls(environment):
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.database import _upgrade_call_billing
+
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as db:
+            db.execute(text('CREATE TABLE realtime_call_billing (session_id TEXT PRIMARY KEY)'))
+            db.execute(text('CREATE TABLE simulated_call_billing (call_id INTEGER PRIMARY KEY)'))
+            db.execute(text('CREATE TABLE app_calls (id INTEGER PRIMARY KEY)'))
+            db.execute(text("INSERT INTO realtime_call_billing VALUES ('existing')"))
+            db.execute(text('INSERT INTO simulated_call_billing VALUES (1)'))
+            db.execute(text('INSERT INTO app_calls VALUES (1)'))
+
+            _upgrade_call_billing(db)
+            _upgrade_call_billing(db)
+
+            columns = {col['name'] for col in inspect(db).get_columns('realtime_call_billing')}
+            assert {'payer_id', 'last_renewed_at', 'previous_paid_until', 'billing_period', 'applied_period'} <= columns
+            assert db.execute(text('SELECT session_id, payer_id FROM realtime_call_billing')).one() == ('existing', None)
+            assert db.execute(text('SELECT call_id, first_income_credited FROM simulated_call_billing')).one() == (1, False)
+            assert db.execute(text('SELECT id, legacy_first_diamond_charge FROM app_calls')).one() == (1, None)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize('pending_phase', ['first', 'renewal', 'none'])
+def test_restart_reconciles_using_persisted_payment_acknowledgement(environment, tmp_path, monkeypatch, pending_phase):
+    from app import realtime_billing as billing
+    from app.database import Base
+    from app.models import Call, Transaction, User
+    from app.realtime_calls import RealtimeCalls
+
+    clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+
+    async def run():
+        engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "recovery.sqlite"}')
+        factory = async_sessionmaker(engine)
+        meter = billing.RealtimeMeter(factory)
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(user_id=1, balance=1500), User(user_id=2, is_anchor=True)])
+            await meter.reserve(SimpleNamespace(id='rtc', caller=2, callee=1, payer_id=1, price=600, is_match=False))
+            first = await meter.open('rtc')
+            if pending_phase != 'first':
+                assert await meter.acknowledge('rtc', first.period)
+                clock.now = first.paid_until
+                second = await meter.debit('rtc')
+                assert second.period == 2
+                if pending_phase == 'none':
+                    assert await meter.acknowledge('rtc', second.period)
+            # A new service has no in-memory session, even if the old service
+            # exited after the wallet transaction and before sending a reply.
+            clock.now += timedelta(seconds=1)
+            restarted = RealtimeCalls(meter=billing.RealtimeMeter(factory))
+            config = SimpleNamespace(delete_room=AsyncMock())
+            for _ in range(2):
+                await restarted._cleanup('rtc', config, clock.now)
+            kept = {'first': 0, 'renewal': 600, 'none': 1200}[pending_phase]
+            async with factory() as db:
+                assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - kept, kept]
+                record = await db.scalar(select(Call))
+                assert (record is not None) == (pending_phase != 'first')
+                if pending_phase == 'renewal':
+                    assert record.updated_time == first.paid_until
+                rows = (await db.scalars(select(Transaction))).all()
+                assert sum(row.amount for row in rows if row.user_id == 1) == -kept
+                assert sum(row.amount for row in rows if row.user_id == 2) == kept
         finally:
             await engine.dispose()
 

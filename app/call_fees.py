@@ -3,9 +3,10 @@ from dataclasses import dataclass
 
 from app.models import User
 from app.models.transaction import (
-    ASSET_CALL_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_CALL, TRANSACTION_MATCH,
+    ASSET_CALL_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_CALL, TRANSACTION_MATCH, TRANSACTION_REFUND,
 )
 from app.tools import add_transaction
+from app.wallet import locked_wallet
 
 CREATE_MATCH_PRICE = 400
 MATCH_FREE_SECONDS = 20
@@ -13,6 +14,25 @@ CALL_CARD_SECONDS = 60
 CALL_TYPE_RTC = 4
 CALL_TYPE_RTC_MATCH = 5
 RTC_CALL_TYPES = (CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH)
+ASSET_FIELDS = {ASSET_CALL_CARD: 'call_card_num', ASSET_MATCH_CARD: 'match_card_num', ASSET_DIAMOND: 'balance'}
+
+
+def call_price(value) -> int:
+    """Use whole diamonds, truncating (not rounding) fractional prices."""
+    if value is None or value < 0:
+        raise ValueError('Invalid call price')
+    return int(value)
+
+
+async def call_wallets(db, payer_id, anchor_id):
+    # Different calls can share wallets. Always acquire locks in the same order.
+    if payer_id == anchor_id:
+        return None, None
+    wallets = {uid: await locked_wallet(db, uid) for uid in sorted((payer_id, anchor_id))}
+    payer, anchor = wallets[payer_id], wallets[anchor_id]
+    if payer is None or anchor is None or payer.is_anchor or not anchor.is_anchor:
+        return None, None
+    return payer, anchor
 
 
 @dataclass(frozen=True)
@@ -44,9 +64,28 @@ def initial_debit(user: User, price: int, is_match: bool) -> CallDebit | None:
 async def apply_call_debit(db, user: User, debit: CallDebit, is_match: bool, *, notify: bool = True):
     if not debit.amount:
         return
-    field = {ASSET_CALL_CARD: 'call_card_num', ASSET_MATCH_CARD: 'match_card_num',
-             ASSET_DIAMOND: 'balance'}[debit.asset]
+    field = ASSET_FIELDS[debit.asset]
     setattr(user, field, (getattr(user, field) or 0) - debit.amount)
     await add_transaction(user, -debit.amount, asset_type=debit.asset,
                           transaction_type=TRANSACTION_MATCH if is_match else TRANSACTION_CALL,
                           db=db, notify=notify)
+
+
+def anchor_income(debit: CallDebit, price: int, *, is_match: bool, first: bool) -> int:
+    if first and is_match:
+        return 0
+    return price if debit.asset == ASSET_CALL_CARD else debit.amount
+
+
+async def change_anchor_income(db, anchor: User, amount: int, is_match: bool):
+    if amount:
+        anchor.balance = (anchor.balance or 0) + amount
+        kind = TRANSACTION_REFUND if amount < 0 else (TRANSACTION_MATCH if is_match else TRANSACTION_CALL)
+        await add_transaction(anchor, amount, ASSET_DIAMOND, kind, db, notify=False)
+
+
+async def refund_call_debit(db, payer: User, debit: CallDebit):
+    if debit.amount:
+        field = ASSET_FIELDS[debit.asset]
+        setattr(payer, field, (getattr(payer, field) or 0) + debit.amount)
+        await add_transaction(payer, debit.amount, debit.asset, TRANSACTION_REFUND, db, notify=False)

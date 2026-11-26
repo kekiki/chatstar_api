@@ -10,10 +10,17 @@ class RealtimeBilling(Base):
     session_id = Column(String(32), primary_key=True)
     caller_id = Column(Integer, nullable=False)
     callee_id = Column(Integer, nullable=False)
+    payer_id = Column(Integer)  # NULL only for the older caller-pays protocol
     is_match = Column(Boolean, nullable=False)
     price = Column(Integer, nullable=False)
     call_id = Column(Integer, unique=True)
     paid_until = Column(DateTime)
+    last_renewed_at = Column(DateTime)
+    previous_paid_until = Column(DateTime)
+    # NULL period denotes a pre-acknowledgement protocol row. For new calls the
+    # wallet commit and the payer device's receipt are separate durable states.
+    billing_period = Column(Integer)
+    applied_period = Column(Integer)
     first_seconds = Column(Integer)
     first_asset = Column(Integer)
     first_amount = Column(Integer)
