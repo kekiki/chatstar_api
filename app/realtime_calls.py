@@ -22,6 +22,7 @@ TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
 MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
+MEDIA_SETUP_POLL_SECONDS = 1
 MEDIA_POLL_SECONDS = 3
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
@@ -262,18 +263,31 @@ class RealtimeCalls:
         self._start_cleanup(call.id, config, call.ended_at, delete=accepted, call=call)
 
     async def _bill(self, call: RealtimeCall, config: LiveKitConfig) -> None:
-        async def connected(initial=False):
+        async def connected():
             peers = await config.participants(call.room)
             pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
-            if not all(pair):
-                return None
-            if initial and not all(
-                any(t.get('source') in ('CAMERA', 1) and not t.get('muted') for t in p.get('tracks', []))
-                and any(t.get('source') in ('MICROPHONE', 2) and not t.get('muted') for t in p.get('tracks', []))
-                for p in pair
-            ):
-                return None
-            return pair
+            return pair if all(pair) else None
+
+        async def connected_during_setup():
+            # The media setup deadline bounds retries for transient RoomService errors.
+            while call.state == 'accepted':
+                try:
+                    return await connected()
+                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                    pass
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (429, 502, 503, 504):
+                        raise
+                await asyncio.sleep(MEDIA_SETUP_POLL_SECONDS)
+            return None
+
+        def has_media_tracks(pair, *, unmuted):
+            return all(
+                any(track.get('source') in sources and (not unmuted or not track.get('muted'))
+                    for track in participant.get('tracks', []))
+                for participant in pair
+                for sources in (('CAMERA', 1), ('MICROPHONE', 2))
+            )
 
         def can_subscribe(participant):
             permission = participant.get('permission') or {}
@@ -291,10 +305,10 @@ class RealtimeCalls:
         try:
             async with asyncio.timeout(MEDIA_READY_SECONDS):
                 while call.state == 'accepted':
-                    pair = await connected(initial=True)
-                    if pair:
+                    pair = await connected_during_setup()
+                    if pair and has_media_tracks(pair, unmuted=True):
                         break
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(MEDIA_SETUP_POLL_SECONDS)
                 else:
                     return
                 if call.state != 'accepted':
@@ -305,7 +319,7 @@ class RealtimeCalls:
                     config.open_media(call.room, call.callee, pair[0]),
                     return_exceptions=True,
                 )
-                peers = await connected()
+                peers = await connected_during_setup()
                 if call.state != 'accepted':
                     return
                 if (peers is None or any(isinstance(r, BaseException) for r in results)
@@ -318,12 +332,13 @@ class RealtimeCalls:
             async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
                 await call.media_confirmed.wait()
             phase = 'verify_participants'
-            confirmed = await connected(initial=True)
+            confirmed = await connected()
             if call.state != 'accepted':
                 return
-            if confirmed is None or not all(map(can_subscribe, confirmed)) or any(
-                before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed)
-            ):
+            if (confirmed is None
+                    or not has_media_tracks(confirmed, unmuted=True)
+                    or not all(map(can_subscribe, confirmed))
+                    or any(before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed))):
                 self.finish(call, 'media_failed', config, reason=phase)
                 return
             # Both authenticated clients must receive media before the first debit.
@@ -363,6 +378,11 @@ class RealtimeCalls:
                     return
                 if peers is None or not all(map(can_subscribe, peers)):
                     self.finish(call, 'ended', config, reason='participant_left')
+                    return
+                # An intentional mute keeps its publication. Missing tracks indicate
+                # the room has not recovered enough to start another paid segment.
+                if not has_media_tracks(peers, unmuted=False):
+                    self.finish(call, 'media_failed', config, reason='renewal_tracks_missing')
                     return
                 payment = await self.meter.debit(call.id)
                 if payment is None:

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -168,7 +169,9 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
 
 
 @pytest.mark.parametrize('subscribe_field', ['canSubscribe', 'can_subscribe'])
-def test_rtc_restores_subscriptions_during_paid_period_without_recharging(environment, monkeypatch, subscribe_field):
+@pytest.mark.parametrize('renewal_media', ['unsubscribed', 'missing_tracks', 'camera_muted'])
+def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
+        environment, monkeypatch, subscribe_field, renewal_media):
     from app import realtime_calls as service
     from app.realtime_billing import MeterUpdate
 
@@ -192,7 +195,8 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
                                  open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock())
         deadline = clock.now + timedelta(seconds=60)
         meter = SimpleNamespace(reserve=AsyncMock(), finish=AsyncMock(), room_closed=AsyncMock(),
-                                debit=AsyncMock(return_value=MeterUpdate(deadline, False, 0, False)),
+                                debit=AsyncMock(return_value=MeterUpdate(
+                                    deadline + timedelta(seconds=60), False, 0, False, period=2)),
                                 open=AsyncMock(return_value=MeterUpdate(deadline, False, 0, True)),
                                 acknowledge=AsyncMock(return_value=True))
         store = service.RealtimeCalls(AsyncMock(return_value=1), meter)
@@ -216,11 +220,20 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
                 assert config.open_media.await_count == 3
                 meter.debit.assert_not_awaited()
 
-                # An unsubscribed participant after the deadline must not trigger a new debit.
                 clock.now = deadline
-                peers['2']['permission'][subscribe_field] = False
+                if renewal_media == 'camera_muted':
+                    peers['2']['tracks'][0]['muted'] = True
+                    while call.payment.period == 1:
+                        await asyncio.sleep(0.001)
+                    meter.debit.assert_awaited_once_with(call.id)
+                    assert call.state == 'accepted'
+                    return
+                if renewal_media == 'unsubscribed':
+                    peers['2']['permission'][subscribe_field] = False
+                else:
+                    peers['2']['tracks'] = []
                 await call.billing_task
-                assert call.state == 'ended'
+                assert call.state == ('ended' if renewal_media == 'unsubscribed' else 'media_failed')
                 meter.debit.assert_not_awaited()
         finally:
             store.end(call, 1, 'a', config)
@@ -230,19 +243,22 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('outcome', ['never_connected', 'grant_failed', 'one_receiver', 'no_ack', 'connected'])
+@pytest.mark.parametrize('outcome', [
+    'never_connected', 'room_service_timeout', 'grant_failed', 'one_receiver', 'no_ack', 'connected',
+])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
     from app.models import Call, User, Transaction
     from app.realtime_billing import RealtimeMeter
     from app import realtime_calls as service
 
-    if outcome == 'never_connected':
+    if outcome in ('never_connected', 'room_service_timeout'):
         monkeypatch.setattr(service, 'MEDIA_READY_SECONDS', 0.1)
     if outcome == 'one_receiver':
         monkeypatch.setattr(service, 'MEDIA_CONFIRM_SECONDS', 0.1)
     if outcome == 'no_ack':
         monkeypatch.setattr(service, 'PAYMENT_ACK_SECONDS', 0.1)
+    monkeypatch.setattr(service, 'MEDIA_SETUP_POLL_SECONDS', 0.01)
 
     async def run():
         engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "rtc.sqlite"}')
@@ -259,8 +275,21 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 raise RuntimeError('participant left')
             pair[str(user)]['permission']['canSubscribe'] = True
 
+        times_called = 0
+
+        async def participants(_room):
+            nonlocal times_called
+            times_called += 1
+            if outcome == 'never_connected':
+                return {'1': pair['1']}
+            if outcome == 'room_service_timeout':
+                raise httpx.ReadTimeout('RoomService unavailable throughout setup')
+            if outcome == 'connected' and times_called in (1, 3):
+                raise httpx.ReadTimeout('Transient RoomService timeout')
+            return pair
+
         config = SimpleNamespace(
-            participants=AsyncMock(return_value={'1': pair['1']} if outcome == 'never_connected' else pair),
+            participants=AsyncMock(side_effect=participants),
             open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock(),
         )
         try:
@@ -304,7 +333,8 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
             async with factory() as db:
                 assert (await db.scalar(select(User).where(User.user_id == 1))).call_card_num == int(outcome != 'connected')
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
-                amounts = {'never_connected': [], 'grant_failed': [], 'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600]}
+                amounts = {'never_connected': [], 'room_service_timeout': [], 'grant_failed': [],
+                           'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600]}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == (outcome == 'connected')
             config.delete_room.assert_awaited_once_with(call.room)
@@ -315,6 +345,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
         asyncio.run(run())
     expected = {
         'never_connected': ('publish_tracks_timeout', 0),
+        'room_service_timeout': ('publish_tracks_timeout', 0),
         'grant_failed': ('enable_subscriptions', 0),
         'one_receiver': ('confirm_media_timeout', 1),
         'no_ack': ('payment_acknowledgement_timeout', 2),
