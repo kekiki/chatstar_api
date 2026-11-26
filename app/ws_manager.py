@@ -40,6 +40,9 @@ class WSManager:
     def is_online(self, user_id: int) -> bool:
         return bool(self._connections.get(user_id))
 
+    def online_user_ids(self) -> set[int]:
+        return set(self._connections)
+
     async def send_to_user(self, user_id: int, event: str, data: Any) -> int:
         """Send an event payload to all sockets of a user. Returns delivered socket count."""
         sockets = list(self._connections.get(user_id) or ())

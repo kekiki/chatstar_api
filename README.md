@@ -112,6 +112,16 @@ deactivate
 
 - Set `LIVEKIT_URL` (`wss://…`), `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` on the API service. The client must not receive the secret. Without these variables, the new routes return `503`; legacy call routes are unchanged.
 - Run the API and its existing `/api/ws/connect` endpoint in **one worker on one instance** for this pilot. Call membership, ringing timers, and connection leases are in memory, just like the WebSocket connection registry. Do not scale horizontally before moving call state and WS fan-out to shared infrastructure. A process restart ends in-flight sessions rather than restoring them.
-- `POST /api/call/realtime` creates a ringing call for `peer_id` after verifying the peer and checking blocks. `ws_event_realtime_call` notifies both clients of state changes and never carries LiveKit credentials.
+- On startup the schema upgrade adds `app_users.is_real`, defaulting to `false` for new and existing accounts. Profile/detail responses and call-record peer data expose the flag. Enable it in the database for selected accounts that can receive LiveKit calls; it is not editable through the public profile endpoint.
+- `POST /api/call/realtime` requires `billing_version: 1`. With `peer_id`, it only rings that peer if `is_real = true` and neither user has blocked the other. Without `peer_id`, it selects an available candidate from connected WebSocket users under the same restrictions. `no_match` means no invitation was sent. `ws_event_realtime_call` never carries LiveKit credentials.
 - `POST /api/call/realtime/{call_id}` accepts `status`, `accept`, `join`, or `end` as its `action`. Both routes use the existing Authorization header plus `X-ChatStar-Call-Client`, a per-app-session UUID. Only the originating client and the callee client that accepts can receive a room-scoped token, and they can do so only after acceptance. Ringing expires in 30 seconds. Clients refresh accepted call leases through `status`; without a heartbeat for 40 seconds, the call ends.
-- No charging, legacy call records, system push, or background ringing in this pilot.
+- Inviting and accepting do not charge. Room credentials initially allow publishing but not subscribing. The API checks that both participants are active and have published camera and microphone tracks before charging and enabling subscriptions. Failure to open subscriptions returns the initial debit.
+- The caller pays one call card or `call_price` for the first 60 seconds of a direct call, or one match card or 400 diamonds for the first 20 seconds of a match. Every later 60-second period costs the locked `call_price`. The server closes the room when renewal fails and retries outstanding cleanup on restart. Only opened calls appear in call history. System push and background ringing remain unsupported.
+- Deploy the API before enabling the new RTC client. Old RTC pilot clients do not initiate paid calls, but simulated-call and live endpoints are unchanged. Verify subscription opening and room deletion with two devices against a test LiveKit project before rollout.
+
+## 模拟通话：开始播放后计费
+
+- 新版客户端使用 `POST /api/call/prepare` 选预录视频、校验余额并锁定报价，不扣费。待开通记录两分钟内有效，未开通不出现在通话历史。
+- 通话页确认播放进度实际前进后请求 `POST /api/call/start`。接口在钱包事务内扣首笔，同一通话重复请求不重复扣。普通通话用一张通话卡抵 60 秒，无卡按 `call_price` 扣首分钟；匹配用一张匹配卡或 400 钻石抵首 20 秒。
+- 后续 `/api/call/renew` 携带当前 `billing_period`，由服务端校验到期并按锁定的 `call_price` 扣下一分钟；余额不足则结束。扣费后才推送资产变动。
+- 服务启动时会建 `simulated_call_billing` 表。先部署 API，再发新版 App；旧版 `/api/call/create` 和直播维持原行为。播放信号来自客户端，这不是 CDN 层的防绕过方案。

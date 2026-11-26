@@ -23,16 +23,19 @@ def signaling(monkeypatch):
     delivered = AsyncMock(return_value=1)
     cleanup = AsyncMock()
     monkeypatch.setattr(LiveKitConfig, 'delete_room', cleanup)
-    store = RealtimeCalls(delivered)
+    monkeypatch.setattr(LiveKitConfig, 'participants', AsyncMock(return_value={}))
+    store = RealtimeCalls(delivered, meter=AsyncMock())
     monkeypatch.setattr(routes, 'sessions', store)
-    db = SimpleNamespace(scalar=AsyncMock(side_effect=lambda statement: (
-        None if 'app_user_blocks' in str(statement) else 2
-    )))
+    db = SimpleNamespace(
+        close=AsyncMock(),
+        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, nickname='', avatar='')),
+    )
 
     async def test_user(x_test_user: int = Header(None)):
         if x_test_user is None:
             raise HTTPException(401)
-        return SimpleNamespace(user_id=x_test_user, nickname='Caller', avatar='')
+        return SimpleNamespace(user_id=x_test_user, nickname='Caller', avatar='',
+                               balance=1000, call_card_num=0, match_card_num=0)
 
     app = FastAPI()
     app.include_router(routes.router)
@@ -53,15 +56,15 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
             caller, callee, other_callee_device, outsider = (headers(uid) for uid in (1, 2, 2, 3))
             path = '/api/call/realtime'
             assert (await client.post(path, headers={'X-ChatStar-Call-Client': uuid4().hex},
-                                      json={'peer_id': 2})).status_code == 401
-            invite = await client.post(path, headers=caller, json={'peer_id': 2})
+                                      json={'peer_id': 2, 'billing_version': 1})).status_code == 401
+            invite = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})
             call_id = invite.json()['data']['call_id']
             assert invite.json()['data']['state'] == 'ringing'
             assert delivered.await_args.args == (2, 'ws_event_realtime_call', {
                 'call_id': call_id, 'state': 'ringing', 'caller_id': 1,
                 'caller_name': 'Caller', 'caller_avatar': '',
             })
-            assert (await client.post(path, headers=headers(4), json={'peer_id': 2})).json()['data'] == {'state': 'busy'}
+            assert (await client.post(path, headers=headers(4), json={'peer_id': 2, 'billing_version': 1})).json()['data'] == {'state': 'busy'}
 
             async def update(device, action):
                 return await client.post(f'{path}/{call_id}', headers=device, json={'action': action})
@@ -84,7 +87,7 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
                 assert claims['iss'] == 'test-key'
                 assert claims['exp'] - claims['nbf'] == 60
                 assert claims['video'] == {
-                    'roomJoin': True, 'room': f'chatstar-1v1-{call_id}', 'canSubscribe': True,
+                    'roomJoin': True, 'room': f'chatstar-1v1-{call_id}', 'canSubscribe': False,
                     'canPublish': True, 'canPublishSources': ['camera', 'microphone'], 'canPublishData': False,
                 }
 
@@ -110,7 +113,7 @@ def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
             path = '/api/call/realtime'
 
             async def invite():
-                return (await client.post(path, headers=caller, json={'peer_id': 2})).json()['data']
+                return (await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})).json()['data']
 
             for device, status in ((callee, 'rejected'), (caller, 'canceled')):
                 call = await invite()
@@ -125,7 +128,7 @@ def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
 
             delivered.return_value = 0
             assert (await invite())['state'] == 'unavailable'
-            db.scalar.side_effect = [2, 99]  # A block in either direction.
+            db.scalar.side_effect = [None]  # The query excludes blocked peers.
             assert await invite() == {'state': 'unavailable'}
             assert not store.active
             if store.tasks:
@@ -153,7 +156,125 @@ def test_heartbeat_from_one_client_does_not_keep_other_client_alive(signaling):
 
         store._expire(call, settings)
         assert store.snapshot(call, 1, caller)['state'] == 'ended'
+        await asyncio.gather(call.billing_task, return_exceptions=True)
         await asyncio.gather(*store.tasks)
         cleanup.assert_awaited_once_with(call.room)
+
+    asyncio.run(scenario())
+
+
+def test_existing_users_default_to_simulated_calls_after_migration(signaling):
+    from sqlalchemy import create_engine, text
+
+    from app.database import _upgrade_app_users
+
+    with create_engine('sqlite://').begin() as connection:
+        connection.execute(text('CREATE TABLE app_users (user_id INTEGER PRIMARY KEY)'))
+        connection.execute(text('INSERT INTO app_users (user_id) VALUES (2), (3)'))
+        _upgrade_app_users(connection)
+        connection.execute(text('UPDATE app_users SET is_real = TRUE WHERE user_id = 2'))
+        _upgrade_app_users(connection)
+        connection.execute(text('INSERT INTO app_users (user_id) VALUES (4)'))
+        rows = connection.execute(text(
+            'SELECT user_id, is_real FROM app_users ORDER BY user_id'
+        )).all()
+        assert rows == [(2, True), (3, False), (4, False)]
+
+
+
+def test_rename_preserves_old_pilot_realtime_flags(signaling):
+    from sqlalchemy import create_engine, inspect, text
+
+    from app.database import _upgrade_app_users
+
+    with create_engine('sqlite://').begin() as connection:
+        connection.execute(text(
+            'CREATE TABLE app_users (user_id INTEGER PRIMARY KEY, '
+            'supports_realtime_call BOOLEAN NOT NULL DEFAULT FALSE)'
+        ))
+        connection.execute(text('INSERT INTO app_users VALUES (2, TRUE), (3, FALSE)'))
+        _upgrade_app_users(connection)
+        _upgrade_app_users(connection)
+        assert {c['name'] for c in inspect(connection).get_columns('app_users')} == {'user_id', 'is_real'}
+        rows = connection.execute(text('SELECT user_id, is_real FROM app_users ORDER BY user_id')).all()
+        assert rows == [(2, True), (3, False)]
+
+
+def test_invitation_checks_recipients_realtime_capability(signaling):
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from app.database import Base
+    from app.models import User
+    from app.routers.realtime_calls import get_db_readonly
+
+    app, store, delivered, _, _ = signaling
+
+    async def scenario():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            async with AsyncSession(engine, expire_on_commit=False) as db:
+                legacy = User(user_id=2)
+                realtime = User(user_id=3, is_real=True, call_price=600)
+                db.add_all([legacy, realtime])
+                await db.commit()
+                assert legacy.to_dict()['is_real'] is False
+                assert realtime.to_dict()['is_real'] is True
+
+            async def test_db():
+                async with AsyncSession(engine) as db:
+                    yield db
+
+            app.dependency_overrides[get_db_readonly] = test_db
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                caller = headers(1)
+                path = '/api/call/realtime'
+                result = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 1})
+                assert result.json()['data'] == {'state': 'unavailable'}
+                assert not store.active
+                delivered.assert_not_called()
+
+                result = await client.post(path, headers=caller, json={'peer_id': 3, 'billing_version': 1})
+                assert result.json()['data']['state'] == 'ringing'
+                delivered.assert_awaited_once()
+                call_id = result.json()['data']['call_id']
+                await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'end'})
+                if store.tasks:
+                    await asyncio.gather(*store.tasks)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_matching_respects_presence_and_requires_billing_protocol(signaling, monkeypatch):
+    from app.routers.realtime_calls import ws_manager
+
+    app, store, delivered, _, db = signaling
+    online = set()
+    monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
+
+    async def scenario():
+        path = '/api/call/realtime'
+        caller = headers(1)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            legacy = await client.post(path, headers=caller, json={'peer_id': 2})
+            assert legacy.json()['data'] == {'state': 'unavailable'}
+            offline = await client.post(path, headers=caller, json={'billing_version': 1})
+            assert offline.json()['data'] == {'state': 'no_match'}
+            db.scalar.assert_not_awaited()
+            delivered.assert_not_awaited()
+
+            online.update((1, 2))
+            matched = (await client.post(path, headers=caller, json={'billing_version': 1})).json()['data']
+            assert matched['state'] == 'ringing' and matched['peer_id'] == 2
+            call = store.calls[matched['call_id']]
+            assert call.is_match and call.price == 600
+            store.meter.reserve.assert_awaited_once_with(call)
+            store.meter.debit.assert_not_awaited()
+            await client.post(f'{path}/{call.id}', headers=caller, json={'action': 'end'})
+            if store.tasks:
+                await asyncio.gather(*tuple(store.tasks))
 
     asyncio.run(scenario())

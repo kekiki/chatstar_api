@@ -1,7 +1,7 @@
 """
 User database model.
 """
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey
+from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, false
 from app.database import Base
 import datetime
 
@@ -42,6 +42,7 @@ class User(Base):
     fans_count = Column(Integer, default=0)
     like_count = Column(Integer, default=0)
     call_price = Column(Integer, default=3600)
+    is_real = Column(Boolean, nullable=False, default=False, server_default=false())
     tags = Column(String)
     info = Column(String)
 
@@ -84,6 +85,7 @@ class User(Base):
             "fans_count": self.fans_count,
             "like_count": self.like_count,
             "call_price": self.call_price,
+            "is_real": bool(self.is_real),
             "tags": self.tags,
             "info": self.info,
             }

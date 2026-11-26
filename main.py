@@ -2,11 +2,12 @@
 FastAPI application entry point.
 Main application factory and configuration.
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from time import perf_counter
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 # from fastapi.staticfiles import StaticFiles
@@ -33,9 +34,19 @@ async def lifespan(app: FastAPI):
         log_event(logger, logging.ERROR, "app.startup_failed", reason="database_init", exc_info=True)
         raise
     log_event(logger, logging.INFO, "app.ready", duration_ms=round((perf_counter() - start) * 1000, 2))
+    recovery = None
+    try:
+        settings = realtime_calls.config()
+    except HTTPException:
+        pass
+    else:
+        recovery = asyncio.create_task(realtime_calls.sessions.maintain(settings))
     try:
         yield
     finally:
+        if recovery is not None:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
         log_event(logger, logging.INFO, "app.stopped")
 
 api = FastAPI(

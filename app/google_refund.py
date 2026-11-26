@@ -16,8 +16,9 @@ from app import google_play
 from app.google_play import GooglePlayError
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal
-from app.models import Order, User, Product, AppList
+from app.models import Order, Product, AppList
 from app.models.order import ORDER_STATUS_PAID, ORDER_STATUS_REFUNDED
+from app.wallet import locked_wallet
 from app.models.transaction import (
     ASSET_DIAMOND, ASSET_VIP, ASSET_CALL_CARD, ASSET_MATCH_CARD, ASSET_CHAT_CARD,
     TRANSACTION_REFUND,
@@ -42,8 +43,7 @@ async def _collect_package_names(db: AsyncSession) -> list:
 
 async def _revoke_order_assets(db: AsyncSession, order: Order, product: Product) -> int:
     """Revoke the granted assets and return the number of diamonds actually deducted."""
-    result = await db.execute(select(User).where(User.user_id == order.user_id).with_for_update())
-    user = result.scalar_one_or_none()
+    user = await locked_wallet(db, order.user_id)
     if not user:
         log_event(logger, logging.ERROR, "refund.failed", reason="user_not_found", order_no=order.order_no,
                   google_order_id=order.google_order_id, user_id=order.user_id)

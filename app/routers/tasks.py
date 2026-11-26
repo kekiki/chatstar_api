@@ -17,6 +17,7 @@ from app.models.transaction import ASSET_DIAMOND, ASSET_CALL_CARD, ASSET_MATCH_C
 from app.schemas import TaskReportRequest, TaskReceiveRequest
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction
+from app.wallet import locked_wallet
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
@@ -170,6 +171,9 @@ async def get_tasks(user: User = Depends(current_user_readonly), db: AsyncSessio
 @router.post("/user/signin")
 async def signin(user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
     """Sign in for the current user. 7-day cycle, streak resets if a day is missed."""
+    user = await locked_wallet(db, user.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     today = datetime.date.today()
 
     result = await db.execute(
@@ -229,6 +233,9 @@ async def receive_task_reward(data: TaskReceiveRequest, user: User = Depends(cur
     if task.category == CATEGORY_SIGNIN:
         return {"code": 400, "msg": "签到奖励在签到时自动发放"}
 
+    user = await locked_wallet(db, user.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     today = datetime.date.today()
     record = await _get_record(db, user.user_id, task, today)
     if not record or record.status == STATUS_DOING:

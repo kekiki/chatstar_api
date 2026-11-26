@@ -1,0 +1,247 @@
+from contextlib import asynccontextmanager, closing
+from datetime import datetime, timedelta
+import sqlite3
+from types import SimpleNamespace
+
+from fastapi import Depends, FastAPI, Header
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+
+@pytest.fixture
+def playback_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("ENV_MODE", "develop")
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
+    monkeypatch.setenv("SECRET_KEY", "test-secret")
+    for key in ("R2_ACCESS_KEY", "R2_SECRET_KEY", "R2_ACCOUNT_ID", "R2_BUCKET_NAME",
+                "R2_ENDPOINT", "R2_PUBLIC_DOMAIN"):
+        monkeypatch.setenv(key, "test")
+
+    from app import database
+    from app.models import Media, Task, User
+    from app.models.task import CATEGORY_DAILY, TYPE_MATCH_TIMES
+    from app.routers import calls
+
+    path = tmp_path / "playback.sqlite"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    sessions = async_sessionmaker(engine, autoflush=False)
+    monkeypatch.setattr(database, "AsyncSessionLocal", sessions)
+    clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
+    monkeypatch.setattr(calls, "_call_now", lambda: clock.now)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(database.Base.metadata.create_all)
+            async with sessions.begin() as db:
+                db.add_all([
+                    User(user_id=42, balance=1500, call_card_num=1, match_card_num=1),
+                    User(user_id=43, is_anchor=True, call_price=600),
+                    Media(user_id=43, is_video=True, video_type=1, url="https://example.test/call.mp4"),
+                    Task(type=TYPE_MATCH_TIMES, category=CATEGORY_DAILY, num=10),
+                ])
+            yield
+        finally:
+            await engine.dispose()
+
+    async def current_user(user_id: int = Header(42),
+                           db=Depends(database.get_db, scope="function")):
+        return await db.scalar(select(User).where(User.user_id == user_id))
+
+    async def current_user_readonly(user_id: int = Header(42),
+                                    db=Depends(database.get_db_readonly, scope="function")):
+        return await db.scalar(select(User).where(User.user_id == user_id))
+
+    def query(sql):
+        with closing(sqlite3.connect(path)) as conn, conn:
+            return conn.execute(sql).fetchall()
+
+    def advance(seconds):
+        clock.now += timedelta(seconds=seconds)
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(calls.router)
+    app.dependency_overrides[calls.current_user] = current_user
+    app.dependency_overrides[calls.current_user_readonly] = current_user_readonly
+    with TestClient(app) as client:
+        def post(action, **data):
+            return client.post(f"/api/call/{action}", json=data)
+
+        def prepare(call_type=0):
+            data = post("prepare", call_type=call_type, peer_id=43).json()["data"]
+            assert data["billing_pending"] is True
+            return data["call_id"]
+
+        def records():
+            return client.get("/api/call/records").json()["data"]["items"]
+
+        def wallet():
+            return query("SELECT balance, call_card_num, match_card_num FROM app_users WHERE user_id = 42")[0]
+
+        def ledger():
+            return query("SELECT amount, asset_type, transaction_type FROM app_transactions ORDER BY id")
+
+        yield SimpleNamespace(client=client, post=post, prepare=prepare, advance=advance,
+                              query=query, wallet=wallet, ledger=ledger, records=records)
+
+
+def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api):
+    api = playback_api
+    call_id = api.prepare()
+    assert api.wallet() == (1500, 1, 1)
+    assert api.ledger() == []
+    assert api.records() == []
+    assert api.post("renew", call_id=call_id, billing_period=1).status_code == 409
+    assert api.client.post("/api/call/start", json={"call_id": call_id}, headers={"user-id": "43"}).status_code == 403
+    assert api.post("end", call_id=call_id, user_hangup=False).json()["code"] == 200
+    assert api.post("start", call_id=call_id).status_code == 409
+    assert api.records() == []
+    assert api.ledger() == []
+
+
+def test_expired_preparation_does_not_charge(playback_api):
+    api = playback_api
+    call_id = api.prepare()
+    api.advance(120)
+    assert api.post("start", call_id=call_id).status_code == 409
+    assert api.records() == []
+    assert api.ledger() == []
+
+
+def test_ordinary_card_is_debited_once_after_playback(playback_api):
+    api = playback_api
+    call_id = api.prepare()
+    api.advance(10)  # Dialing is outside the paid segment.
+    first = api.post("start", call_id=call_id).json()["data"]
+    assert first == {"used_card": True, "free_seconds": 60, "billing_period": 1, "remaining_ms": 60000}
+    api.advance(5)
+    replay = api.post("start", call_id=call_id).json()["data"]
+    assert replay == first | {"remaining_ms": 55000}
+    assert api.wallet() == (1500, 0, 1)
+    assert api.ledger() == [(-1, 2, 4)]
+    assert [item["call_id"] for item in api.records()] == [call_id]
+
+
+def test_ordinary_diamond_start_locks_price_and_rechecks_wallet(playback_api):
+    api = playback_api
+    api.query("UPDATE app_users SET call_card_num = 0 WHERE user_id = 42")
+    call_id = api.prepare()
+    api.query("UPDATE app_users SET call_price = 900 WHERE user_id = 43")
+    api.query("UPDATE app_users SET balance = 599 WHERE user_id = 42")
+    assert api.post("start", call_id=call_id).json()["code"] == 2001
+    assert api.ledger() == []
+    api.query("UPDATE app_users SET balance = 1199 WHERE user_id = 42")
+    first = api.post("start", call_id=call_id).json()["data"]
+    assert first == {"used_card": False, "free_seconds": 0, "billing_period": 1, "remaining_ms": 60000}
+    api.advance(60)
+    assert api.post("renew", call_id=call_id, billing_period=1).json()["code"] == 2001
+    assert api.post("end", call_id=call_id, user_hangup=True).json()["code"] == 200
+    assert api.records()[0]["is_ended"] is True
+    assert api.records()[0]["duration_seconds"] == 60
+    assert api.ledger() == [(-600, 0, 4)]
+
+
+@pytest.mark.parametrize("with_card, first_transaction", [(True, (-1, 3, 5)), (False, (-400, 0, 5))])
+def test_match_preserves_20_seconds_and_renewals_are_idempotent(playback_api, with_card, first_transaction):
+    api = playback_api
+    if not with_card:
+        api.query("UPDATE app_users SET match_card_num = 0 WHERE user_id = 42")
+    call_id = api.prepare(call_type=2)
+    assert api.query("SELECT progress FROM app_task_records") == []
+    assert api.ledger() == []
+    first = api.post("start", call_id=call_id).json()["data"]
+    assert first == {"used_card": with_card, "free_seconds": 20, "billing_period": 1, "remaining_ms": 20000}
+    assert api.query("SELECT progress FROM app_task_records") == [(1,)]
+    api.advance(19.999)
+    assert api.post("renew", call_id=call_id, billing_period=1).json()["data"]["remaining_ms"] == 1
+    assert api.ledger() == [first_transaction]
+    api.advance(0.001)
+    assert api.post("renew", call_id=call_id).status_code == 409
+    assert api.post("renew", call_id=call_id, billing_period=2).status_code == 409
+    renewed = api.post("renew", call_id=call_id, billing_period=1).json()["data"]
+    assert renewed == first | {"billing_period": 2, "remaining_ms": 60000}
+    assert api.post("renew", call_id=call_id, billing_period=1).json()["data"] == renewed
+    api.advance(60)
+    assert api.post("renew", call_id=call_id, billing_period=1).json()["data"]["remaining_ms"] == 0
+    assert api.ledger() == [first_transaction, (-600, 0, 5)]
+
+
+def test_old_create_and_live_keep_their_existing_contract(playback_api):
+    api = playback_api
+    legacy = api.post("create", call_type=0, peer_id=43).json()["data"]
+    assert "billing_pending" not in legacy
+    assert legacy["used_card"] is True
+    assert api.ledger() == [(-1, 2, 4)]
+    assert api.post("start", call_id=legacy["call_id"]).json()["data"] == {}
+    assert api.post("renew", call_id=legacy["call_id"]).json()["data"] == {}
+    assert api.ledger() == [(-1, 2, 4), (-600, 0, 4)]
+    assert api.post("prepare", call_type=3, peer_id=43).status_code == 400
+    live = api.post("create", call_type=3, peer_id=43).json()["data"]
+    assert live["free_seconds"] == 30
+    assert live["call_price"] == 1800
+    assert "billing_pending" not in live
+
+
+def test_parallel_start_and_renew_debit_once(playback_api):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = playback_api
+    call_id = api.prepare()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        starts = list(executor.map(lambda _: api.post("start", call_id=call_id).json(), range(2)))
+        assert starts[0] == starts[1]
+        assert api.ledger() == [(-1, 2, 4)]
+
+        api.advance(60)
+        renewals = list(executor.map(
+            lambda _: api.post("renew", call_id=call_id, billing_period=1).json(), range(2),
+        ))
+        assert renewals[0] == renewals[1]
+        assert renewals[0]["data"]["billing_period"] == 2
+        assert api.ledger() == [(-1, 2, 4), (-600, 0, 4)]
+
+
+def test_early_disconnect_credits_the_locked_price_once(playback_api, monkeypatch):
+    from app.routers.calls import ws_manager
+
+    api = playback_api
+    asset_updates = []
+
+    async def capture_assets(user_id, event, data):
+        if event == "ws_event_user_assets_changed":
+            asset_updates.append((data["balance"], api.wallet()[0]))
+
+    monkeypatch.setattr(ws_manager, "send_to_user", capture_assets)
+    api.query("UPDATE app_users SET call_card_num = 0 WHERE user_id = 42")
+    call_id = api.prepare()
+    assert api.post("start", call_id=call_id).json()["code"] == 200
+    assert api.wallet() == (900, 0, 1)
+    api.query("UPDATE app_users SET call_price = 1200 WHERE user_id = 43")
+    api.advance(5)
+    for _ in range(2):
+        assert api.post("end", call_id=call_id, user_hangup=False).json()["code"] == 200
+    assert api.wallet() == (1500, 0, 1)
+    assert api.ledger() == [(-600, 0, 4), (600, 0, 8)]
+    assert asset_updates == [(900, 900), (1500, 1500)]
+
+
+@pytest.mark.parametrize("finish,expected_seconds", [("end", 60), ("failed_renewal", 60), ("late_renewal", 70)])
+def test_duration_and_active_task_exclude_unpaid_time(playback_api, finish, expected_seconds):
+    api = playback_api
+    api.query("INSERT INTO app_tasks (category, type, num, status) VALUES (1, 'active_call', 10000, 1)")
+    call_id = api.prepare()
+    assert api.post("start", call_id=call_id).json()["code"] == 200
+    api.advance(3600)
+    if finish == "failed_renewal":
+        api.query("UPDATE app_users SET balance = 0 WHERE user_id = 42")
+        assert api.post("renew", call_id=call_id, billing_period=1).json()["code"] == 2001
+    else:
+        if finish == "late_renewal":
+            assert api.post("renew", call_id=call_id, billing_period=1).json()["code"] == 200
+            api.advance(10)
+        assert api.post("end", call_id=call_id, user_hangup=True).json()["code"] == 200
+    assert api.records()[0]["duration_seconds"] == expected_seconds
+    assert api.query("SELECT progress FROM app_task_records") == [(expected_seconds,)]

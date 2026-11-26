@@ -1,6 +1,6 @@
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class CreateCallRequest(BaseModel):
     call_type: int
@@ -8,6 +8,7 @@ class CreateCallRequest(BaseModel):
 
 class RenewCallRequest(BaseModel):
     call_id: int # int 通话ID
+    billing_period: Optional[int] = Field(default=None, ge=1)
 
 class HangupCallRequest(BaseModel):
     call_id: int # int 通话ID

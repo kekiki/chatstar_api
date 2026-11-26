@@ -15,6 +15,8 @@ from .user_block import UserBlock
 from .user_report import UserReport
 from .transaction import Transaction
 from .call import Call
+from .realtime_billing import RealtimeBilling
+from .simulated_billing import SimulatedBilling
 from .activity import DailyUserActivity
 
-__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "DailyUserActivity"]
+__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity"]

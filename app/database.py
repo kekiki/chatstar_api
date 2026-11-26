@@ -93,6 +93,24 @@ def _upgrade_pay_orders(sync_conn) -> None:
     )
 
 
+def _upgrade_app_users(sync_conn) -> None:
+    """Keep existing accounts on simulated calls unless explicitly enabled."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    columns = {column["name"] for column in inspector.get_columns("app_users")}
+    if "is_real" in columns:
+        return
+    if "supports_realtime_call" in columns:  # Preserve settings in local pilot databases.
+        sync_conn.execute(text("ALTER TABLE app_users RENAME COLUMN supports_realtime_call TO is_real"))
+        return
+    # PostgreSQL guards concurrent upgrades; SQLite uses the inspection above.
+    guard = " IF NOT EXISTS" if sync_conn.dialect.name == "postgresql" else ""
+    sync_conn.execute(text(
+        f"ALTER TABLE app_users ADD COLUMN{guard} is_real BOOLEAN NOT NULL DEFAULT FALSE"
+    ))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -100,6 +118,7 @@ async def init_db_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_pay_orders)
+        await conn.run_sync(_upgrade_app_users)
 
 
 # Use function-scoped Depends for these HTTP sessions. Routes and their auth

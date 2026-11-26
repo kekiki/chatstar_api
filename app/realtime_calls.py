@@ -10,12 +10,15 @@ import httpx
 from jose import jwt
 
 from app.ws_manager import ws_manager
+from app.realtime_billing import MeterUpdate, RealtimeMeter, now
 
 EVENT = 'ws_event_realtime_call'
 RING_SECONDS = 30
 LEASE_SECONDS = 40
 TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
+MEDIA_READY_SECONDS = 35
+MEDIA_POLL_SECONDS = 3
 logger = logging.getLogger(__name__)
 
 
@@ -34,24 +37,44 @@ class LiveKitConfig:
 
     def join(self, room: str, user_id: int) -> dict:
         token = self._token({
-            'roomJoin': True, 'room': room, 'canSubscribe': True,
+            'roomJoin': True, 'room': room, 'canSubscribe': False,
             'canPublish': True, 'canPublishSources': ['camera', 'microphone'],
             'canPublishData': False,
         }, user_id)
         return {'url': self.url, 'token': token}
 
-    async def delete_room(self, room: str) -> None:
+    async def _room_request(self, method: str, room: str, **data) -> dict | None:
         parsed = urlsplit(self.url)
         url = urlunsplit(('https' if parsed.scheme == 'wss' else 'http', parsed.netloc,
-                          parsed.path.rstrip('/') + '/twirp/livekit.RoomService/DeleteRoom', '', ''))
-        headers = {'Authorization': 'Bearer ' + self._token({'roomAdmin': True, 'room': room})}
-        try:
-            async with httpx.AsyncClient(timeout=5) as client:
-                response = await client.post(url, headers=headers, json={'room': room})
-                if response.status_code != 404:
-                    response.raise_for_status()
-        except httpx.HTTPError:
-            logger.warning('realtime_call.room_cleanup_failed')
+                          parsed.path.rstrip('/') + '/twirp/livekit.RoomService/' + method, '', ''))
+        grant = {'roomCreate': True} if method == 'DeleteRoom' else {'roomAdmin': True, 'room': room}
+        headers = {'Authorization': 'Bearer ' + self._token(grant)}
+        async with httpx.AsyncClient(timeout=4) as client:
+            response = await client.post(url, headers=headers, json={'room': room, **data})
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+
+    async def participants(self, room: str) -> dict:
+        response = await self._room_request('ListParticipants', room)
+        return {p['identity']: p for p in (response or {}).get('participants', [])
+                if p.get('state') in ('ACTIVE', 2)}
+
+    async def open_media(self, room: str, user: int, peer: dict) -> None:
+        response = await self._room_request('UpdateParticipant', room, identity=str(user), permission={
+            'canSubscribe': True, 'canPublish': True, 'canPublishData': False,
+            'canPublishSources': ['CAMERA', 'MICROPHONE'],
+        })
+        if response is None:
+            raise RuntimeError('LiveKit participant left before media opened')
+        track_sids = [track['sid'] for track in peer.get('tracks', [])]
+        if track_sids and await self._room_request('UpdateSubscriptions', room, identity=str(user),
+                                                  trackSids=track_sids, subscribe=True) is None:
+            raise RuntimeError('LiveKit participant left before media opened')
+
+    async def delete_room(self, room: str) -> None:
+        await self._room_request('DeleteRoom', room)
 
 
 @dataclass
@@ -66,6 +89,10 @@ class RealtimeCall:
     state: str = 'ringing'
     leases: dict[int, float] = field(default_factory=dict)
     timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    price: int = 0
+    is_match: bool = False
+    payment: MeterUpdate | None = None
+    billing_task: asyncio.Task | None = field(default=None, repr=False)
 
     @property
     def room(self) -> str:
@@ -73,16 +100,19 @@ class RealtimeCall:
 
 
 class RealtimeCalls:
-    def __init__(self, notify=ws_manager.send_to_user):
+    def __init__(self, notify=ws_manager.send_to_user, meter=None):
         self.calls: dict[str, RealtimeCall] = {}
         self.active: dict[int, RealtimeCall] = {}
         self.notify = notify
         self.tasks: set[asyncio.Task] = set()
+        self._finalizing: set[str] = set()
+        self.meter = meter or RealtimeMeter()
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        return task
 
     async def _emit(self, user: int, data: dict) -> int:
         try:
@@ -105,14 +135,22 @@ class RealtimeCalls:
             self.calls.pop(call.id, None)
 
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
-                     device: str, config: LiveKitConfig) -> dict:
+                     device: str, config: LiveKitConfig, *, price: int = 0, is_match: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
-                            {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS)
+                            {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
+                            price=price, is_match=is_match)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
+        try:
+            await self.meter.reserve(call)
+        except Exception:
+            self.finish(call, 'ended', config)
+            raise
+        if call.state != 'ringing':
+            return self.snapshot(call, caller, device)
         delivered = await self._emit(callee, {
             'call_id': call.id, 'state': 'ringing', 'caller_id': caller,
             'caller_name': caller_name, 'caller_avatar': caller_avatar,
@@ -133,7 +171,14 @@ class RealtimeCalls:
         state = call.state
         if user in call.devices and call.devices[user] != device:
             state = 'handled_elsewhere'
-        return {'call_id': call.id, 'state': state}
+        if state == 'caller_balance_insufficient' and user != call.caller:
+            state = 'ended'
+        data = {'call_id': call.id, 'state': state}
+        if state == 'accepted':
+            data.update(media_open=call.payment is not None, billing_version=1)
+            if user == call.caller and call.payment is not None:
+                data['payment'] = call.payment.to_wire(call.price, call.is_match)
+        return data
 
     def heartbeat(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
         if self.snapshot(call, user, device)['state'] != 'accepted':
@@ -151,6 +196,7 @@ class RealtimeCalls:
         call.leases = {call.caller: call.expires, call.callee: call.expires}
         self._schedule(call, config)
         self._publish(call)
+        call.billing_task = self._spawn(self._bill(call, config))
 
     def end(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
         state = self.snapshot(call, user, device)['state']
@@ -160,6 +206,8 @@ class RealtimeCalls:
             self.finish(call, 'canceled' if user == call.caller else 'rejected', config)
 
     def finish(self, call: RealtimeCall, state: str, config: LiveKitConfig) -> None:
+        if call.state not in ('ringing', 'accepted'):
+            return
         accepted = call.state == 'accepted'
         call.state = state
         self.active.pop(call.caller, None)
@@ -167,10 +215,138 @@ class RealtimeCalls:
         call.expires = asyncio.get_running_loop().time() + TERMINAL_SECONDS
         self._schedule(call, config)
         self._publish(call)
-        if accepted:
-            self._spawn(config.delete_room(call.room))
+        self._start_cleanup(call.id, config, now(), delete=accepted, billing_task=call.billing_task)
+
+    async def _bill(self, call: RealtimeCall, config: LiveKitConfig) -> None:
+        async def connected(initial=False):
+            peers = await config.participants(call.room)
+            pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
+            if not all(pair):
+                return None
+            if initial and not all(
+                any(t.get('source') in ('CAMERA', 1) and not t.get('muted') for t in p.get('tracks', []))
+                and any(t.get('source') in ('MICROPHONE', 2) and not t.get('muted') for t in p.get('tracks', []))
+                for p in pair
+            ):
+                return None
+            return pair
+
+        def can_subscribe(participant):
+            return participant.get('permission', {}).get('canSubscribe')
+
+        try:
+            async with asyncio.timeout(MEDIA_READY_SECONDS):
+                while call.state == 'accepted':
+                    pair = await connected(initial=True)
+                    if pair:
+                        break
+                    await asyncio.sleep(1)
+                else:
+                    return
+                if call.state != 'accepted':
+                    return
+                debit = await self.meter.debit(call.id)
+                if call.state != 'accepted':
+                    return
+                if debit is None:
+                    self.finish(call, 'caller_balance_insufficient', config)
+                    return
+                results = await asyncio.gather(config.open_media(call.room, call.caller, pair[1]),
+                                     config.open_media(call.room, call.callee, pair[0]),
+                                     return_exceptions=True)
+                peers = await connected()
+                if call.state != 'accepted':
+                    return
+                if (peers is None or any(isinstance(r, BaseException) for r in results)
+                        or not all(map(can_subscribe, peers))):
+                    self.finish(call, 'media_failed', config)
+                    return
+                call.payment = await self.meter.open(call.id)
+                self._publish(call)
+
+            while call.state == 'accepted':
+                remaining = (call.payment.paid_until - now()).total_seconds()
+                if remaining > 0:
+                    # A full reconnect can replace the participant with publish-only grants.
+                    # Restore subscriptions from the server during the paid period.
+                    try:
+                        async with asyncio.timeout(remaining):
+                            peers = await connected()
+                            if peers is not None and call.state == 'accepted':
+                                for user, participant, peer in ((call.caller, peers[0], peers[1]),
+                                                                 (call.callee, peers[1], peers[0])):
+                                    if not can_subscribe(participant):
+                                        await config.open_media(call.room, user, peer)
+                    except (httpx.HTTPError, RuntimeError, TimeoutError):
+                        # The participant may leave again during the update. Retry on the next poll.
+                        pass
+                    remaining = (call.payment.paid_until - now()).total_seconds()
+                    await asyncio.sleep(min(MEDIA_POLL_SECONDS, max(0, remaining)))
+                    continue
+
+                peers = await connected()
+                if call.state != 'accepted':
+                    return
+                if peers is None or not all(map(can_subscribe, peers)):
+                    self.finish(call, 'ended', config)
+                    return
+                payment = await self.meter.debit(call.id)
+                if payment is None:
+                    self.finish(call, 'caller_balance_insufficient', config)
+                    return
+                call.payment = payment
+                if call.state == 'accepted':
+                    self._publish(call)
+        except Exception:
+            logger.warning('realtime_call.billing_or_media_failed', extra={'call_id': call.id})
+            self.finish(call, 'media_failed', config)
+
+    def _start_cleanup(self, call_id, config, ended_at, *, delete=True, billing_task=None):
+        if call_id in self._finalizing:
+            return
+        self._finalizing.add(call_id)
+        if billing_task is not None and billing_task is not asyncio.current_task():
+            billing_task.cancel()
+        self._spawn(self._cleanup(call_id, config, ended_at, delete=delete, billing_task=billing_task))
+
+    async def _cleanup(self, call_id, config, ended_at, *, delete=True, billing_task=None):
+        async def settle():
+            if billing_task is not None:
+                # Let an in-flight debit commit or roll back before settling the meter.
+                await asyncio.gather(billing_task, return_exceptions=True)
+            await self.meter.finish(call_id, ended_at)
+
+        async def close_room():
+            if delete:
+                await config.delete_room('chatstar-1v1-' + call_id)
+
+        try:
+            finished, closed = await asyncio.gather(settle(), close_room(), return_exceptions=True)
+            if isinstance(finished, BaseException):
+                logger.warning('realtime_call.finalize_failed', extra={'call_id': call_id})
+            if isinstance(closed, BaseException):
+                logger.warning('realtime_call.room_cleanup_failed', extra={'call_id': call_id})
+            if finished is None and closed is None:
+                try:
+                    await self.meter.room_closed(call_id)
+                except Exception:
+                    logger.warning('realtime_call.cleanup_marker_failed', extra={'call_id': call_id})
+        finally:
+            self._finalizing.discard(call_id)
+
+    async def maintain(self, config):
+        while True:
+            try:
+                for call_id in await self.meter.orphaned():
+                    call = self.calls.get(call_id)
+                    if call is None or call.state not in ('ringing', 'accepted'):
+                        self._start_cleanup(call_id, config, now())
+            except Exception:
+                logger.warning('realtime_call.recovery_failed')
+            await asyncio.sleep(15)
 
     def _publish(self, call: RealtimeCall) -> None:
         # Never include room credentials on the multi-device WebSocket.
         for user in (call.caller, call.callee):
-            self._spawn(self._emit(user, {'call_id': call.id, 'state': call.state}))
+            state = call.state if user == call.caller or call.state != 'caller_balance_insufficient' else 'ended'
+            self._spawn(self._emit(user, {'call_id': call.id, 'state': state}))

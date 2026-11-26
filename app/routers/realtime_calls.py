@@ -6,14 +6,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db_readonly
+from app.call_fees import initial_debit
 from app.models import User
 from app.models.user_block import UserBlock
 from app.realtime_calls import LiveKitConfig, RealtimeCalls
 from app.security import current_user_readonly
+from app.ws_manager import ws_manager
 
 router = APIRouter(prefix='/api/call/realtime', tags=['realtime calls'])
 sessions = RealtimeCalls()
@@ -36,7 +38,8 @@ Settings = Annotated[LiveKitConfig, Depends(config)]
 
 
 class Invite(BaseModel):
-    peer_id: int = Field(gt=0, le=2_147_483_647)
+    peer_id: int | None = Field(default=None, gt=0, le=2_147_483_647)
+    billing_version: Literal[1] | None = None
 
 
 class Update(BaseModel):
@@ -50,17 +53,37 @@ def ok(data: dict):
 @router.post('')
 async def invite(data: Invite, user: CurrentUser, device: Device, settings: Settings,
                  db: AsyncSession = Depends(get_db_readonly, scope='function')):
+    if data.billing_version != 1:
+        return ok({'state': 'unavailable'})
     if data.peer_id == user.user_id:
         return ok({'state': 'unavailable'})
-    peer = await db.scalar(select(User.user_id).where(User.user_id == data.peer_id))
-    block = await db.scalar(select(UserBlock.id).where(or_(
-        (UserBlock.user_id == user.user_id) & (UserBlock.block_user_id == data.peer_id),
-        (UserBlock.user_id == data.peer_id) & (UserBlock.block_user_id == user.user_id),
-    )).limit(1))
-    if peer is None or block is not None:
-        return ok({'state': 'unavailable'})
-    return ok(await sessions.create(user.user_id, data.peer_id, user.nickname or '', user.avatar or '',
-                                    device.hex, settings))
+    is_match = data.peer_id is None
+    candidates = (ws_manager.online_user_ids() - sessions.active.keys() - {user.user_id}
+                  if is_match else {data.peer_id})
+    blocked = select(UserBlock.id).where(or_(
+        (UserBlock.user_id == user.user_id) & (UserBlock.block_user_id == User.user_id),
+        (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == user.user_id),
+    )).correlate(User).exists()
+    if not candidates:
+        return ok({'state': 'no_match'})
+    query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True),
+                               User.call_price >= 0, ~blocked)
+    if is_match:
+        query = query.order_by(func.random())
+    peer = await db.scalar(query.limit(1))
+    if peer is None:
+        return ok({'state': 'no_match' if is_match else 'unavailable'})
+    if initial_debit(user, peer.call_price, is_match) is None:
+        return ok({'state': 'caller_balance_insufficient'})
+    caller_id, caller_name, caller_avatar = user.user_id, user.nickname or '', user.avatar or ''
+    peer_id, peer_name, peer_avatar, price = peer.user_id, peer.nickname or '', peer.avatar or '', peer.call_price
+    # Release the read connection before reserving the call in a write transaction.
+    await db.close()
+    snapshot = await sessions.create(caller_id, peer_id, caller_name, caller_avatar,
+                                     device.hex, settings, price=price, is_match=is_match)
+    if is_match and 'call_id' in snapshot:
+        snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
+    return ok(snapshot)
 
 
 @router.post('/{call_id}')

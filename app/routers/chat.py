@@ -12,7 +12,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, BackgroundTasks
 from jose import JWTError, jwt
-from sqlalchemy import and_, desc, func, or_, select, update
+from sqlalchemy import and_, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.activity import track_user_activity
@@ -24,12 +24,11 @@ from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_C
 from app.schemas import SendMessageRequest
 from app.security import current_user
 from app.tools import add_transaction, send_chat_message, send_userinfo_assets_notification, send_new_user_reward_notification, send_new_user_welcome_notification
+from app.wallet import locked_wallet
 from app.ws_manager import ws_manager
 from app.openai_client import ai_client
 
 logger = logging.getLogger(__name__)
-
-WS_IDLE_TIMEOUT = 90  # 秒, 超时未收到任何帧则断开连接
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -81,6 +80,9 @@ async def send_message(
         raise HTTPException(400, "cannot send message to yourself")
 
     if data.call_id is None and not user.is_review:
+        user = await locked_wallet(db, user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
         if (user.chat_card_num or 0) > 0:
             user.chat_card_num -= 1
             await add_transaction(user, -1, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_CHAT, db=db)
@@ -482,13 +484,9 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor) if user is not None else None
             if user and not user.is_review and not user.is_reward_received:
-                # 修复竞态：多端同时连 WS 时"先查后改"会重复发奖，改为原子占坑
-                claim = await db.execute(
-                    update(User)
-                    .where(User.user_id == user_id, User.is_reward_received.is_(False))
-                    .values(is_reward_received=True)
-                )
-                if claim.rowcount == 1:
+                user = await locked_wallet(db, user_id)
+                if user and not user.is_review and not user.is_reward_received:
+                    user.is_reward_received = True
                     user.balance = (user.balance or 0) + 100
                     await add_transaction(user, 100, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_NEW_REWARD, db=db)
 
@@ -528,13 +526,11 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         if activity_user is not None:
             await track_user_activity(*activity_user)
 
+        # Uvicorn handles protocol Ping/Pong and detects dead connections.
+        # Text frames are only application actions: an idle client must still
+        # stay registered to receive pushes (e.g. an incoming video call).
         while True:
-            try:
-                raw = await asyncio.wait_for(websocket.receive_text(), timeout=WS_IDLE_TIMEOUT)
-            except asyncio.TimeoutError:
-                log_event(logger, logging.INFO, "websocket.idle_timeout", user_id=user_id)
-                # await websocket.close(code=1001)
-                break
+            raw = await websocket.receive_text()
             ack = await _handle_ws_action(user_id, raw)
             if activity_user is not None:
                 await track_user_activity(*activity_user)

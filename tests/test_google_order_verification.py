@@ -42,7 +42,9 @@ class GoogleOrderVerificationTests(unittest.TestCase):
         self.order_result.scalar_one_or_none.return_value = self.order
         token_result = Mock()
         token_result.scalar_one_or_none.return_value = None
-        self.db.execute.side_effect = [self.order_result, token_result]
+        wallet_result = Mock()
+        wallet_result.scalar_one_or_none.return_value = self.user
+        self.db.execute.side_effect = [self.order_result, token_result, wallet_result]
 
         api = FastAPI()
         api.include_router(orders.router)

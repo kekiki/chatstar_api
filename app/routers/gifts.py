@@ -13,6 +13,7 @@ from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
 from app.schemas import SendGiftRequest
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction, send_chat_message
+from app.wallet import locked_wallet
 
 from app.routers.tasks import add_task_progress
 from app.models.task import TYPE_SEND_GIFT
@@ -66,6 +67,9 @@ async def send_gift(
     if not receiver:
         raise HTTPException(status_code=404, detail="Receiver not found")
 
+    user = await locked_wallet(db, user.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     total_cost = gift.gift_price * data.num
     if (user.balance or 0) < total_cost:
         log_event(logger, logging.INFO, "gift.rejected", user_id=user.user_id, reason="insufficient_balance")

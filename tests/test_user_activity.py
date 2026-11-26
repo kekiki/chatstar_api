@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
@@ -133,6 +134,32 @@ def test_websocket_connect_and_cross_midnight_message_record_activity(activity_a
         ws.receive_json()
 
     assert api.rows() == [("2026-01-01", 42), ("2026-01-02", 42)]
+
+
+def test_websocket_can_receive_server_push_without_sending_text(activity_api, monkeypatch):
+    from app.routers import chat
+    from app.ws_manager import WSManager
+
+    api = activity_api
+    sockets = WSManager()
+    ready = Event()
+
+    async def mark_ready(*_):
+        ready.set()
+
+    async def push_after_idle():
+        # Let the old zero-second receive deadline fire before attempting the push.
+        await asyncio.sleep(0.01)
+        return await sockets.send_to_user(42, "ws_event_realtime_call", {"state": "ringing"})
+
+    monkeypatch.setattr(chat, "ws_manager", sockets)
+    monkeypatch.setattr(chat, "track_user_activity", mark_ready)
+    # Reproduce the old 90-second application deadline without waiting 90 seconds.
+    monkeypatch.setattr(chat, "WS_IDLE_TIMEOUT", 0, raising=False)
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as ws:
+        assert ready.wait(timeout=2), "socket setup did not finish"
+        assert api.client.portal.call(push_after_idle) == 1
+        assert ws.receive_json() == {"event": "ws_event_realtime_call", "data": {"state": "ringing"}}
 
 
 def test_websocket_does_not_count_anchors_or_invalid_tokens(activity_api):

@@ -21,6 +21,7 @@ from app.models.transaction import ASSET_DIAMOND, ASSET_VIP, ASSET_CALL_CARD, AS
 from app.schemas.orders import CreateOrderRequest, VerifyGoogleRequest
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction
+from app.wallet import locked_wallet
 from app.models.task import TYPE_RECHARGE_TIMES, TYPE_UNLOCK_VIP, TYPE_FIRST_RECHARGE
 from app.product_selection import get_product_for_order
 
@@ -221,6 +222,9 @@ async def verify_google_order(
     now_ts = int(time.time())
 
     if purchase_state == google_play.PURCHASE_STATE_PURCHASED:
+        user = await locked_wallet(db, user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
         purchased_diamonds = max(0, product.diamonds or 0)
         granted_diamonds = purchased_diamonds + max(0, product.reward_diamonds or 0)
         order.order_status = ORDER_STATUS_PAID
