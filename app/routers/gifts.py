@@ -91,6 +91,7 @@ async def send_gift(
     )
     db.add(record)
     receiver_is_ai = is_ai_anchor(receiver)
+    should_auto_reply = receiver_is_ai and not user.is_review
     message = None
     if not receiver_is_ai:
         message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
@@ -110,9 +111,9 @@ async def send_gift(
     if receiver_is_anchor:
         background_tasks.add_task(ws_manager.send_to_user, anchor_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
-    if receiver_is_ai:
+    if should_auto_reply:
         background_tasks.add_task(background_chat_task, sender_id=anchor_id, receiver_id=gift_sender_id)
-    else:
+    elif not receiver_is_ai:
         background_tasks.add_task(deliver_pending_chat_messages, anchor_id, message_id=message_id)
 
     return {

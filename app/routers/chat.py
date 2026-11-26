@@ -20,14 +20,12 @@ from app.config import ALGORITHM, SECRET_KEY
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal, get_db
 from app.models import Gift, User, ChatMessage, Call, SimulatedBilling, RealtimeBilling
-from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT, TRANSACTION_NEW_REWARD, ASSET_CALL_CARD, ASSET_MATCH_CARD
+from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
 from app.security import current_user
-from app.tools import (
-    add_transaction, send_chat_message, send_new_user_reward_notification,
-    send_new_user_welcome_notification, send_userinfo_assets_notification, userinfo_assets_payload,
-)
+from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
 from app.wallet import locked_wallet
+from app.welcome_rewards import grant_welcome_reward
 from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 from app.openai_client import ai_client
 
@@ -145,7 +143,7 @@ async def send_message(
     before_id = message.id
     receiver_assets = userinfo_assets_payload(receiver) if anchor_income else None
     receiver_is_ai = is_ai_anchor(receiver)
-    should_auto_reply = receiver_is_ai and not receiver.is_review
+    should_auto_reply = receiver_is_ai and not (user.is_review or receiver.is_review)
 
     await db.commit()
 
@@ -511,33 +509,22 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         #             "data": {},
         #         }, ensure_ascii=False))
         
+        reward = None
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(User).where(User.user_id == user_id))
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor) if user is not None else None
             replay_offline = user is not None and not is_ai_anchor(user)
             if user and not user.is_review and not user.is_reward_received:
-                user = await locked_wallet(db, user_id)
-                if user and not user.is_review and not user.is_reward_received:
-                    user.is_reward_received = True
-                    user.balance = (user.balance or 0) + 100
-                    await add_transaction(user, 100, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_NEW_REWARD, db=db)
-
-                    user.call_card_num = (user.call_card_num or 0) + 3
-                    await add_transaction(user, 3, asset_type=ASSET_CALL_CARD, transaction_type=TRANSACTION_NEW_REWARD, db=db)
-
-                    user.match_card_num = (user.match_card_num or 0) + 3
-                    await add_transaction(user, 3, asset_type=ASSET_MATCH_CARD, transaction_type=TRANSACTION_NEW_REWARD, db=db)
-
-                    user.chat_card_num = (user.chat_card_num or 0) + 5
-                    await add_transaction(user, 5, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_NEW_REWARD, db=db)
-
-                    await send_new_user_welcome_notification(db, user)
+                reward = await grant_welcome_reward(db, user_id)
+                if reward is not None:
                     await db.commit()
-                    await db.refresh(user)
 
-                    await send_userinfo_assets_notification(user)
-                    await send_new_user_reward_notification(user)
+        if reward is not None:
+            welcome_message_id, assets = reward
+            await deliver_pending_chat_messages(user_id, message_id=welcome_message_id)
+            await ws_manager.send_to_user(user_id, WS_EVENT_USER_ASSETS_CHANGED, assets)
+            await send_new_user_reward_notification(user_id, assets)
 
         if replay_offline:
             await deliver_pending_chat_messages(user_id)

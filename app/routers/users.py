@@ -133,7 +133,7 @@ async def get_users(
     page: int = Query(default=1, ge=1, description="Page number"),
     page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
 ):
-    conds = [User.is_anchor == True]
+    conds = [User.is_anchor == False] if user.is_anchor else [User.is_anchor == True]
     if user.is_review:
         conds.append(User.is_review == True)
     if country:

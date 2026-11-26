@@ -49,18 +49,9 @@ async def send_userinfo_assets_notification(user: User):
         user_id=user.user_id, event=WS_EVENT_USER_ASSETS_CHANGED, data=userinfo_assets_payload(user),
     )
 
-async def send_new_user_reward_notification(user: User):
-    data = {
-        "balance": user.balance,
-        "call_card_num": user.call_card_num,
-        "match_card_num": user.match_card_num,
-        "chat_card_num": user.chat_card_num,
-    }
-    await ws_manager.send_to_user(user_id=user.user_id, event=WS_EVENT_NEW_USER_REWARD, data=data)
-
-async def send_new_user_welcome_notification(db: AsyncSession, user: User):
-    text = 'Welcome to Chatstar. Here, you will make many new friends from different regions. Wish you a pleasant experience.'
-    await send_system_chat_message(db, user.user_id, text)
+async def send_new_user_reward_notification(user_id: int, assets: dict):
+    data = {key: assets[key] for key in ("balance", "call_card_num", "match_card_num", "chat_card_num")}
+    await ws_manager.send_to_user(user_id=user_id, event=WS_EVENT_NEW_USER_REWARD, data=data)
 
 async def send_user_be_followed_or_liked_notification(
     fromUser: User, toUser: User, db: AsyncSession, *, background: BackgroundTasks | None = None,

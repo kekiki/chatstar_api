@@ -18,5 +18,6 @@ from .call import Call
 from .realtime_billing import RealtimeBilling
 from .simulated_billing import SimulatedBilling
 from .activity import DailyUserActivity
+from .device_welcome_reward import DeviceWelcomeReward
 
-__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity"]
+__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward"]

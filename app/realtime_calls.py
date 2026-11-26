@@ -22,10 +22,26 @@ TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
 MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
-MEDIA_SETUP_POLL_SECONDS = 1
+MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
+RENEWAL_RETRY_DELAYS = (0.25, 0.75)
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
+
+
+async def participants_for_renewal(config, room: str) -> dict:
+    """Retry temporary LiveKit RoomService failures before ending a paid call."""
+    for delay in (*RENEWAL_RETRY_DELAYS, None):
+        try:
+            return await config.participants(room)
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+            if delay is None:
+                raise
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (429, 502, 503, 504) or delay is None:
+                raise
+        await asyncio.sleep(delay)
+    raise RuntimeError('LiveKit participant retry exhausted')
 
 
 @dataclass(frozen=True)
@@ -373,7 +389,17 @@ class RealtimeCalls:
                     await asyncio.sleep(min(MEDIA_POLL_SECONDS, max(0, remaining)))
                     continue
 
-                peers = await connected()
+                try:
+                    peers = await participants_for_renewal(config, call.room)
+                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
+                        httpx.HTTPStatusError) as exc:
+                    log_event(logger, logging.WARNING, 'realtime_call.renewal_check_unavailable',
+                              call_id=call.id, error_type=type(exc).__name__)
+                    self.finish(call, 'media_failed', config,
+                                reason='renewal_livekit_unavailable')
+                    return
+                pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
+                peers = pair if all(pair) else None
                 if call.state != 'accepted':
                     return
                 if peers is None or not all(map(can_subscribe, peers)):

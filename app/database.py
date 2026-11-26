@@ -133,12 +133,14 @@ def _upgrade_call_billing(sync_conn):
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
+    from app.welcome_rewards import backfill_claimed_devices
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_call_billing)
+        await conn.run_sync(backfill_claimed_devices)
 
 
 # Use function-scoped Depends for these HTTP sessions. Routes and their auth

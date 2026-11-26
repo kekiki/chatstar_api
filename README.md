@@ -114,6 +114,11 @@ deactivate
 - 向真人主播购买并赠送礼物时调用 `POST /api/user/sendGift`。该接口会按原规则结算，并自动发送一条 `gift` 消息，无需再调用 `/api/chat/send` 补发。真人聊天消息先落库，离线时可在接收方重连后补发。
 - AI 主播保留原有自动回复流程。主动搭讪仍可使用真人主播身份；用户回复后，消息会投递给真人主播，不触发 AI 自动回复。
 
+## 新用户首次连接奖励
+
+- 非审核账户首次通过 WebSocket 连接时，按注册时保存的 `device_id` 发放 100 钻石、3 张通话卡、3 张匹配卡和 5 张聊天卡。设备领奖表只保留设备 ID 的摘要，不跟随账户删除；同一个设备 ID 换号或删号重注册不能再领。无有效设备 ID 不发奖。
+- 启动时从现存已领取账户回填设备领奖表。上线前已删除且无法找回设备 ID 的历史账户无法回填；如果客户端重装或修改后提交了不同的设备 ID，后端会把它当作新设备。
+
 ## LiveKit 1:1 video calls (foreground pilot)
 
 - Set `LIVEKIT_URL` (`wss://…`), `LIVEKIT_API_KEY`, and `LIVEKIT_API_SECRET` on the API service. The client must not receive the secret. Without these variables, the new routes return `503`; legacy call routes are unchanged.

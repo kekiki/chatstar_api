@@ -169,7 +169,10 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
 
 
 @pytest.mark.parametrize('subscribe_field', ['canSubscribe', 'can_subscribe'])
-@pytest.mark.parametrize('renewal_media', ['unsubscribed', 'missing_tracks', 'camera_muted'])
+@pytest.mark.parametrize('renewal_media', [
+    'unsubscribed', 'missing_tracks', 'camera_muted',
+    'transient_service_error', 'persistent_service_error',
+])
 def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
         environment, monkeypatch, subscribe_field, renewal_media):
     from app import realtime_calls as service
@@ -221,6 +224,22 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                 meter.debit.assert_not_awaited()
 
                 clock.now = deadline
+                if renewal_media == 'transient_service_error':
+                    monkeypatch.setattr(service, 'RENEWAL_RETRY_DELAYS', (0,))
+                    config.participants.side_effect = [httpx.ConnectTimeout('temporary'), peers]
+                    while call.payment.period == 1:
+                        await asyncio.sleep(0.001)
+                    meter.debit.assert_awaited_once_with(call.id)
+                    assert config.participants.await_count >= 2
+                    assert call.state == 'accepted'
+                    return
+                if renewal_media == 'persistent_service_error':
+                    monkeypatch.setattr(service, 'RENEWAL_RETRY_DELAYS', (0,))
+                    config.participants.side_effect = httpx.ConnectTimeout('unavailable')
+                    await call.billing_task
+                    assert call.state == 'media_failed'
+                    assert meter.debit.await_count == 0
+                    return
                 if renewal_media == 'camera_muted':
                     peers['2']['tracks'][0]['muted'] = True
                     while call.payment.period == 1:

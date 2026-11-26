@@ -239,3 +239,56 @@ def test_solicitation_can_select_real_anchor(billing_api):
 
     anchor = billing_api.client.portal.call(pick_with_ai_anchor_excluded)
     assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+
+
+def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(billing_api):
+    api = billing_api
+    session_id = "a0a00000000000000000000000000001"
+    api.query("UPDATE app_users SET is_review = 1 WHERE user_id = 30")
+    api.query("UPDATE app_users SET balance = 50, chat_card_num = 0 WHERE user_id = 10")
+    api.query(f"""INSERT INTO realtime_call_billing
+        (session_id, caller_id, callee_id, is_match, price, paid_until, opened, finished, room_closed)
+        VALUES ('{session_id}', 10, 30, 0, 100, '9999-12-31 00:00:00', 1, 0, 0)""")
+
+    with api.connect(10) as guest, api.connect(30) as anchor:
+        for socket in (guest, anchor):
+            socket.send_json({"action": "ping"})
+            assert socket.receive_json()["event"] == "error"
+
+        for sender_id, receiver_id, socket in ((10, 30, anchor), (30, 10, guest)):
+            response = api.client.post("/api/chat/send", headers={"user-id": str(sender_id)}, json={
+                "receiver_id": receiver_id, "call_id": session_id, "content": f"hello from {sender_id}",
+            }).json()
+            assert response["code"] == 200
+            assert socket.receive_json() == {
+                "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": sender_id},
+            }
+        assert api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
+
+        for sender_id, receiver_id, source, socket in ((10, 30, guest, anchor), (30, 10, anchor, guest)):
+            response = api.client.post("/api/user/sendGift", headers={"user-id": str(sender_id)}, json={
+                "user_id": receiver_id, "gift_id": 1, "num": 2,
+            })
+            assert response.json()["code"] == 200
+            assert source.receive_json()["event"] == "ws_event_user_assets_changed"
+            if receiver_id == 30:
+                assert socket.receive_json()["event"] == "ws_event_user_assets_changed"
+            push = socket.receive_json()
+            assert push["event"] == "ws_event_send_chat_message"
+            assert push["data"]["type"] == "gift"
+            assert push["data"]["user_id"] == sender_id
+            assert push["data"]["content"]["count"] == 2
+
+    assert api.query("SELECT COUNT(*) FROM chat_messages WHERE is_delivered = 1") == [(4,)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30), (30, -30)]
+    api.chat_reply.assert_not_awaited()
+    api.gift_reply.assert_not_awaited()
+
+
+def test_review_sender_does_not_receive_automated_chat_or_gift_replies(billing_api):
+    api = billing_api
+    api.query("UPDATE app_users SET is_review = 1 WHERE user_id = 10")
+    assert api.client.post("/api/chat/send", json={"receiver_id": 20, "content": "hello"}).json()["code"] == 200
+    assert api.client.post("/api/user/sendGift", json={"user_id": 20, "gift_id": 1}).json()["code"] == 200
+    api.chat_reply.assert_not_awaited()
+    api.gift_reply.assert_not_awaited()

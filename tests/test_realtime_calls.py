@@ -49,6 +49,27 @@ def headers(user, device=None):
     return {'x-test-user': str(user), 'X-ChatStar-Call-Client': (device or uuid4()).hex}
 
 
+def test_renewal_participant_check_retries_transient_room_service_errors(monkeypatch):
+    from app.realtime_calls import participants_for_renewal
+
+    async def run():
+        monkeypatch.setattr('app.realtime_calls.RENEWAL_RETRY_DELAYS', (0, 0))
+        result = {'1': {'state': 'ACTIVE'}, '2': {'state': 'ACTIVE'}}
+        participants = AsyncMock(side_effect=[httpx.ConnectTimeout('transient'), result])
+        config = SimpleNamespace(participants=participants)
+
+        assert await participants_for_renewal(config, 'room') == result
+        assert participants.await_count == 2
+
+        participants.reset_mock(side_effect=True)
+        participants.side_effect = httpx.ConnectTimeout('unavailable')
+        with pytest.raises(httpx.ConnectTimeout):
+            await participants_for_renewal(config, 'room')
+        assert participants.await_count == 3
+
+    asyncio.run(run())
+
+
 def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signaling):
     from app.realtime_billing import MeterUpdate, now
 
