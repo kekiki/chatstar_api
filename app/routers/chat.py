@@ -19,13 +19,14 @@ from app.activity import track_user_activity
 from app.config import ALGORITHM, SECRET_KEY
 from app.logging_config import log_event
 from app.database import AsyncSessionLocal, get_db
-from app.models import Gift, User, ChatMessage
+from app.models import Gift, User, ChatMessage, Call, SimulatedBilling, RealtimeBilling
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT, TRANSACTION_NEW_REWARD, ASSET_CALL_CARD, ASSET_MATCH_CARD
 from app.schemas import SendMessageRequest
 from app.security import current_user
-from app.tools import add_transaction, send_chat_message, send_userinfo_assets_notification, send_new_user_reward_notification, send_new_user_welcome_notification
+from app.tools import add_transaction, send_chat_message, userinfo_assets_payload, send_new_user_reward_notification, send_new_user_welcome_notification
 from app.wallet import locked_wallet
 from app.ws_manager import ws_manager
+from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED
 from app.openai_client import ai_client
 
 logger = logging.getLogger(__name__)
@@ -79,20 +80,64 @@ async def send_message(
     if data.receiver_id == user.user_id:
         raise HTTPException(400, "cannot send message to yourself")
 
-    if data.call_id is None and not user.is_review:
-        user = await locked_wallet(db, user.user_id)
-        if user is None:
-            raise HTTPException(status_code=404, detail="User not found")
-        if (user.chat_card_num or 0) > 0:
-            user.chat_card_num -= 1
-            await add_transaction(user, -1, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_CHAT, db=db)
-        elif (user.balance or 0) >= CHAT_MESSAGE_DIAMOND_COST:
-            user.balance -= CHAT_MESSAGE_DIAMOND_COST
-            await add_transaction(user, -CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_CHAT, db=db)
-        else:
-            return {"code": 2001, "msg": "Insufficient balance"}
-
     content = await _build_content(db, data)
+    call_active = False
+    if data.call_id is not None:
+        now = datetime.datetime.now()
+        if isinstance(data.call_id, int):
+            call = await db.get(Call, data.call_id)
+            if call is None or call.is_ended or {call.user_id, call.anchor_id} != {user.user_id, data.receiver_id}:
+                raise HTTPException(status_code=409, detail="Call is not active for these participants")
+            billing = await db.get(SimulatedBilling, call.id)
+            if billing is not None:
+                call_active = billing.billing_period > 0 and billing.paid_until is not None and billing.paid_until > now
+            else:
+                paid_until = call.legacy_paid_until or (
+                    max(call.created_time, call.updated_time) + datetime.timedelta(seconds=20 if call.call_type == 2 else 60)
+                )
+                call_active = paid_until > now
+        else:
+            try:
+                session_id = uuid.UUID(data.call_id).hex
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="Invalid call ID") from exc
+            realtime = await db.get(RealtimeBilling, session_id)
+            call_active = bool(
+                realtime and realtime.opened and not realtime.finished and not realtime.room_closed
+                and {realtime.caller_id, realtime.callee_id} == {user.user_id, data.receiver_id}
+                and realtime.paid_until is not None and realtime.paid_until > now
+            )
+        if not call_active:
+            raise HTTPException(status_code=409, detail="Call is not currently paid")
+
+    sender_id = user.user_id
+    receiver_id = data.receiver_id
+    anchor_income = 0
+    if not call_active and not user.is_review:
+        # Lock both wallets in a stable order; only ordinary users pay to message.
+        wallets = {}
+        for wallet_id in sorted((sender_id, receiver_id)):
+            wallet = await locked_wallet(db, wallet_id)
+            if wallet is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            wallets[wallet_id] = wallet
+        user = wallets[sender_id]
+        receiver = wallets[receiver_id]
+        if not user.is_anchor:
+            if (user.chat_card_num or 0) > 0:
+                user.chat_card_num -= 1
+                await add_transaction(user, -1, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_CHAT, db=db)
+            elif (user.balance or 0) >= CHAT_MESSAGE_DIAMOND_COST:
+                user.balance -= CHAT_MESSAGE_DIAMOND_COST
+                await add_transaction(user, -CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_CHAT, db=db)
+            else:
+                return {"code": 2001, "msg": "Insufficient balance"}
+            if receiver.is_anchor:
+                receiver.balance = (receiver.balance or 0) + CHAT_MESSAGE_DIAMOND_COST
+                await add_transaction(receiver, CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND,
+                                      transaction_type=TRANSACTION_CHAT, db=db, notify=False)
+                anchor_income = CHAT_MESSAGE_DIAMOND_COST
+
     message = ChatMessage(
         msg_no=uuid.uuid4().hex,
         sender_id=user.user_id,
@@ -104,12 +149,14 @@ async def send_message(
     db.add(message)
     await db.flush()
 
-    sender_id = user.user_id
-    receiver_id = data.receiver_id
     message_dict = message.to_dict()
     before_id = message.id
+    receiver_assets = userinfo_assets_payload(receiver) if anchor_income else None
 
     await db.commit()
+
+    if anchor_income:
+        background_tasks.add_task(ws_manager.send_to_user, receiver_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
     # 所有消息类型均触发AI异步回复(图片/视频/礼物转成事件描述让AI自然反应)
     background_tasks.add_task(background_chat_task, sender_id=sender_id, receiver_id=receiver_id, content=content, before_id=before_id, msg_type=data.msg_type)

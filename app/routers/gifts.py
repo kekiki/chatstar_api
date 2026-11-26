@@ -12,8 +12,9 @@ from app.models import Gift, GiftRecord, User
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
 from app.schemas import SendGiftRequest
 from app.security import current_user, current_user_readonly
-from app.tools import add_transaction, send_chat_message
+from app.tools import add_transaction, send_chat_message, userinfo_assets_payload
 from app.wallet import locked_wallet
+from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 
 from app.routers.tasks import add_task_progress
 from app.models.task import TYPE_SEND_GIFT
@@ -61,15 +62,14 @@ async def send_gift(
     if not gift:
         raise HTTPException(status_code=404, detail="Gift not found")
 
-    result = await db.execute(select(User).where(User.user_id == data.user_id))
-    receiver = result.scalar_one_or_none()
-    # receiver = await db.get(User, data.user_id)
-    if not receiver:
-        raise HTTPException(status_code=404, detail="Receiver not found")
-
-    user = await locked_wallet(db, user.user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
+    wallets = {}
+    for wallet_id in sorted((user.user_id, data.user_id)):
+        wallet = await locked_wallet(db, wallet_id)
+        if wallet is None:
+            raise HTTPException(status_code=404, detail="Receiver not found" if wallet_id == data.user_id else "User not found")
+        wallets[wallet_id] = wallet
+    user = wallets[user.user_id]
+    receiver = wallets[data.user_id]
     total_cost = gift.gift_price * data.num
     if (user.balance or 0) < total_cost:
         log_event(logger, logging.INFO, "gift.rejected", user_id=user.user_id, reason="insufficient_balance")
@@ -77,6 +77,10 @@ async def send_gift(
 
     user.balance = (user.balance or 0) - total_cost
     await add_transaction(user, -total_cost, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_GIFT, db=db)
+    if receiver.is_anchor:
+        receiver.balance = (receiver.balance or 0) + total_cost
+        await add_transaction(receiver, total_cost, asset_type=ASSET_DIAMOND,
+                              transaction_type=TRANSACTION_GIFT, db=db, notify=False)
     await add_task_progress(db, user.user_id, TYPE_SEND_GIFT, 1)
 
     record = GiftRecord(
@@ -90,11 +94,15 @@ async def send_gift(
     gift_sender_id = user.user_id
     anchor_id = receiver.user_id
     gift_id = gift.id
+    receiver_is_anchor = bool(receiver.is_anchor)
+    receiver_assets = userinfo_assets_payload(receiver) if receiver_is_anchor else None
 
     await db.commit()
     # AsyncSession expires ORM instances on commit by default. Keep the scalar
     # ID before committing so logging does not trigger an implicit lazy refresh.
     log_event(logger, logging.INFO, "gift.sent", user_id=gift_sender_id, amount=total_cost, gift_id=gift_id)
+    if receiver_is_anchor:
+        background_tasks.add_task(ws_manager.send_to_user, anchor_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
     background_tasks.add_task(background_chat_task, sender_id=anchor_id, receiver_id=gift_sender_id)
 

@@ -1,4 +1,5 @@
 """Authenticated signaling and room credentials for LiveKit 1:1 calls."""
+import logging
 import os
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db_readonly
 from app.call_fees import CREATE_MATCH_PRICE, call_price, initial_debit
+from app.logging_config import log_event
 from app.models import User
 from app.models.user_block import UserBlock
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, RealtimeCalls
@@ -19,6 +21,7 @@ from app.ws_manager import ws_manager
 
 router = APIRouter(prefix='/api/call/realtime', tags=['realtime calls'])
 sessions = RealtimeCalls()
+logger = logging.getLogger(__name__)
 Device = Annotated[UUID, Header(alias='X-ChatStar-Call-Client')]
 CurrentUser = Annotated[User, Depends(current_user_readonly)]
 
@@ -53,14 +56,20 @@ def ok(data: dict):
     return {'code': 200, 'data': data}
 
 
+def invite_unavailable(reason: str):
+    # Do not expose eligibility details (e.g. blocks) or credentials to callers.
+    log_event(logger, logging.INFO, 'realtime_call.invite_unavailable', reason=reason)
+    return ok({'state': 'unavailable'})
+
+
 @router.post('')
 async def invite(data: Invite, user: CurrentUser, device: Device, settings: Settings,
                  db: AsyncSession = Depends(get_db_readonly, scope='function')):
     if data.billing_version != BILLING_VERSION:
-        return ok({'state': 'unavailable'})
+        return invite_unavailable('billing_version_mismatch')
     is_match = data.mode == 'match'
     if data.peer_id == user.user_id or is_match != (data.peer_id is None):
-        return ok({'state': 'unavailable'})
+        return invite_unavailable('invalid_target')
     caller_is_anchor = bool(user.is_anchor)
     candidates = (ws_manager.online_user_ids() - sessions.active.keys() - {user.user_id}
                   if is_match else {data.peer_id})
@@ -72,21 +81,19 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         return ok({'state': 'no_match'})
     opposite_role = User.is_anchor.is_not(True) if caller_is_anchor else User.is_anchor.is_(True)
     query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked)
-    if not caller_is_anchor:
-        query = query.where(User.call_price >= 0)
     if is_match:
+        if not caller_is_anchor:
+            query = query.where(User.call_price >= 0)
         if caller_is_anchor:
             query = query.where(or_(User.match_card_num > 0, User.balance >= CREATE_MATCH_PRICE))
         query = query.order_by(func.random())
     peer = await db.scalar(query.limit(1))
-    if peer is None:
-        return ok({'state': 'no_match' if is_match else 'unavailable'})
-    if bool(peer.is_anchor) == caller_is_anchor:
-        return ok({'state': 'no_match' if is_match else 'unavailable'})
+    if peer is None or bool(peer.is_anchor) == caller_is_anchor:
+        return ok({'state': 'no_match'}) if is_match else invite_unavailable('peer_ineligible')
     try:
         price = call_price(user.call_price if caller_is_anchor else peer.call_price)
-    except ValueError:
-        return ok({'state': 'unavailable'})
+    except (ValueError, OverflowError):
+        return invite_unavailable('invalid_call_price')
     payer_id = peer.user_id if caller_is_anchor else user.user_id
     if not caller_is_anchor and initial_debit(user, price, is_match) is None:
         return ok({'state': 'payer_balance_insufficient'})

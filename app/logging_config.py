@@ -24,7 +24,7 @@ request_logger = logging.getLogger("app.request")
 EVENT_FIELDS = frozenset({
     "accepted", "amount", "asset_type", "call_id", "call_type", "close_code", "diamonds_granted", "diamonds_revoked",
     "duration_ms", "environment", "error_count", "error_type", "error_types", "gift_id", "google_order_id",
-    "google_status", "login_method", "method", "missing_fields", "notification_type", "operation", "order_no",
+    "google_status", "login_method", "media_receivers", "method", "missing_fields", "notification_type", "operation", "order_no",
     "order_status", "outcome", "package_name", "product_id", "provider_status", "purchase_state", "reason",
     "refund_type", "refunded", "route", "sku", "status", "transaction_type", "user_id", "voided_checked",
 })

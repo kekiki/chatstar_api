@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 from jose import jwt
 
+from app.logging_config import log_event
 from app.ws_manager import ws_manager
 from app.realtime_billing import MeterUpdate, RealtimeMeter, now
 
@@ -20,7 +21,7 @@ LEASE_SECONDS = 40
 TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
 MEDIA_READY_SECONDS = 35
-MEDIA_CONFIRM_SECONDS = 8
+MEDIA_CONFIRM_SECONDS = 15
 MEDIA_POLL_SECONDS = 3
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
@@ -144,7 +145,7 @@ class RealtimeCalls:
         if call.state == 'ringing':
             self.finish(call, 'timeout', config)
         elif call.state == 'accepted':
-            self.finish(call, 'ended', config)
+            self.finish(call, 'ended', config, reason='heartbeat_expired')
         else:
             self.calls.pop(call.id, None)
 
@@ -174,6 +175,8 @@ class RealtimeCalls:
             invitation['offer'] = {'call_price': call.price, 'is_match': call.is_match}
         delivered = await self._emit(callee, invitation)
         if not delivered and call.state == 'ringing':
+            log_event(logger, logging.INFO, 'realtime_call.invite_unavailable',
+                      reason='delivery_failed', call_id=call.id)
             self.finish(call, 'unavailable', config)
         return self.snapshot(call, caller, device)
 
@@ -237,14 +240,18 @@ class RealtimeCalls:
     def end(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
         state = self.snapshot(call, user, device)['state']
         if state == 'accepted':
-            self.finish(call, 'ended', config)
+            self.finish(call, 'ended', config, reason='caller_ended' if user == call.caller else 'callee_ended')
         elif state == 'ringing':
             self.finish(call, 'canceled' if user == call.caller else 'rejected', config)
 
-    def finish(self, call: RealtimeCall, state: str, config: LiveKitConfig) -> None:
+    def finish(self, call: RealtimeCall, state: str, config: LiveKitConfig,
+               *, reason: str | None = None) -> None:
         if call.state not in ('ringing', 'accepted'):
             return
         accepted = call.state == 'accepted'
+        if accepted:
+            log_event(logger, logging.INFO, 'realtime_call.finished', call_id=call.id,
+                      outcome=state, reason=reason, media_receivers=len(call.media_receivers))
         call.state = state
         call.ended_at = now()
         self.active.pop(call.caller, None)
@@ -278,6 +285,7 @@ class RealtimeCalls:
             async with asyncio.timeout(PAYMENT_ACK_SECONDS):
                 await call.payment_ack.wait()
 
+        phase = 'publish_tracks'
         try:
             async with asyncio.timeout(MEDIA_READY_SECONDS):
                 while call.state == 'accepted':
@@ -289,39 +297,46 @@ class RealtimeCalls:
                     return
                 if call.state != 'accepted':
                     return
-                results = await asyncio.gather(config.open_media(call.room, call.caller, pair[1]),
-                                     config.open_media(call.room, call.callee, pair[0]),
-                                     return_exceptions=True)
+                phase = 'enable_subscriptions'
+                results = await asyncio.gather(
+                    config.open_media(call.room, call.caller, pair[1]),
+                    config.open_media(call.room, call.callee, pair[0]),
+                    return_exceptions=True,
+                )
                 peers = await connected()
                 if call.state != 'accepted':
                     return
                 if (peers is None or any(isinstance(r, BaseException) for r in results)
                         or not all(map(can_subscribe, peers))):
-                    self.finish(call, 'media_failed', config)
+                    self.finish(call, 'media_failed', config, reason=phase)
                     return
-                call.verifying_media = True
-                self._publish(call)
-                async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
-                    await call.media_confirmed.wait()
-                confirmed = await connected(initial=True)
-                if call.state != 'accepted':
-                    return
-                if confirmed is None or not all(map(can_subscribe, confirmed)) or any(
-                    before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed)
-                ):
-                    self.finish(call, 'media_failed', config)
-                    return
-                # Both authenticated clients have actually received media. Only now
-                # finalize the first debit and credit the anchor.
-                payment = await self.meter.open(call.id)
-                if call.state != 'accepted':
-                    return
-                if payment is None:
-                    self.finish(call, 'payer_balance_insufficient', config)
-                    return
+            phase = 'confirm_media'
+            call.verifying_media = True
+            self._publish(call)
+            async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
+                await call.media_confirmed.wait()
+            phase = 'verify_participants'
+            confirmed = await connected(initial=True)
+            if call.state != 'accepted':
+                return
+            if confirmed is None or not all(map(can_subscribe, confirmed)) or any(
+                before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed)
+            ):
+                self.finish(call, 'media_failed', config, reason=phase)
+                return
+            # Both authenticated clients must receive media before the first debit.
+            phase = 'first_debit'
+            payment = await self.meter.open(call.id)
+            if call.state != 'accepted':
+                return
+            if payment is None:
+                self.finish(call, 'payer_balance_insufficient', config, reason=phase)
+                return
+            phase = 'payment_acknowledgement'
             await publish_payment(payment)
 
             while call.state == 'accepted':
+                phase = 'renewal'
                 remaining = (call.payment.paid_until - now()).total_seconds()
                 if remaining > 0:
                     # A full reconnect can replace the participant with publish-only grants.
@@ -345,17 +360,21 @@ class RealtimeCalls:
                 if call.state != 'accepted':
                     return
                 if peers is None or not all(map(can_subscribe, peers)):
-                    self.finish(call, 'ended', config)
+                    self.finish(call, 'ended', config, reason='participant_left')
                     return
                 payment = await self.meter.debit(call.id)
                 if payment is None:
                     self.finish(call, 'payer_balance_insufficient', config)
                     return
                 if call.state == 'accepted' and payment.period > call.payment.period:
+                    phase = 'payment_acknowledgement'
                     await publish_payment(payment)
+        except TimeoutError:
+            self.finish(call, 'media_failed', config, reason=f'{phase}_timeout')
         except Exception:
-            logger.warning('realtime_call.billing_or_media_failed', extra={'call_id': call.id})
-            self.finish(call, 'media_failed', config)
+            log_event(logger, logging.WARNING, 'realtime_call.billing_or_media_failed',
+                      call_id=call.id, operation=phase, exc_info=True)
+            self.finish(call, 'media_failed', config, reason=phase)
 
     def _start_cleanup(self, call_id, config, ended_at, *, delete=True, call=None):
         if call_id in self._finalizing:

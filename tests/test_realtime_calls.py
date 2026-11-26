@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -113,8 +114,7 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
     asyncio.run(scenario())
 
 
-def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
-    from app import realtime_calls as service
+def test_decline_cancel_timeout_and_unavailable(signaling, caplog):
     from app.routers.realtime_calls import config
 
     app, store, delivered, cleanup, db = signaling
@@ -138,7 +138,8 @@ def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
             assert result.json()['data']['state'] == 'timeout'
 
             delivered.return_value = 0
-            assert (await invite())['state'] == 'unavailable'
+            undelivered = await invite()
+            assert undelivered['state'] == 'unavailable' and undelivered['call_id']
             db.scalar.side_effect = [None]  # The query excludes blocked peers.
             assert await invite() == {'state': 'unavailable'}
             assert not store.active
@@ -146,7 +147,35 @@ def test_decline_cancel_timeout_and_unavailable(signaling, monkeypatch):
                 await asyncio.gather(*store.tasks)
             cleanup.assert_not_called()
 
-    asyncio.run(scenario())
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+    diagnostics = [record.event_fields for record in caplog.records
+                   if record.getMessage() == 'realtime_call.invite_unavailable']
+    assert [event['reason'] for event in diagnostics] == ['delivery_failed', 'peer_ineligible']
+    assert diagnostics[0]['call_id']
+
+
+@pytest.mark.parametrize(('invite', 'reason'), [
+    ({'peer_id': 2, 'billing_version': 2}, 'billing_version_mismatch'),
+    ({'peer_id': 1, 'billing_version': 3}, 'invalid_target'),
+    ({'peer_id': 2, 'billing_version': 3}, 'invalid_call_price'),
+])
+def test_unavailable_invite_diagnostics_do_not_change_public_response(signaling, caplog, invite, reason):
+    app, store, delivered, _, db = signaling
+    db.scalar.return_value.call_price = -1
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            reply = await client.post('/api/call/realtime', headers=headers(1), json=invite)
+            assert reply.json()['data'] == {'state': 'unavailable'}
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(scenario())
+    diagnostics = [record.event_fields for record in caplog.records
+                   if record.getMessage() == 'realtime_call.invite_unavailable']
+    assert diagnostics == [{'reason': reason}]
+    store.meter.reserve.assert_not_awaited()
+    delivered.assert_not_awaited()
 
 
 def test_heartbeat_from_one_client_does_not_keep_other_client_alive(signaling):

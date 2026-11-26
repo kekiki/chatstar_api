@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -229,14 +230,16 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(enviro
 
 
 @pytest.mark.parametrize('outcome', ['never_connected', 'grant_failed', 'one_receiver', 'no_ack', 'connected'])
-def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, outcome):
+def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
     from app.models import Call, User, Transaction
     from app.realtime_billing import RealtimeMeter
     from app import realtime_calls as service
 
-    if outcome in ('never_connected', 'one_receiver'):
+    if outcome == 'never_connected':
         monkeypatch.setattr(service, 'MEDIA_READY_SECONDS', 0.1)
+    if outcome == 'one_receiver':
+        monkeypatch.setattr(service, 'MEDIA_CONFIRM_SECONDS', 0.1)
     if outcome == 'no_ack':
         monkeypatch.setattr(service, 'PAYMENT_ACK_SECONDS', 0.1)
 
@@ -307,7 +310,18 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, outcome):
         finally:
             await engine.dispose()
 
-    asyncio.run(run())
+    with caplog.at_level(logging.INFO, logger=service.__name__):
+        asyncio.run(run())
+    expected = {
+        'never_connected': ('publish_tracks_timeout', 0),
+        'grant_failed': ('enable_subscriptions', 0),
+        'one_receiver': ('confirm_media_timeout', 1),
+        'no_ack': ('payment_acknowledgement_timeout', 2),
+        'connected': ('caller_ended', 2),
+    }
+    finished, = [record.event_fields for record in caplog.records
+                 if record.getMessage() == 'realtime_call.finished']
+    assert (finished['reason'], finished['media_receivers']) == expected[outcome]
 
 
 @pytest.mark.parametrize('phase', ['first', 'renewal'])

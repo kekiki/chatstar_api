@@ -200,6 +200,7 @@ async def _create_user(request: Request, db: AsyncSession, package_name: str, go
         language_name=language_name,
         language_code=language_code,
         is_review=is_review,
+        is_real=True,
     )
     db.add(user)
 
