@@ -27,7 +27,6 @@ timeout = "5s"
 
 [vm]
 size = "shared-cpu-2x"
-memory = "512mb"
 
 [[files]]
 guest_path = "/app/secrets/google-play-service-account.json"

@@ -14,6 +14,7 @@ from app.models import ChatMessage, Gift, User
 from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, ws_manager
 
 logger = logging.getLogger(__name__)
+REPLAY_BATCH_SIZE = 500
 _delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -53,23 +54,37 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                 # Don't replay old AI-generated openers or system messages as human chat.
                 query = query.join(User, User.user_id == ChatMessage.sender_id).where(
                     or_(User.is_anchor.is_not(True), User.is_real.is_(True)),
-                ).order_by(ChatMessage.id.asc()).limit(500)
-
-            async with database.AsyncSessionLocal() as db:
-                messages = (await db.scalars(query)).all()
-
-            delivered_ids = []
-            for message in messages:
-                delivered = await ws_manager.send_to_user(
-                    receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {"user_id": message.sender_id},
                 )
-                if not delivered:
-                    break
-                delivered_ids.append(message.id)
+                # Bound this replay to the backlog present at reconnect. New sends
+                # have their own delivery tasks waiting on the same recipient lock.
+                async with database.AsyncSessionLocal() as db:
+                    last_pending_id = await db.scalar(
+                        query.with_only_columns(ChatMessage.id).order_by(ChatMessage.id.desc()).limit(1)
+                    )
+                if last_pending_id is None:
+                    return
+                query = query.where(ChatMessage.id <= last_pending_id)
 
-            if delivered_ids:
-                async with database.AsyncSessionLocal.begin() as db:
-                    await db.execute(update(ChatMessage).where(ChatMessage.id.in_(delivered_ids))
-                                     .values(is_delivered=True))
+            batch_size = 1 if message_id is not None else REPLAY_BATCH_SIZE
+            query = query.order_by(ChatMessage.id.asc()).limit(batch_size)
+            while True:
+                async with database.AsyncSessionLocal() as db:
+                    messages = (await db.scalars(query)).all()
+
+                delivered_ids = []
+                for message in messages:
+                    delivered = await ws_manager.send_to_user(
+                        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {"user_id": message.sender_id},
+                    )
+                    if not delivered:
+                        break
+                    delivered_ids.append(message.id)
+
+                if delivered_ids:
+                    async with database.AsyncSessionLocal.begin() as db:
+                        await db.execute(update(ChatMessage).where(ChatMessage.id.in_(delivered_ids))
+                                         .values(is_delivered=True))
+                if len(delivered_ids) < batch_size or message_id is not None:
+                    return
         except Exception:
             log_event(logger, logging.ERROR, "chat.delivery_failed", user_id=receiver_id, exc_info=True)

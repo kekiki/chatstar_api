@@ -74,8 +74,8 @@ async def send_message(
     content = await _build_content(db, data)
     call_active = False
     if data.call_id is not None:
-        now = datetime.datetime.now()
         if isinstance(data.call_id, int):
+            now = datetime.datetime.now()
             call = await db.get(Call, data.call_id)
             if call is None or call.is_ended or {call.user_id, call.anchor_id} != {user.user_id, data.receiver_id}:
                 raise HTTPException(status_code=409, detail="Call is not active for these participants")
@@ -93,6 +93,8 @@ async def send_message(
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail="Invalid call ID") from exc
             realtime = await db.get(RealtimeBilling, session_id)
+            # RTC billing persists UTC timestamps without timezone metadata.
+            now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
             call_active = bool(
                 realtime and realtime.opened and not realtime.finished and not realtime.room_closed
                 and {realtime.caller_id, realtime.callee_id} == {user.user_id, data.receiver_id}

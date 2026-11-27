@@ -11,7 +11,7 @@ from app.database import get_db, get_db_readonly
 from app.models import Task, TaskRecord, User
 from app.models.task import (
     CATEGORY_SIGNIN, CATEGORY_DAILY, CATEGORY_NEWCOMER,
-    STATUS_DOING, STATUS_CLAIMABLE, STATUS_CLAIMED,
+    STATUS_DOING, STATUS_CLAIMABLE, STATUS_CLAIMED, TYPE_RATE_APP,
 )
 from app.models.transaction import ASSET_DIAMOND, ASSET_CALL_CARD, ASSET_MATCH_CARD, ASSET_CHAT_CARD, TRANSACTION_TASK
 from app.schemas import TaskReportRequest, TaskReceiveRequest
@@ -217,10 +217,15 @@ async def signin(user: User = Depends(current_user), db: AsyncSession = Depends(
 
 @router.post("/user/task/report")
 async def report_task_progress(data: TaskReportRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
-    """Report a task event (e.g. follow an anchor) to increase task progress."""
+    """Record a single store review prompt opened by the client."""
     if data.type == "signin":
         return {"code": 400, "msg": "签到任务请调用 /api/user/signin"}
-    await add_task_progress(db, user.user_id, data.type, data.num)
+    if data.type != TYPE_RATE_APP or data.num != 1:
+        return {"code": 400, "msg": "Only a single app review prompt can be reported"}
+    user = await locked_wallet(db, user.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    await add_task_progress(db, user.user_id, TYPE_RATE_APP)
     return {"code": 200, "data": {}}
 
 

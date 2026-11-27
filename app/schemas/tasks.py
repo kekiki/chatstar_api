@@ -5,8 +5,8 @@ from pydantic import BaseModel, Field
 
 
 class TaskReportRequest(BaseModel):
-    type: str = Field(..., description="事件类型, 如 recharge/follow")
-    num: int = Field(default=1, ge=1, description="完成的次数增量")
+    type: str = Field(..., description="客户端可上报的事件类型 rate_app")
+    num: int = Field(default=1, ge=1, description="单次评分提示，固定为 1")
 
 
 class TaskReceiveRequest(BaseModel):

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager, closing
+from datetime import datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,7 +22,7 @@ def billing_api(tmp_path, monkeypatch):
 
     from app import database
     from app.models import Gift, User
-    from app.routers import chat, gifts, transactions
+    from app.routers import chat, gifts, tasks, transactions
     from app.security.jwt import create_token
 
     path = tmp_path / "chat-gift-billing.sqlite"
@@ -59,14 +60,15 @@ def billing_api(tmp_path, monkeypatch):
     app = FastAPI(lifespan=lifespan)
     app.include_router(chat.router)
     app.include_router(gifts.router)
+    app.include_router(tasks.router)
     app.include_router(transactions.router)
     app.dependency_overrides[chat.current_user] = current_user
     app.dependency_overrides[gifts.current_user] = current_user
     app.dependency_overrides[transactions.current_user_readonly] = current_user
     with TestClient(app) as client:
-        def query(sql):
+        def query(sql, params=()):
             with closing(sqlite3.connect(path)) as conn, conn:
-                return conn.execute(sql).fetchall()
+                return conn.execute(sql, params).fetchall()
 
         def connect(user_id):
             token = create_token({"sub": str(user_id), "sid": "fixture"})
@@ -131,6 +133,40 @@ def test_active_call_message_is_free_and_invalid_call_id_is_rejected(billing_api
 
     response = billing_api.client.post("/api/chat/send", json={"receiver_id": 20, "call_id": 999, "content": "hi"})
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize(("offset_hours", "remaining_seconds", "expected_status"), [
+    (8, 60, 200),
+    (-5, -60, 409),
+])
+def test_rtc_chat_validates_utc_expiry(billing_api, monkeypatch, offset_hours, remaining_seconds, expected_status):
+    from app.routers import chat
+
+    utc_now = datetime(2026, 1, 15, 12, tzinfo=timezone.utc)
+    local_zone = timezone(timedelta(hours=offset_hours))
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return utc_now.astimezone(tz) if tz is not None else utc_now.astimezone(local_zone).replace(tzinfo=None)
+
+    monkeypatch.setattr(chat, "datetime", SimpleNamespace(datetime=FixedDatetime, timezone=timezone))
+    paid_until = (utc_now + timedelta(seconds=remaining_seconds)).replace(tzinfo=None)
+    session_id = "a0a00000000000000000000000000001"
+    billing_api.query(
+        """INSERT INTO realtime_call_billing
+           (session_id, caller_id, callee_id, is_match, price, paid_until, opened, finished, room_closed)
+           VALUES (?, 10, 30, 0, 100, ?, 1, 0, 0)""",
+        (session_id, paid_until.isoformat(sep=" ")),
+    )
+
+    response = billing_api.client.post("/api/chat/send", json={
+        "receiver_id": 30, "call_id": session_id, "content": "hello",
+    })
+    assert response.status_code == expected_status, response.text
+    assert billing_api.query("SELECT COUNT(*) FROM chat_messages") == [(int(expected_status == 200),)]
+    assert billing_api.query("SELECT chat_card_num FROM app_users WHERE user_id = 10") == [(1,)]
+    assert billing_api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
 
 
 def test_gift_payment_credits_anchor(billing_api):
@@ -205,6 +241,33 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
         assert ws.receive_json()["event"] == "error"  # Delivered messages are not replayed again.
     assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
     api.gift_reply.assert_not_awaited()
+
+
+def test_one_reconnect_replays_all_offline_message_batches(billing_api):
+    from app.chat_delivery import store_chat_message
+
+    api = billing_api
+
+    async def seed_messages():
+        async with api.sessions.begin() as db:
+            for index in range(501):
+                store_chat_message(db, 10, 30, "text", str(index))
+            store_chat_message(db, 20, 30, "text", "AI opener")
+
+    api.client.portal.call(seed_messages)
+
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        for index in range(501):
+            push = ws.receive_json()
+            assert push["event"] == "ws_event_send_chat_message"
+            assert push["data"]["content"] == str(index)
+        assert ws.receive_json()["event"] == "error"
+
+    assert api.query("SELECT sender_id, COUNT(*) FROM chat_messages WHERE is_delivered = 0 GROUP BY sender_id") == [(20, 1)]
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        assert ws.receive_json()["event"] == "error"
 
 
 def test_paid_gift_to_online_real_anchor_only_delivers_after_success(billing_api):
@@ -294,3 +357,40 @@ def test_review_sender_does_not_receive_automated_chat_or_gift_replies(billing_a
     assert api.client.post("/api/user/sendGift", json={"user_id": 20, "gift_id": 1}).json()["code"] == 200
     api.chat_reply.assert_not_awaited()
     api.gift_reply.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event_type", [
+    "follow_users", "unlock_vip", "first_recharge", "active_call", "send_gift",
+    "match_times", "recharge_times", "signin", "unrecognized",
+])
+def test_task_report_rejects_non_client_events(billing_api, event_type):
+    api = billing_api
+    api.query("INSERT INTO app_tasks (id, type, category, num, status) VALUES (100, ?, 1, 1, 1)", (event_type,))
+
+    response = api.client.post("/api/user/task/report", json={"type": event_type, "num": 1})
+
+    assert response.json()["code"] == 400
+    assert api.query("SELECT COUNT(*) FROM app_task_records") == [(0,)]
+
+
+def test_task_report_accepts_one_review_prompt(billing_api):
+    api = billing_api
+    api.query("INSERT INTO app_tasks (id, type, category, num, status) VALUES (100, 'rate_app', 2, 1, 1)")
+
+    response = api.client.post("/api/user/task/report", json={"type": "rate_app", "num": 2})
+    assert response.json()["code"] == 400
+    assert api.query("SELECT COUNT(*) FROM app_task_records") == [(0,)]
+
+    response = api.client.post("/api/user/task/report", json={"type": "rate_app", "num": 1})
+    assert response.json()["code"] == 200
+    assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
+
+
+def test_completed_gift_updates_task_progress(billing_api):
+    api = billing_api
+    api.query("INSERT INTO app_tasks (id, type, category, num, status) VALUES (100, 'send_gift', 1, 1, 1)")
+
+    response = api.client.post("/api/user/sendGift", json={"user_id": 30, "gift_id": 1, "num": 1})
+
+    assert response.json()["code"] == 200
+    assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
