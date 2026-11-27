@@ -7,6 +7,7 @@ _ENGLISH_NAMES = {
     code: name for code, name in Locale.parse("en").territories.items()
     if len(code) == 2 and code != "ZZ"
 }
+_PROFILE_CODES = _ENGLISH_NAMES.keys() - {"EU", "EZ", "QO", "UN", "XA", "XB"}
 _CODES_BY_LABEL = {
     name: code
     for locale in ("en", "zh_Hans", "zh_Hant")
@@ -47,6 +48,20 @@ def _country_code(label: str) -> str:
 def english_country_name(label: str) -> str:
     """Return an empty string when the IP record has no recognized country."""
     return _ENGLISH_NAMES.get(_country_code(label), "")
+
+
+def profile_country_code(label: str) -> str:
+    code = _country_code(label)
+    return code if code in _PROFILE_CODES else ""
+
+
+def profile_country_choices(locale_code: str) -> list[dict[str, str]]:
+    names = Locale.parse(locale_code).territories
+    choices = [
+        {"code": code, "name": _ENGLISH_NAMES[code], "label": names.get(code, _ENGLISH_NAMES[code])}
+        for code in _PROFILE_CODES
+    ]
+    return sorted(choices, key=lambda choice: (choice["label"].casefold(), choice["code"]))
 
 
 def country_filter_labels(label: str) -> tuple[str, ...]:

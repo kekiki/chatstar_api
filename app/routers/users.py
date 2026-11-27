@@ -13,10 +13,13 @@ from time import time
 from typing import Literal, Optional
 
 from app.database import get_db, get_db_readonly
-from app.ip_location.country_names import country_filter_labels
+from app.ip_location.country_names import (
+    country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
+)
 from app.logging_config import log_event
 from app.online_status import LIVE
 from app.presence import get_user_online_statuses
+from app.profile_languages import PROFILE_LANGUAGES
 from app.models import Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
@@ -25,6 +28,9 @@ from app.r2_client import get_r2_client
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["users"])
+
+# The country picker is localized to the interface language, not the profile language.
+_INTERFACE_LOCALES = {"en", "id", "ar", "th", "vi", "hi", "fil", "es", "pt", "tr"}
 
 @router.get("/user/info")
 async def get_user_info(user: User = Depends(current_user_readonly),
@@ -35,16 +41,45 @@ async def get_user_info(user: User = Depends(current_user_readonly),
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
     }}
 
+@router.get("/user/profileCountries")
+async def get_profile_countries(
+    locale: str = Query("en", max_length=16),
+    user: User = Depends(current_user_readonly),
+):
+    """List selectable profile countries in the requested interface language."""
+    return {"code": 200, "data": {
+        "current_code": profile_country_code(user.country or ""),
+        "countries": profile_country_choices(locale if locale in _INTERFACE_LOCALES else "en"),
+    }}
+
 @router.post("/user/updateInfo")
 async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(current_user),
                            db: AsyncSession = Depends(get_db, scope="function")):
     """Update current user information."""
+    country = None
+    if data.country_code is not None:
+        code = profile_country_code(data.country_code.upper())
+        if not code:
+            raise HTTPException(status_code=422, detail="Unknown profile country code")
+        country = english_country_name(code)
+    language = None
+    if data.language_code is not None:
+        language = PROFILE_LANGUAGES.get(data.language_code.lower())
+        if language is None:
+            raise HTTPException(status_code=422, detail="Unsupported profile language code")
+
     if data.avatar:
         user.avatar = data.avatar
     if data.nickname:
         user.nickname = data.nickname
     if data.birthday:
         user.birthday = data.birthday
+    if data.gender is not None:
+        user.gender = data.gender
+    if country is not None:
+        user.country = country
+    if language is not None:
+        user.language_code, user.language_name = language
     if data.do_not_disturb is not None:
         user.do_not_disturb_until = int(time()) + 86400 if data.do_not_disturb else 0
     statuses = await get_user_online_statuses(db, [user])

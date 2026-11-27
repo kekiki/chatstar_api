@@ -127,6 +127,101 @@ def test_write_request_commits_before_recording_activity(activity_api, monkeypat
     assert api.rows() == [("2026-01-01", 42)]
 
 
+def test_update_profile_gender_persists_and_can_be_cleared(activity_api):
+    api = activity_api
+    endpoint = "/api/user/updateInfo"
+    for gender in [2, 1, 0]:
+        response = api.client.post(endpoint, headers=api.headers, json={"gender": gender})
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["gender"] == gender
+        refreshed = api.client.get("/api/user/info", headers=api.headers)
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["data"]["gender"] == gender
+        assert api.query("SELECT gender FROM app_users WHERE user_id = ?", (43,)) == [(0,)]
+
+
+def test_updating_other_profile_fields_preserves_gender(activity_api):
+    api = activity_api
+    endpoint = "/api/user/updateInfo"
+    assert api.client.post(endpoint, headers=api.headers, json={"gender": 2}).status_code == 200
+    response = api.client.post(endpoint, headers=api.headers, json={"nickname": "Updated nickname"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["nickname"] == "Updated nickname"
+    assert response.json()["data"]["gender"] == 2
+
+
+@pytest.mark.parametrize("invalid", [-1, 3, True, 1.5, "2"])
+def test_update_profile_rejects_invalid_gender(activity_api, invalid):
+    api = activity_api
+    response = api.client.post("/api/user/updateInfo", headers=api.headers, json={"gender": invalid})
+    assert response.status_code == 422, response.text
+    assert api.query("SELECT gender FROM app_users WHERE user_id = ?", (42,)) == [(0,)]
+
+
+def test_profile_country_catalog_uses_locale_and_current_country(activity_api):
+    api = activity_api
+    endpoint = "/api/user/profileCountries"
+    response = api.client.get(endpoint, headers=api.headers, params={"locale": "es"})
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["current_code"] == "US"  # Existing profiles can store a code.
+    countries = {entry["code"]: entry for entry in data["countries"]}
+    assert len(countries) >= 240
+    assert countries["US"] == {"code": "US", "name": "United States", "label": "Estados Unidos"}
+    assert {"EU", "ZZ", "XA", "XB"}.isdisjoint(countries)
+    response = api.client.get(endpoint, headers=api.headers, params={"locale": "unknown"})
+    assert response.status_code == 200, response.text
+    assert next(c for c in response.json()["data"]["countries"] if c["code"] == "US")["label"] == "United States"
+
+
+def test_update_profile_country_and_language_independently(activity_api):
+    api = activity_api
+    endpoint = "/api/user/updateInfo"
+    response = api.client.post(endpoint, headers=api.headers, json={"country_code": "mx"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["country"] == "Mexico"
+    assert response.json()["data"]["language_code"] == "en"
+
+    response = api.client.post(endpoint, headers=api.headers, json={"language_code": "es"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["country"] == "Mexico"
+    assert response.json()["data"]["language_name"] == "español"
+
+    refreshed = api.client.get("/api/user/info", headers=api.headers).json()["data"]
+    assert (refreshed["country"], refreshed["language_code"], refreshed["language_name"]) == ("Mexico", "es", "español")
+    assert api.client.get("/api/user/profileCountries", headers=api.headers).json()["data"]["current_code"] == "MX"
+    assert api.query("SELECT country, language_code FROM app_users WHERE user_id = ?", (43,)) == [("US", "en")]
+
+
+@pytest.mark.parametrize(("requested", "code", "name"), [
+    ("JA", "ja", "日本語"),
+    ("fr-ca", "fr-CA", "français (Canada)"),
+    ("zh-HK", "zh-HK", "繁体中文（香港）"),
+    ("sr-latn", "sr-Latn", "Srpski (Latin)"),
+])
+def test_profile_language_uses_canonical_translation_name_and_code(activity_api, requested, code, name):
+    api = activity_api
+    response = api.client.post("/api/user/updateInfo", headers=api.headers,
+                               json={"language_code": requested, "language_name": "Untrusted label"})
+    assert response.status_code == 200, response.text
+    saved = response.json()["data"]
+    assert (saved["language_code"], saved["language_name"]) == (code, name)
+    assert api.query("SELECT language_code, language_name FROM app_users WHERE user_id = ?", (42,)) == [(code, name)]
+
+
+@pytest.mark.parametrize("payload", [
+    {"country_code": "ZZ"}, {"country_code": "EU"}, {"country_code": "Mexico"},
+    {"country_code": 12}, {"language_code": "zz"}, {"language_code": []},
+    {"language_code": ""}, {"language_code": "en-ZZ"},
+    {"country_code": "MX", "language_code": "zz"},
+])
+def test_update_profile_rejects_invalid_country_or_language_without_writes(activity_api, payload):
+    api = activity_api
+    response = api.client.post("/api/user/updateInfo", headers=api.headers, json=payload | {"gender": 2})
+    assert response.status_code == 422, response.text
+    assert api.query("SELECT country, language_code, gender FROM app_users WHERE user_id = ?", (42,)) == [("US", "en", 0)]
+
+
 def test_new_guest_login_records_activity_with_one_connection(activity_api):
     api = activity_api
     response = api.client.post("/api/auth/loginGuest", headers={
