@@ -324,7 +324,7 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
     async def seed():
         async with api.sessions.begin() as db:
             db.add_all([
-                User(user_id=44, is_anchor=True, is_real=True, is_reward_received=True, login_session_id="fixture"),
+                User(user_id=44, is_anchor=True, is_real=True, is_reward_received=True, login_session_id="fixture", gender=2),
                 Media(user_id=43, is_video=True, video_type=1),
                 Media(user_id=44, is_video=True, video_type=1),
                 UserFollow(user_id=42, follow_user_id=44),
@@ -367,6 +367,7 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
             assert {item["user_id"]: item["online_status"] for item in items}[44] == BUSY
         records = api.client.get("/api/call/records", headers=api.headers).json()["data"]["items"]
         assert records[0]["peer_info"]["online_status"] == BUSY
+        assert records[0]["peer_info"]["gender"] == 2
 
         realtime_calls.sessions.active.clear()
         state = set_dnd(True)

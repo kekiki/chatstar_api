@@ -590,6 +590,7 @@ async def get_call_records(
                 "user_id": peer.user_id,
                 "nickname": peer.nickname,
                 "avatar": peer.avatar,
+                "gender": peer.gender,
                 "is_real": bool(peer.is_real),
                 "online_status": online_statuses[peer.user_id],
             } if peer else None,
