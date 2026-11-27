@@ -240,6 +240,21 @@ def _login_headers(device_id):
             "cf-connecting-ip": "2001:db8::42", "user-agent": "ChatStar,1.0"}
 
 
+@pytest.mark.parametrize(("headers", "code", "name"), [
+    ({"user-languageCode": "hi"}, "hi", "हिन्दी"),
+    ({"user-languageCode": "ar"}, "ar", "العربية"),
+    ({"user-languageCode": "ES", "user-languageName": "Legacy name"}, "es", "español"),
+    ({"user-languageCode": "zz"}, "en", "English"),
+    ({}, "en", "English"),
+])
+def test_guest_registration_resolves_profile_language_from_code(activity_api, headers, code, name):
+    response = activity_api.client.post("/api/auth/loginGuest", headers=_login_headers("language-device") | headers)
+    assert response.status_code == 200, response.text
+    user = response.json()["data"]["user"]
+    assert (user["language_code"], user["language_name"]) == (code, name)
+    assert activity_api.query("SELECT language_code, language_name FROM app_users WHERE user_id = ?", (user["user_id"],)) == [(code, name)]
+
+
 @pytest.mark.parametrize("method", ["Guest", "Google", "Password"])
 def test_latest_login_revokes_previous_http_and_websocket_session(activity_api, method):
     from app.security import get_hash

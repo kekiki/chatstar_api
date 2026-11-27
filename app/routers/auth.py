@@ -18,6 +18,7 @@ from app.database import get_db
 from app.logging_config import log_event
 from app.ip_location import IPLocationResult, ip_location
 from app.models import AppList, AppReview, BlackWhiteDevice, BlackWhiteIp, BlackWhiteUser, User, UserFollow, UserLike
+from app.profile_languages import PROFILE_LANGUAGES
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
 from app.ws_manager import ws_manager
@@ -152,10 +153,8 @@ async def _create_user(request: Request, db: AsyncSession, package_name: str, go
     """Create a new user in the database."""
     device_id = request.headers.get("device-id")
     agent = request.headers.get("user-agent")
-    language_name = (request.headers.get("user-languageName") or "").strip()
-    language_code = (request.headers.get("user-languageCode") or "").strip()
-    if not language_name or not language_code:
-        language_name, language_code = "English", "en"
+    requested_language = (request.headers.get("user-languageCode") or "").strip().lower()
+    language_code, language_name = PROFILE_LANGUAGES.get(requested_language, PROFILE_LANGUAGES["en"])
     user_id = random.randint(1000000, 9999999) + 80000000
     client_ip = _get_client_real_ip(request)
     ip_info = await asyncio.to_thread(ip_location.get_ip_location, client_ip)
