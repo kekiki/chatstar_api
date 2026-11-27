@@ -80,6 +80,54 @@ def test_first_and_later_debits(environment, tmp_path, monkeypatch, is_match, wi
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('caller_id,is_match,expected_progress', [
+    (1, False, [(1, 20)]),
+    (2, False, []),
+    (1, True, [(2, 1)]),
+])
+def test_call_task_progress_requires_the_payer_to_initiate_a_direct_call(
+    environment, monkeypatch, caller_id, is_match, expected_progress,
+):
+    from app import realtime_billing as billing
+    from app.database import Base
+    from app.models import Task, TaskRecord, User
+    from app.models.task import CATEGORY_DAILY, TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
+
+    started = datetime(2026, 11, 25, 12)
+    monkeypatch.setattr(billing, 'now', lambda: started)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine)
+            async with factory.begin() as db:
+                db.add_all([
+                    User(user_id=1, balance=600, is_anchor=False),
+                    User(user_id=2, is_anchor=True),
+                    Task(id=1, category=CATEGORY_DAILY, type=TYPE_ACTIVE_CALL, num=20),
+                    Task(id=2, category=CATEGORY_DAILY, type=TYPE_MATCH_TIMES, num=1),
+                ])
+
+            meter = billing.RealtimeMeter(factory)
+            call = SimpleNamespace(id='test', caller=caller_id, callee=3 - caller_id,
+                                   payer_id=1, price=600, is_match=is_match)
+            await meter.reserve(call)
+            payment = await meter.open(call.id)
+            assert payment is not None
+            assert await meter.acknowledge(call.id, payment.period)
+            await meter.finish(call.id, started + timedelta(seconds=20))
+
+            async with factory() as db:
+                result = await db.execute(select(TaskRecord.user_id, TaskRecord.task_id, TaskRecord.progress))
+                assert result.all() == [(1, task_id, progress) for task_id, progress in expected_progress]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_gift_refreshes_wallet_after_concurrent_rtc_debit(environment, tmp_path):
     from fastapi import BackgroundTasks
 

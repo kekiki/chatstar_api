@@ -5,12 +5,21 @@ sys.stdout.reconfigure(encoding='utf-8')
 
 from qqwry import QQwry
 
+if __package__:
+    from .country_names import english_country_name
+else:
+    from country_names import english_country_name
+
 class IPLocationResult:
     def __init__(self, ip, country, isp, *, lookup_supported=True):
         self.ip = ip
         self.country = country.split('–')[0] if country else ''
         self.isp = isp
         self.lookup_supported = lookup_supported
+
+    @property
+    def country_en(self) -> str:
+        return english_country_name(self.country)
 
 class IPLocation:
     def __init__(self):

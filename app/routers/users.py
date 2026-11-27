@@ -13,6 +13,7 @@ from time import time
 from typing import Literal, Optional
 
 from app.database import get_db, get_db_readonly
+from app.ip_location.country_names import country_filter_labels
 from app.logging_config import log_event
 from app.online_status import LIVE
 from app.presence import get_user_online_statuses
@@ -149,7 +150,7 @@ async def get_users(
     if user.is_review:
         conds.append(User.is_review == True)
     if country:
-        conds.append(User.country == country)
+        conds.append(User.country.in_(country_filter_labels(country)))
     if language_code:
         conds.append(User.language_code == language_code)
 

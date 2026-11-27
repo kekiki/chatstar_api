@@ -193,7 +193,7 @@ async def _create_user(request: Request, db: AsyncSession, package_name: str, go
         device_id=device_id,
         package_name=package_name,
         ip=ip_info.ip,
-        country=ip_info.country,
+        country=ip_info.country_en,
         nickname=nickname,
         google_id=google_id,
         email=email,

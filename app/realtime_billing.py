@@ -158,7 +158,7 @@ class RealtimeMeter:
                 if row.is_match:
                     if row.payer_id is not None:  # Older calls recorded this at open.
                         await add_task_progress(db, payer_id, TYPE_MATCH_TIMES)
-                else:
+                elif row.caller_id == payer_id:
                     await add_task_progress(db, payer_id, TYPE_ACTIVE_CALL,
                                             int((call.updated_time - call.created_time).total_seconds()))
             else:

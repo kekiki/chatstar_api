@@ -75,6 +75,31 @@ def activity_api(tmp_path, monkeypatch):
                               token=token, headers={"Authorization": f"Bearer {token(42)}"})
 
 
+def test_user_country_filter_matches_english_legacy_and_country_code(activity_api):
+    from app.models import User
+
+    api = activity_api
+
+    async def seed_countries():
+        async with api.sessions.begin() as db:
+            db.add_all([User(user_id=user_id, is_anchor=True, country=country) for user_id, country in [
+                (44, "美国"), (45, "United States"), (46, "US"), (47, "美國"),
+                (48, "加拿大"), (49, "孟加拉"), (50, "Bangladesh"), (51, "北美地区"),
+            ]])
+
+    # The fixture already has one anchor using the model's default country code, US.
+    api.client.portal.call(seed_countries)
+    for label, expected in [
+        ("United States", {43, 44, 45, 46, 47}), ("美国", {43, 44, 45, 46, 47}),
+        ("US", {43, 44, 45, 46, 47}), ("Bangladesh", {49, 50}), ("北美地区", {51}),
+    ]:
+        response = api.client.get("/api/user/getUsers", headers=api.headers, params={"country": label})
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["total"] == len(expected)
+        assert {user["user_id"] for user in data["items"]} == expected
+
+
 def test_read_only_request_records_activity_with_one_connection(activity_api):
     api = activity_api
     response = api.client.get("/api/user/tasks", headers=api.headers)

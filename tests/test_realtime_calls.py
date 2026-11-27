@@ -393,7 +393,8 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
                 reply = await client.post(path, headers=headers(2, device), json=args | {'billing_version': 3})
                 call = store.calls[reply.json()['data']['call_id']]
                 assert call.payer_id == 1 and call.price == 601
-                assert delivered.await_args.args[-1]['offer'] == {'call_price': 601, 'is_match': 'mode' in args}
+                assert not call.is_match
+                assert delivered.await_args.args[-1]['offer'] == {'call_price': 601, 'is_match': False}
                 call.state = 'accepted'
                 call.devices[1] = 'payer'
                 call.payment = MeterUpdate(now(), True, 60, True)
@@ -407,19 +408,22 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
     asyncio.run(run())
 
 
-def test_anchor_matching_only_rings_affordable_users(signaling, monkeypatch):
+def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signaling, monkeypatch):
+    from time import time
+
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
     from app.database import Base
     from app.models import User
+    from app.models.user_block import UserBlock
     from app.routers.realtime_calls import current_user_readonly, get_db_readonly, ws_manager
 
     app, store, delivered, _, _ = signaling
-    online = {1, 3}
+    online = set()
     monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
 
     async def anchor():
-        return SimpleNamespace(user_id=2, nickname='Anchor', avatar='', is_anchor=True, call_price=600, balance=0)
+        return SimpleNamespace(user_id=2, nickname='Anchor', avatar='', is_anchor=True, call_price=600.99, balance=0)
 
     async def run():
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -428,9 +432,16 @@ def test_anchor_matching_only_rings_affordable_users(signaling, monkeypatch):
                 await conn.run_sync(Base.metadata.create_all)
             async with AsyncSession(engine) as db:
                 db.add_all([
-                    User(user_id=1, is_real=True, balance=399, match_card_num=0),
-                    User(user_id=3, is_real=True, balance=0, match_card_num=1),
-                    User(user_id=4, is_real=True, balance=400, match_card_num=0),
+                    User(user_id=1, is_real=True, balance=599),
+                    User(user_id=3, is_real=True, balance=0, call_card_num=1),
+                    User(user_id=4, is_real=True, balance=600),
+                    User(user_id=5, is_real=True, balance=0, match_card_num=1),
+                    User(user_id=6, is_real=True, balance=400),
+                    User(user_id=7, is_real=True, balance=1500, do_not_disturb_until=int(time()) + 60),
+                    User(user_id=8, is_real=True, balance=1500),
+                    User(user_id=9, is_real=True, balance=1500),
+                    UserBlock(user_id=8, block_user_id=2),
+                    UserBlock(user_id=2, block_user_id=9),
                 ])
                 await db.commit()
 
@@ -444,17 +455,22 @@ def test_anchor_matching_only_rings_affordable_users(signaling, monkeypatch):
                 path = '/api/call/realtime'
                 device = headers(2)
                 data = {'mode': 'match', 'billing_version': 3}
+                ineligible = {1, 5, 6, 7, 8, 9}
                 for eligible in (3, 4):
                     online.clear()
-                    online.update((1, eligible))
+                    online.update(ineligible | {eligible})
                     reply = (await client.post(path, headers=device, json=data)).json()['data']
-                    assert reply['peer_id'] == eligible
+                    assert reply['state'] == 'ringing' and reply['peer_id'] == eligible
+                    call = store.calls[reply['call_id']]
+                    assert call.payer_id == eligible and call.price == 600 and not call.is_match
                     assert delivered.await_args.args[0] == eligible
                     await client.post(f"{path}/{reply['call_id']}", headers=device,
                                       json={'action': 'end', 'billing_version': 3})
                 online.clear()
-                online.add(1)
+                online.update(ineligible)
+                delivered.reset_mock()
                 assert (await client.post(path, headers=device, json=data)).json()['data'] == {'state': 'no_match'}
+                delivered.assert_not_awaited()
         finally:
             while store.tasks:
                 await asyncio.gather(*tuple(store.tasks), return_exceptions=True)

@@ -8,6 +8,7 @@ python-multipart
 google-auth
 uvicorn[standard]
 qqwry-py3
+Babel>=2.17,<3
 boto3
 asyncpg
 httpx
@@ -16,7 +17,6 @@ requests
 python-dotenv
 greenlet
 # googletrans-py==4.0.0
-# requests
 openai
 pydantic
 faker
