@@ -126,6 +126,28 @@ def test_ordinary_card_is_debited_once_after_playback(playback_api):
     assert [item["call_id"] for item in api.records()] == [call_id]
 
 
+@pytest.mark.parametrize("is_real", [False, True])
+@pytest.mark.parametrize("legacy_call_type", [None, 0, 2, 3])
+def test_call_reactions_are_only_generated_by_ai_anchor(playback_api, monkeypatch, is_real, legacy_call_type):
+    from app import social_notifications
+
+    api = playback_api
+    monkeypatch.setattr(social_notifications, "random", SimpleNamespace(random=lambda: 0.25))
+    api.query(f"UPDATE app_users SET is_real = {int(is_real)}, nickname='Host' WHERE user_id=43")
+    if legacy_call_type is None:
+        call_id = api.prepare()
+        assert api.query("SELECT COUNT(*) FROM chat_messages") == [(0,)]
+        assert api.post("start", call_id=call_id).json()["code"] == 200
+        assert api.post("start", call_id=call_id).json()["code"] == 200
+    else:
+        assert api.post("create", call_type=legacy_call_type, peer_id=43).json()["code"] == 200
+    assert api.query("SELECT user_id, follow_user_id FROM app_user_follows") == ([] if is_real else [(43, 42)])
+    assert api.query("SELECT COUNT(*) FROM app_user_likes") == [(0,)]
+    assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == (
+        [] if is_real else [(999999, 42, "Host followed you.")]
+    )
+
+
 def test_ordinary_diamond_start_locks_price_and_rechecks_wallet(playback_api):
     api = playback_api
     api.query("UPDATE app_users SET call_card_num = 0 WHERE user_id = 42")

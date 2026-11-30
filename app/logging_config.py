@@ -34,7 +34,7 @@ _URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'<>]+")
 _QUERY = re.compile(r"(/[^\s\"'<>?]*)\?[^\s\"'<>]*")
 _TOKEN_PATH = re.compile(r"(?i)(/tokens/)[^\s/\"'<>]+")
 _CREDENTIAL = re.compile(
-    r"(?i)\b(?:authorization|bearer|x-rtdn-secret|x-cron-secret|secret|(?:purchase|access|refresh|firebase|id)[_-]?token|"
+    r"(?i)\b(?:authorization|bearer|x-rtdn-secret|x-cron-secret|secret|(?:purchase|access|refresh|recovery|firebase|id)[_-]?token|"
     r"token|password|(?:api|private)[_-]?key)\b[\"']?(?:\s*[:=]\s*|\s+)(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
 )
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")

@@ -7,7 +7,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.chat_delivery import store_chat_message
+from app.chat_delivery import SYSTEM_USER_ID, store_chat_message
 from app.models import DeviceWelcomeReward, User
 from app.models.transaction import (
     ASSET_CALL_CARD, ASSET_CHAT_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_NEW_REWARD,
@@ -65,7 +65,7 @@ async def grant_welcome_reward(db: AsyncSession, user_id: int) -> tuple[int, dic
         await add_transaction(user, amount, asset, TRANSACTION_NEW_REWARD, db, notify=False)
 
     message = store_chat_message(
-        db, 999999, user_id, "text",
+        db, SYSTEM_USER_ID, user_id, "text",
         "Welcome to Chatstar. Here, you will make many new friends from different regions. Wish you a pleasant experience.",
     )
     await db.flush()

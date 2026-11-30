@@ -21,6 +21,7 @@ WS_EVENT_USER_ASSETS_CHANGED = 'ws_event_user_assets_changed' #用户资产发�
 WS_EVENT_NEW_USER_REWARD = 'ws_event_new_user_reward' #新用户奖励
 WS_EVENT_USER_BE_FOLLOWED = 'ws_event_user_be_followed' #用户被关注
 WS_EVENT_USER_BE_LIKED = 'ws_event_user_be_liked' #用户被点赞
+WS_EVENT_USER_SOCIAL_COUNTS_CHANGED = 'ws_event_user_social_counts_changed'
 WS_SESSION_REPLACED = 4409
 
 

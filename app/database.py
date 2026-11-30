@@ -150,6 +150,29 @@ def _upgrade_user_login_session(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} login_session_id VARCHAR(32)'))
 
 
+def _upgrade_user_login_credentials(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('app_users')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    if 'google_login_subject' not in columns:
+        sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} google_login_subject VARCHAR(128)'))
+    sync_conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ix_app_users_google_login_subject ON app_users (google_login_subject)'
+    ))
+
+
+def _upgrade_chat_message_replay(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('chat_messages')}
+    if 'replay_on_reconnect' not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(
+            f'ALTER TABLE chat_messages ADD COLUMN{guard} replay_on_reconnect BOOLEAN NOT NULL DEFAULT FALSE'
+        ))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -161,6 +184,8 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_user_presence)
         await conn.run_sync(_upgrade_user_login_session)
+        await conn.run_sync(_upgrade_user_login_credentials)
+        await conn.run_sync(_upgrade_chat_message_replay)
         await conn.run_sync(_upgrade_call_billing)
         await conn.run_sync(backfill_claimed_devices)
 

@@ -1,0 +1,28 @@
+import pytest
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
+
+
+def test_login_credential_migration_preserves_legacy_duplicates_and_enforces_new_uniqueness(monkeypatch):
+    monkeypatch.setenv('ENV_MODE', 'develop')
+    monkeypatch.setenv('DATABASE_URL', 'sqlite://')
+    monkeypatch.setenv('SECRET_KEY', 'test')
+    for key in ('ACCESS_KEY', 'SECRET_KEY', 'ACCOUNT_ID', 'BUCKET_NAME', 'ENDPOINT', 'PUBLIC_DOMAIN'):
+        monkeypatch.setenv(f'R2_{key}', 'test')
+    from app.database import _upgrade_user_login_credentials
+
+    engine = create_engine('sqlite://')
+    with engine.begin() as db:
+        db.execute(text('CREATE TABLE app_users (user_id INTEGER PRIMARY KEY, google_id VARCHAR(128))'))
+        db.execute(text("INSERT INTO app_users VALUES (1, 'legacy-sub'), (2, 'legacy-sub')"))
+        _upgrade_user_login_credentials(db)
+        _upgrade_user_login_credentials(db)
+        indexes = {index['name']: index['unique'] for index in inspect(db).get_indexes('app_users')}
+        assert indexes == {'ix_app_users_google_login_subject': 1}
+        assert db.execute(text('SELECT google_id, google_login_subject FROM app_users')).all() == [
+            ('legacy-sub', None), ('legacy-sub', None),
+        ]
+        db.execute(text("UPDATE app_users SET google_login_subject='unique-value' WHERE user_id=1"))
+        with pytest.raises(IntegrityError), db.begin_nested():
+            db.execute(text("UPDATE app_users SET google_login_subject='unique-value' WHERE user_id=2"))
+    engine.dispose()

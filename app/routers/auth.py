@@ -3,13 +3,16 @@ Authentication routes: register and login.
 """
 
 import asyncio
+import hashlib
 import logging
 import random
+from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from sqlalchemy import select, func
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from faker import Faker
 
@@ -18,9 +21,14 @@ from app.database import get_db
 from app.logging_config import log_event
 from app.ip_location import IPLocationResult, ip_location
 from app.models import AppList, AppReview, BlackWhiteDevice, BlackWhiteIp, BlackWhiteUser, User, UserFollow, UserLike
+from app.models.black_white import BlackWhiteStatus
 from app.profile_languages import PROFILE_LANGUAGES
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
+from app.security.client_ip import ip_list_keys, login_client_ip
+from app.security.google_identity import (
+    GoogleIdentity, GoogleIdentityInvalid, GoogleIdentityUnavailable, verify_google_identity,
+)
 from app.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -67,39 +75,73 @@ def _random_male_avatar() -> str:
     return random.choice(MALE_AVATARS)
 
 
-def _get_client_real_ip(request: Request) -> str:
-    """适配 Railway / Cloudflare / 通用代理 获取真实访客IP"""
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip:
-        return cf_ip.strip()
+@dataclass(frozen=True)
+class LoginSource:
+    device_id: str
+    package_name: str
+    ip: str
 
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        first_ip = xff.split(",")[0].strip()
-        return first_ip
 
-    xri = request.headers.get("x-real-ip")
-    if xri:
-        return xri.strip()
+def _deny_blacklisted_login(remarks: str) -> None:
+    log_event(logger, logging.INFO, "auth.login_denied", reason="blacklist")
+    raise HTTPException(403, detail=remarks if remarks.strip() else "Login is not allowed")
 
-    return request.client.host if request.client else ""
+
+async def _login_source(request: Request, db: AsyncSession) -> LoginSource:
+    device_id = request.headers.get("device-id")
+    if not device_id or not device_id.strip():
+        raise HTTPException(400, "Missing device_id header")
+    if len(device_id) > 64:
+        raise HTTPException(400, "Invalid device_id header")
+    package_name = request.headers.get("package-name")
+    if not package_name:
+        raise HTTPException(400, "Missing package_name header")
+
+    client_ip = login_client_ip(request)
+    # An empty string means a matching entry without remarks; NULL means no match.
+    device_remarks = select(func.coalesce(BlackWhiteDevice.remarks, "")).where(
+        BlackWhiteDevice.device_id == device_id,
+        BlackWhiteDevice.status == BlackWhiteStatus.BLACK,
+    ).order_by(BlackWhiteDevice.id.desc()).limit(1).scalar_subquery()
+    ip_remarks = select(func.coalesce(BlackWhiteIp.remarks, "")).where(
+        BlackWhiteIp.ip.in_(ip_list_keys(client_ip)),
+        BlackWhiteIp.status == BlackWhiteStatus.BLACK,
+    ).order_by(BlackWhiteIp.id.desc()).limit(1).scalar_subquery()
+    remarks = await db.scalar(select(func.coalesce(device_remarks, ip_remarks)))
+    if remarks is not None:
+        _deny_blacklisted_login(remarks)
+    return LoginSource(device_id, package_name, client_ip)
+
+
+async def _check_login_user(db: AsyncSession, user_id: int) -> None:
+    remarks = await db.scalar(select(func.coalesce(BlackWhiteUser.remarks, "")).where(
+        BlackWhiteUser.user_id == user_id,
+        BlackWhiteUser.status == BlackWhiteStatus.BLACK,
+    ).order_by(BlackWhiteUser.id.desc()).limit(1))
+    if remarks is not None:
+        _deny_blacklisted_login(remarks)
 
 
 async def _check_review_user(db: AsyncSession, user_id: int, device_id: str, agent: str, ip_info: IPLocationResult) -> bool:
     """Check whether the user should be marked for review."""
-    result = await db.execute(select(BlackWhiteUser).where(BlackWhiteUser.user_id == user_id))
+    # The list tables do not enforce unique identifiers. Prefer REVIEW when
+    # several non-black entries exist for the same identifier.
+    result = await db.execute(select(BlackWhiteUser).where(BlackWhiteUser.user_id == user_id)
+                              .order_by(BlackWhiteUser.status).limit(1))
     black_white_user = result.scalar_one_or_none()
-    if black_white_user and black_white_user.status == 0:
+    if black_white_user and black_white_user.status == BlackWhiteStatus.REVIEW:
         return True
 
-    result = await db.execute(select(BlackWhiteIp).where(BlackWhiteIp.ip == ip_info.ip))
+    result = await db.execute(select(BlackWhiteIp).where(BlackWhiteIp.ip == ip_info.ip)
+                              .order_by(BlackWhiteIp.status).limit(1))
     black_white_ip = result.scalar_one_or_none()
-    if black_white_ip and black_white_ip.status == 0:
+    if black_white_ip and black_white_ip.status == BlackWhiteStatus.REVIEW:
         return True
 
-    result = await db.execute(select(BlackWhiteDevice).where(BlackWhiteDevice.device_id == device_id))
+    result = await db.execute(select(BlackWhiteDevice).where(BlackWhiteDevice.device_id == device_id)
+                              .order_by(BlackWhiteDevice.status).limit(1))
     black_white_device = result.scalar_one_or_none()
-    if black_white_device and black_white_device.status == 0:
+    if black_white_device and black_white_device.status == BlackWhiteStatus.REVIEW:
         return True
 
     # With no supported IP lookup, the caller checks the app review configuration.
@@ -126,21 +168,21 @@ async def _check_review_user(db: AsyncSession, user_id: int, device_id: str, age
         if not black_white_ip:
             black_white_ip = BlackWhiteIp(
                 ip=ip_info.ip,
-                status=0,
+                status=BlackWhiteStatus.REVIEW,
                 remarks=f"用户{user_id}注册IP归属ISP为{ip_info.isp}",
             )
             db.add(black_white_ip)
         if not black_white_device:
             black_white_device = BlackWhiteDevice(
                 device_id=device_id,
-                status=0,
+                status=BlackWhiteStatus.REVIEW,
                 remarks=f"用户{user_id}注册IP国家为[{ip_info.country}],设备为[{agent}]",
             )
             db.add(black_white_device)
         if not black_white_user:
             black_white_user = BlackWhiteUser(
                 user_id=user_id,
-                status=0,
+                status=BlackWhiteStatus.REVIEW,
                 remarks=f"注册IP国家为[{ip_info.country}],ISP为{ip_info.isp},设备为[{agent}]",
             )
             db.add(black_white_user)
@@ -149,15 +191,15 @@ async def _check_review_user(db: AsyncSession, user_id: int, device_id: str, age
     return is_review_user
 
 
-async def _create_user(request: Request, db: AsyncSession, package_name: str, google_user: Optional[GoogleUserInfo] = None) -> tuple[User, dict]:
+async def _create_user(request: Request, db: AsyncSession, source: LoginSource, google_user: Optional[GoogleIdentity] = None) -> tuple[User, dict]:
     """Create a new user in the database."""
-    device_id = request.headers.get("device-id")
-    agent = request.headers.get("user-agent")
+    device_id, package_name = source.device_id, source.package_name
+    agent = request.headers.get("user-agent", "")
     requested_language = (request.headers.get("user-languageCode") or "").strip().lower()
     language_code, language_name = PROFILE_LANGUAGES.get(requested_language, PROFILE_LANGUAGES["en"])
     user_id = random.randint(1000000, 9999999) + 80000000
-    client_ip = _get_client_real_ip(request)
-    ip_info = await asyncio.to_thread(ip_location.get_ip_location, client_ip)
+    await _check_login_user(db, user_id)
+    ip_info = await asyncio.to_thread(ip_location.get_ip_location, source.ip)
     
     # Check if package_name exists in app_list
     result = await db.execute(select(AppList).where(AppList.package_name == package_name))
@@ -178,7 +220,7 @@ async def _create_user(request: Request, db: AsyncSession, package_name: str, go
 
     if google_user:
         nickname = google_user.nickname if google_user.nickname else _random_male_nickname()
-        google_id = google_user.user_id
+        google_id = google_user.subject
         email = google_user.email
         avatar = google_user.avatar
     else:
@@ -234,18 +276,20 @@ async def _get_user_counts(db: AsyncSession, user_id: int) -> dict:
     }
 
 
-async def _query_user(request: Request, db: AsyncSession, package_name: str, user: User) -> dict:
-    device_id = request.headers.get("device-id")
-    agent = request.headers.get("user-agent")
-    client_ip = _get_client_real_ip(request)
-    ip_info = await asyncio.to_thread(ip_location.get_ip_location, client_ip)
-    is_review = await _check_review_user(db, user.user_id, device_id, agent, ip_info)
+async def _query_user(
+    request: Request, db: AsyncSession, source: LoginSource, user: User, *, check_blacklist: bool = True,
+) -> dict:
+    if check_blacklist:
+        await _check_login_user(db, user.user_id)
+    agent = request.headers.get("user-agent", "")
+    ip_info = await asyncio.to_thread(ip_location.get_ip_location, source.ip)
+    is_review = await _check_review_user(db, user.user_id, source.device_id, agent, ip_info)
 
     agent_model = UserAgent(agent)
     if not is_review:
         result = await db.execute(
             select(AppReview).where(
-                AppReview.package_name == package_name,
+                AppReview.package_name == source.package_name,
                 AppReview.app_version == agent_model.app_version,
             )
         )
@@ -285,67 +329,89 @@ async def _login_response(db: AsyncSession, user: User, user_dict: dict,
 @router.post("/auth/loginGoogle")
 async def login_google(request: Request, data: GoogleUserInfo, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
     """Login or register a user using Google account."""
-    device_id = request.headers.get("device-id")
-    if not device_id:
-        raise HTTPException(status_code=400, detail="Missing device_id header")
+    await _login_source(request, db)
 
-    package_name = request.headers.get("package-name")
-    if not package_name:
-        raise HTTPException(status_code=400, detail="Missing package_name header")
+    # Release the read-only transaction before calling Google's OAuth endpoints.
+    await db.rollback()
+    try:
+        identity = await asyncio.to_thread(verify_google_identity, data.access_token)
+    except GoogleIdentityInvalid:
+        raise HTTPException(401, "Invalid Google sign-in credential") from None
+    except GoogleIdentityUnavailable:
+        log_event(logger, logging.WARNING, "auth.google_verification_unavailable")
+        raise HTTPException(503, "Google sign-in is temporarily unavailable") from None
 
-    # 修复：google_id/email 可能重复，scalar_one_or_none 遇到多行会抛 MultipleResultsFound(500)
-    result = await db.execute(
-        select(User).where(User.google_id == str(data.user_id)).order_by(User.id).limit(1)
-    )
-    user = result.scalars().first()
-    if not user and data.email:
-        result = await db.execute(
-            select(User).where(User.email == str(data.email)).order_by(User.id).limit(1)
-        )
-        user = result.scalars().first()
-
-    if user:
-        user_dict = await _query_user(request, db, package_name, user)
+    # A blacklist change during the external verification must also take effect.
+    source = await _login_source(request, db)
+    user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
+    if user is not None:
+        user_dict = await _query_user(request, db, source, user)
         return await _login_response(db, user, user_dict, background_tasks, "google")
 
-    user, user_dict = await _create_user(request, db, package_name, data)
-    return await _login_response(db, user, user_dict, background_tasks, "google", registered=True)
+    # Do not silently choose between duplicate legacy identities. Only an
+    # unambiguous legacy account can be bound after a verified Google login.
+    legacy = (await db.scalars(select(User).where(User.google_id == identity.subject).limit(2))).all()
+    if len(legacy) > 1:
+        log_event(logger, logging.WARNING, "auth.google_duplicate_legacy_subject")
+        raise HTTPException(409, "This Google account requires account recovery")
+
+    registered = not legacy
+    if registered:
+        user, user_dict = await _create_user(request, db, source, identity)
+    else:
+        user = legacy[0]
+        user_dict = await _query_user(request, db, source, user)
+    user.google_login_subject = identity.subject
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        # A simultaneous first login can win the unique insert. Re-read the
+        # winner from a fresh transaction before issuing a session.
+        user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
+        if user is None:
+            raise
+        source = await _login_source(request, db)
+        user_dict = await _query_user(request, db, source, user)
+        registered = False
+    return await _login_response(db, user, user_dict, background_tasks, "google", registered=registered)
 
 
 @router.post("/auth/loginGuest")
-async def login_guest(request: Request, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
-    """Login as a guest user with device_id from request header."""
-    device_id = request.headers.get("device-id")
-    if not device_id:
-        raise HTTPException(status_code=400, detail="Missing device_id header")
+async def login_guest(
+    request: Request, background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Sign in or register a guest using the device-id request header."""
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        # SQLite takes a database write lock before the lookup and insert.
+        await db.execute(text("BEGIN IMMEDIATE"))
+    source = await _login_source(request, db)
+    if dialect == "postgresql":
+        # Serialize registrations for the same device across API workers.
+        digest = hashlib.sha256(f"guest-login:{source.device_id}".encode()).digest()
+        lock_id = int.from_bytes(digest[:8], byteorder="big", signed=True)
+        await db.execute(select(func.pg_advisory_xact_lock(lock_id)))
 
-    package_name = request.headers.get("package-name")
-    if not package_name:
-        raise HTTPException(status_code=400, detail="Missing package_name header")
-
-    # 修复：device_id 可能重复，scalar_one_or_none 遇到多行会抛 MultipleResultsFound(500)
-    result = await db.execute(
-        select(User).where(User.device_id == device_id).order_by(User.id).limit(1)
-    )
-    user = result.scalars().first()
-    if user:
-        user_dict = await _query_user(request, db, package_name, user)
+    # Reuse the oldest guest if legacy data has multiple rows for a device.
+    user = await db.scalar(select(User).where(
+        User.device_id == source.device_id,
+        or_(User.google_id.is_(None), User.google_id == ""),
+        or_(User.google_login_subject.is_(None), User.google_login_subject == ""),
+    ).order_by(User.id).limit(1).with_for_update())
+    if user is not None:
+        user_dict = await _query_user(request, db, source, user)
         return await _login_response(db, user, user_dict, background_tasks, "guest")
 
-    user, user_dict = await _create_user(request, db, package_name, None)
+    user, user_dict = await _create_user(request, db, source)
     return await _login_response(db, user, user_dict, background_tasks, "guest", registered=True)
 
 
 @router.post("/auth/loginPassword")
 async def login_password(request: Request, data: PasswordLoginRequest, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
     """Login using user_id and password."""
-    device_id = request.headers.get("device-id")
-    if not device_id:
-        raise HTTPException(status_code=400, detail="Missing device_id header")
-
-    package_name = request.headers.get("package-name")
-    if not package_name:
-        raise HTTPException(status_code=400, detail="Missing package_name header")
+    source = await _login_source(request, db)
 
     result = await db.execute(select(User).where(User.user_id == data.user_id))
     user = result.scalar_one_or_none()
@@ -358,5 +424,5 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
     if not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
 
-    user_dict = await _query_user(request, db, package_name, user)
+    user_dict = await _query_user(request, db, source, user)
     return await _login_response(db, user, user_dict, background_tasks, "password")

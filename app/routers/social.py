@@ -2,12 +2,11 @@
 Social interaction routes: follow, block, like, report, and list endpoints.
 """
 
-import random
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import desc, func, select, and_
+from sqlalchemy import desc, func, select
 
 from app.database import get_db, get_db_readonly
 from app.models import User, UserFollow, UserLike, UserBlock, UserReport
@@ -15,8 +14,10 @@ from app.schemas import ReportUserRequest, TargetUserRequest
 from app.security import current_user, current_user_readonly
 from app.routers.tasks import add_task_progress
 from app.models.task import TYPE_FOLLOW_USERS
-from app.tools import send_user_be_followed_or_liked_notification
 from app.presence import get_user_online_statuses
+from app.social_notifications import (
+    lock_social_users, maybe_add_ai_reaction, notify_social_counts_changed, notify_social_interaction,
+)
 
 router = APIRouter(prefix="/api", tags=["social"])
 
@@ -38,15 +39,11 @@ async def _get_target_user(db: AsyncSession, user: User, target_user_id: int) ->
     return target
 
 
-async def _find_user_by_id(db: AsyncSession, target_user_id: int) -> Optional[User]:
-    result = await db.execute(select(User).where(User.user_id == target_user_id))
-    return result.scalar_one_or_none()
-
-
 # ===================== Follow =====================
 
 @router.post("/user/follow")
 async def follow_user(
+    background: BackgroundTasks,
     data: Optional[TargetUserRequest] = None,
     target_user_id: Optional[int] = Query(default=None, description="User ID to follow"),
     user: User = Depends(current_user),
@@ -55,8 +52,8 @@ async def follow_user(
     target_user_id = _resolve_target_user_id(data, target_user_id)
     if user.user_id == target_user_id:
         raise HTTPException(status_code=400, detail="Cannot follow yourself")
-    target = await _get_target_user(db, user, target_user_id)
-    if not target:
+    user, target = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None or target is None:
         raise HTTPException(status_code=404, detail="User not found")
     existing = (await db.execute(
         select(UserFollow).where(
@@ -67,21 +64,26 @@ async def follow_user(
     if existing:
         return {"code": 400, "msg": "Already followed"}
     db.add(UserFollow(user_id=user.user_id, follow_user_id=target_user_id))
-    user.follow_count += 1
-    target.fans_count += 1  
+    user.follow_count = (user.follow_count or 0) + 1
+    target.fans_count = (target.fans_count or 0) + 1
     await add_task_progress(db, user.user_id, TYPE_FOLLOW_USERS, 1)
-    await send_user_be_followed_or_liked_notification(user, target, db)
-    
+    await notify_social_interaction(db, background, user, target, "follow")
+    await maybe_add_ai_reaction(db, background, user, target)
+
     return {"code": 200, "msg": "success"}
 
 @router.post("/user/unfollow")
 async def unfollow_user(
+    background: BackgroundTasks,
     data: Optional[TargetUserRequest] = None,
     target_user_id: Optional[int] = Query(default=None, description="User ID to unfollow"),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     target_user_id = _resolve_target_user_id(data, target_user_id)
+    user, target = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     result = await db.execute(
         select(UserFollow).where(
             UserFollow.user_id == user.user_id,
@@ -92,11 +94,11 @@ async def unfollow_user(
     if not follow:
         return {"code": 400, "msg": "Not followed"}
     await db.delete(follow)
-    if user.follow_count > 0:
+    if (user.follow_count or 0) > 0:
         user.follow_count -= 1
-    target = await _find_user_by_id(db, target_user_id)
-    if target and target.fans_count > 0:
+    if target and (target.fans_count or 0) > 0:
         target.fans_count -= 1
+        await notify_social_counts_changed(db, background, user, target)
     return {"code": 200, "msg": "success"}
 
 
@@ -112,8 +114,8 @@ async def block_user(
     target_user_id = _resolve_target_user_id(data, target_user_id)
     if user.user_id == target_user_id:
         return {"code": 400, "msg": "Cannot block yourself"}
-    target = await _get_target_user(db, user, target_user_id)
-    if not target:
+    user, target = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None or target is None:
         raise HTTPException(status_code=404, detail="User not found")
     existing = (await db.execute(
         select(UserBlock).where(
@@ -136,6 +138,9 @@ async def unblock_user(
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     target_user_id = _resolve_target_user_id(data, target_user_id)
+    user, _ = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     result = await db.execute(
         select(UserBlock).where(
             UserBlock.user_id == user.user_id,
@@ -196,6 +201,7 @@ async def get_my_blocks(
 
 @router.post("/user/like")
 async def like_user(
+    background: BackgroundTasks,
     data: Optional[TargetUserRequest] = None,
     target_user_id: Optional[int] = Query(default=None, description="User ID to like"),
     user: User = Depends(current_user),
@@ -204,8 +210,8 @@ async def like_user(
     target_user_id = _resolve_target_user_id(data, target_user_id)
     if user.user_id == target_user_id:
         return {"code": 400, "msg": "Cannot like yourself"}
-    target = await _get_target_user(db, user, target_user_id)
-    if not target:
+    user, target = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None or target is None:
         raise HTTPException(status_code=404, detail="User not found")
     existing = (await db.execute(
         select(UserLike).where(
@@ -216,20 +222,25 @@ async def like_user(
     if existing:
         return {"code": 400, "msg": "Already liked"}
     db.add(UserLike(user_id=user.user_id, like_user_id=target_user_id))
-    target.like_count += 1
-    await send_user_be_followed_or_liked_notification(user, target, db)
+    target.like_count = (target.like_count or 0) + 1
+    await notify_social_interaction(db, background, user, target, "like")
+    await maybe_add_ai_reaction(db, background, user, target)
 
     return {"code": 200, "msg": "success"}
 
 
 @router.post("/user/unlike")
 async def unlike_user(
+    background: BackgroundTasks,
     data: Optional[TargetUserRequest] = None,
     target_user_id: Optional[int] = Query(default=None, description="User ID to unlike"),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     target_user_id = _resolve_target_user_id(data, target_user_id)
+    user, target = await lock_social_users(db, user.user_id, target_user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     result = await db.execute(
         select(UserLike).where(
             UserLike.user_id == user.user_id,
@@ -240,9 +251,9 @@ async def unlike_user(
     if not like:
         return {"code": 400, "msg": "Not liked"}
     await db.delete(like)
-    target = await _find_user_by_id(db, target_user_id)
-    if target and target.like_count > 0:
+    if target and (target.like_count or 0) > 0:
         target.like_count -= 1
+        await notify_social_counts_changed(db, background, user, target)
     return {"code": 200, "msg": "success"}
 
 

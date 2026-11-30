@@ -30,12 +30,5 @@ class GoogleAttribution(BaseModel):
     google_play_instant: bool = Field(default=False, alias="googlePlayInstant")
 
 class GoogleUserInfo(BaseModel):
-    """
-    Google user info schema
-    """
-    user_id: str
-    nickname: str
-    avatar: str
-    email: str
-    access_token: str
-
+    """Only a server-verifiable credential is accepted for Google sign-in."""
+    access_token: str = ""

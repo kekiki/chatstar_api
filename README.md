@@ -21,6 +21,20 @@ OPENAI_MODEL=gpt-4o-mini
 如需继续使用 Groq，可将根地址设为 `https://api.groq.com/openai/v1`，并填写对应的 Key 和模型 ID（如 `openai/gpt-oss-20b`）。
 `ENV_MODE=develop` 时仍使用本地随机模拟回复，不会调用 AI 服务，也不需要配置 API Key；验证真实接口时需使用非 `develop` 环境。
 
+## Google 登录配置
+
+在后端运行环境设置 `GOOGLE_OAUTH_CLIENT_IDS`，逗号分隔，只填写实际给 ChatStar App 的 access token 签发所用的 OAuth 客户端 ID，不填客户端密钥。不再使用仓库内写死的 Web 客户端 ID，也不能省略白名单。未配置时 Google 登录返回 `503`，不影响访客、密码或 Google Play 内购。部署前在测试环境用实际包名、签名和 Bundle ID 验证 Google 返回的 `issued_to` 和 `audience` 都属于 ChatStar。
+
+`POST /api/auth/loginGoogle` 接收 `{"access_token":"..."}`。API 调用 Google tokeninfo 核对有效期和客户端归属，再用同一令牌向 Google UserInfo 读取身份；未知客户端或无效令牌返回 `401`，Google 查询异常返回 `503`（若 Google 明确拒绝令牌则为 `401`）。接口不使用客户端提交的用户 ID、邮箱、昵称或头像绑定账号，也不按邮箱自动合并。仅发送 `id_token` 的 App 版本与此接口不兼容，发版前需确认线上客户端使用的请求格式。
+
+## Android 访客登录
+
+`POST /api/auth/loginGuest` 从 `device-id` 请求头读取设备 ID，请求体可以省略。已有设备会进入原访客账号，首次使用新设备 ID 时创建账号。同一设备存在多条历史访客记录时，使用最早创建的记录。已绑定 Google 的账号使用 Google 登录。访客和主播都沿用用户、设备和 IP 黑名单规则。
+
+设备 ID 由客户端提交。持有同一 ID 的客户端可以登录对应访客账号。已有账号可直接使用原设备 ID，无需迁移。先部署配套 API，再发布新版 App。
+
+经验证的 Google `sub` 会写入唯一字段 `google_login_subject`，并发注册会复用已创建的账号。历史 `google_id` 重复时保留原记录且拒绝自动绑定，需人工核实归属后处理，不自动合并余额或资料。
+
 ## Google Play 内购订单绑定
 
 发货前，`/api/order/verify` 会将 Google Play 服务端返回的 `obfuscatedExternalProfileId`
@@ -114,6 +128,12 @@ deactivate
 - 向真人主播购买并赠送礼物时调用 `POST /api/user/sendGift`。该接口会按原规则结算，并自动发送一条 `gift` 消息，无需再调用 `/api/chat/send` 补发。真人聊天消息先落库，离线时可在接收方重连后补发。
 - AI 主播保留原有自动回复流程。主动搭讪仍可使用真人主播身份；用户回复后，消息会投递给真人主播，不触发 AI 自动回复。
 
+## 关注与点赞通知
+
+- 只有 AI 主播（`is_anchor=true`、`is_real=false`）会在原有互动场景中随机回关或点赞。真实主播和普通用户不会被代为关注或点赞。
+- 真实用户收到新的关注或点赞时，系统会发送一条系统会话消息。在线时通过 WebSocket 推送，离线时在重连后补发。重复操作、取消关注和取消点赞不发送新通知；AI 主播的自动回关和点赞也会通知对应接收者。
+- 启动时自动新增 `chat_messages.replay_on_reconnect`。此前未送达的旧系统消息不会被当作新通知补发。
+
 ## 新用户首次连接奖励
 
 - 非审核账户首次通过 WebSocket 连接时，按注册时保存的 `device_id` 发放 100 钻石、3 张通话卡、3 张匹配卡和 5 张聊天卡。设备领奖表只保留设备 ID 的摘要，不跟随账户删除；同一个设备 ID 换号或删号重注册不能再领。无有效设备 ID 不发奖。
@@ -151,6 +171,13 @@ deactivate
 
 - 每个账号只保留最后一次成功登录的会话。Google、密码和游客登录都会换发 Token；旧 Token 访问受保护的接口返回 HTTP 401，旧 WebSocket 会以 `4409` 关闭，新版 Flutter 退出到登录页，不再重试旧连接。其他后端实例上的空闲旧连接由每 5 秒一次的检查关闭，发送消息前也会核对会话。
 - 启动时自动新增 `app_users.login_session_id`。升级前签发的 Token 不含会话 ID，部署后已有客户端需要重新登录一次。登录不会修改注册时的 `device_id`，不影响游客账户匹配或设备首次奖励。
+
+## 登录黑名单
+
+- 游客、Google 和密码登录都读取管理后台的用户、设备、IP 名单。用户 ID、本次请求的 `device-id` 或本次请求的客户端 IP 任一命中黑名单（`status=1`），API 统一返回 HTTP `403`，不创建账户，也不签发或轮换 Token。白名单不能覆盖其他维度的禁用；审核状态继续沿用现有审核逻辑。
+- `403` 的 `detail` 返回命中记录的备注；备注为空时返回 `Login is not allowed`。多个维度同时命中时，优先使用设备、其次 IP、最后用户；同一维度有重复记录时取 ID 最大的命中项。备注会直接返回给登录客户端，请勿填写内部信息或个人资料。
+- 名单变更在下次登录时生效，不会主动注销已登录的会话。设备名单按 App 报送的设备 ID 匹配，不是硬件级设备验证。
+- 默认使用 ASGI 连接的客户端地址。自建反向代理应清理客户端提交的转发头，并只在 ASGI 服务中信任实际代理地址，不要设置 `FORWARDED_ALLOW_IPS=*`。仅当后端请求经过 Fly HTTP 入口时启用 `LOGIN_TRUST_FLY_PROXY=1`：直接访问 Fly 入口时使用 `Fly-Client-IP`，仅当该地址属于 `LOGIN_CLOUDFLARE_NETWORKS` 时读取 `CF-Connecting-IP`。生产域名走 Cloudflare 时需保持 `fly.toml` 中的网段与 Cloudflare 官方网段同步，并在部署后验证真实客户端 IP。
 
 ## LiveKit 1:1 video calls (foreground pilot)
 

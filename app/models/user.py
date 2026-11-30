@@ -20,6 +20,8 @@ class User(Base):
     avatar = Column(String)
     email = Column(String(128), index=True)
     google_id = Column(String(128), index=True)
+    # Verified login identities are unique; historical Google IDs may be ambiguous.
+    google_login_subject = Column(String(128), index=True, unique=True)
     balance = Column(Integer, default=0)
     vip_expire_time = Column(Integer)
     language_name = Column(String(64), default="English")

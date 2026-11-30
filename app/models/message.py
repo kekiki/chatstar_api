@@ -4,7 +4,7 @@ Chat message database model.
 import datetime
 import json
 
-from sqlalchemy import Boolean, Column, Integer, String, Text
+from sqlalchemy import Boolean, Column, Integer, String, Text, false
 
 from app.database import Base
 
@@ -22,6 +22,7 @@ class ChatMessage(Base):
     msg_type = Column(String(16), default="text", index=True)  # text/image/video/gift
     content = Column(Text, default="")  # text 为纯文本, 其余类型为 JSON 字符串
     is_delivered = Column(Boolean, default=False, index=True)
+    replay_on_reconnect = Column(Boolean, nullable=False, server_default=false())
     is_read = Column(Boolean, default=False, index=True)
     created_time = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp()), index=True)
 

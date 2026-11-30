@@ -8,6 +8,7 @@ from app.call_fees import (
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
     initial_debit, refund_call_debit,
 )
+from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
 from app.presence import get_user_online_statuses
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
@@ -15,10 +16,8 @@ from app.models import User, Call, Media, RealtimeBilling, SimulatedBilling
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE, TRANSACTION_REFUND
 from app.database import get_db, get_db_readonly
 from app.security import current_user, current_user_readonly
-from app.tools import (
-    add_transaction, send_user_be_followed_or_liked_notification,
-    userinfo_assets_payload,
-)
+from app.social_notifications import lock_social_users, maybe_add_ai_reaction
+from app.tools import add_transaction, userinfo_assets_payload
 from app.wallet import locked_wallet
 from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 from app.routers.tasks import add_task_progress
@@ -174,7 +173,7 @@ async def createCall(
             updated_time=_call_now(),
         )
         db.add(call)
-        await send_user_be_followed_or_liked_notification(user, anchor, db, background=background)
+        await maybe_add_ai_reaction(db, background, user, anchor)
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
@@ -223,7 +222,10 @@ async def createCall(
             call_type=data.call_type,
         )
         db.add(call)
-        await send_user_be_followed_or_liked_notification(user, anchor, db)
+        if is_ai_anchor(anchor):
+            viewer, live_anchor = await lock_social_users(db, user.user_id, anchor.user_id)
+            if viewer is not None and live_anchor is not None:
+                await maybe_add_ai_reaction(db, background, viewer, live_anchor)
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
@@ -273,7 +275,7 @@ async def createCall(
             updated_time=_call_now(),
         )
         db.add(call)
-        await send_user_be_followed_or_liked_notification(user, anchor, db, background=background)
+        await maybe_add_ai_reaction(db, background, user, anchor)
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
@@ -428,7 +430,7 @@ async def startCall(
         _notify_assets_after_commit(background, wallet)
         if income:
             _notify_assets_after_commit(background, anchor)
-        await send_user_be_followed_or_liked_notification(wallet, anchor, db, background=background)
+        await maybe_add_ai_reaction(db, background, wallet, anchor)
         log_event(logger, logging.INFO, "call.playback_started", user_id=user.user_id, call_id=call.id)
         return _simulated_payment_state(billing, now)
 

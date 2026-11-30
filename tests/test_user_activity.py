@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from threading import Event
@@ -14,7 +15,7 @@ from starlette.websockets import WebSocketDisconnect
 
 
 @pytest.fixture
-def activity_api(tmp_path, monkeypatch):
+def activity_api(tmp_path, monkeypatch, request):
     monkeypatch.setenv("ENV_MODE", "develop")
     monkeypatch.setenv("DATABASE_URL", "sqlite://")
     monkeypatch.setenv("SECRET_KEY", "test-secret")
@@ -29,7 +30,7 @@ def activity_api(tmp_path, monkeypatch):
 
     path = tmp_path / "activity.sqlite"
     engine = create_async_engine(
-        f"sqlite+aiosqlite:///{path}", pool_size=1, max_overflow=0, pool_timeout=0.2,
+        f"sqlite+aiosqlite:///{path}", pool_size=getattr(request, "param", 1), max_overflow=0, pool_timeout=0.2,
     )
     sessions = async_sessionmaker(engine, autoflush=False)
     for module in (activity, database, chat):
@@ -70,7 +71,7 @@ def activity_api(tmp_path, monkeypatch):
     app = FastAPI(lifespan=lifespan)
     for router in (auth, calls, chat, social, tasks, users):
         app.include_router(router.router)
-    with TestClient(app) as client:
+    with TestClient(app, client=("2001:db8::42", 12345)) as client:
         yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
                               token=token, headers={"Authorization": f"Bearer {token(42)}"})
 
@@ -98,6 +99,153 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         data = response.json()["data"]
         assert data["total"] == len(expected)
         assert {user["user_id"] for user in data["items"]} == expected
+
+
+@pytest.mark.parametrize(("action", "verb", "event", "counter", "table", "column"), [
+    ("follow", "followed", "ws_event_user_be_followed", "fans_count", "app_user_follows", "follow_user_id"),
+    ("like", "liked", "ws_event_user_be_liked", "like_count", "app_user_likes", "like_user_id"),
+])
+def test_real_anchor_gets_system_notification_without_automatic_reciprocation(
+    activity_api, action, verb, event, counter, table, column,
+):
+    api = activity_api
+    api.query("UPDATE app_users SET is_real=1 WHERE user_id=43")
+    api.query("UPDATE app_users SET nickname='Alex' WHERE user_id=42")
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(43)}") as socket:
+        socket.send_json({"action": "ping"})
+        assert socket.receive_json()["event"] == "error"
+        args = {"headers": api.headers, "json": {"target_user_id": 43}}
+        response = api.client.post(f"/api/user/{action}", **args)
+        assert response.json()["code"] == 200
+        push = socket.receive_json()
+        assert push["event"] == "ws_event_send_chat_message"
+        assert push["data"]["user_id"] == 999999
+        assert push["data"]["type"] == "text"
+        assert push["data"]["content"] == f"Alex {verb} you."
+        assert socket.receive_json() == {"event": event, "data": {counter: 1}}
+
+        assert api.client.post(f"/api/user/{action}", **args).json()["code"] == 400
+        assert api.client.post(f"/api/user/un{action}", **args).json()["code"] == 200
+        assert socket.receive_json() == {"event": "ws_event_user_social_counts_changed", "data": {}}
+        socket.send_json({"action": "ping"})
+        assert socket.receive_json()["event"] == "error"  # No chat notification on repeat or removal.
+
+    assert api.query(f"SELECT user_id, {column} FROM {table}") == []
+    assert api.query("SELECT COUNT(*) FROM app_user_follows") == [(0,)]
+    assert api.query("SELECT COUNT(*) FROM app_user_likes") == [(0,)]
+    assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(999999, 43, 1)]
+
+
+@pytest.mark.parametrize("action", ["follow", "like"])
+@pytest.mark.parametrize("blocker, blocked_user", [(42, 43), (43, 42)])
+def test_blocked_pair_does_not_get_reaction_notifications(activity_api, action, blocker, blocked_user):
+    api = activity_api
+    api.query("UPDATE app_users SET is_real=1 WHERE user_id=43")
+    assert api.client.post("/api/user/block", headers={"Authorization": api.token(blocker)},
+                           json={"target_user_id": blocked_user}).json()["code"] == 200
+    args = {"headers": api.headers, "json": {"target_user_id": 43}}
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(43)}") as socket:
+        assert api.client.post(f"/api/user/{action}", **args).json()["code"] == 200
+        assert api.client.post(f"/api/user/un{action}", **args).json()["code"] == 200
+        socket.send_json({"action": "ping"})
+        assert socket.receive_json()["event"] == "error"
+    assert api.query("SELECT sender_id, receiver_id FROM chat_messages") == []
+
+    assert api.client.post("/api/user/unblock", headers={"Authorization": api.token(blocker)},
+                           json={"target_user_id": blocked_user}).json()["code"] == 200
+    assert api.client.post(f"/api/user/{action}", **args).json()["code"] == 200
+    assert api.query("SELECT sender_id, receiver_id FROM chat_messages") == [(999999, 43)]
+
+
+@pytest.mark.parametrize("chance", [0.25, 0.75])
+def test_blocked_ai_anchor_does_not_reciprocate(activity_api, monkeypatch, chance):
+    from app import social_notifications
+
+    api = activity_api
+    monkeypatch.setattr(social_notifications, "random", SimpleNamespace(random=lambda: chance))
+    args = {"headers": api.headers, "json": {"target_user_id": 43}}
+    assert api.client.post("/api/user/block", **args).json()["code"] == 200
+    assert api.client.post("/api/user/follow", **args).json()["code"] == 200
+    assert api.client.post("/api/user/like", **args).json()["code"] == 200
+    assert api.query("SELECT user_id, follow_user_id FROM app_user_follows") == [(42, 43)]
+    assert api.query("SELECT user_id, like_user_id FROM app_user_likes") == [(42, 43)]
+    assert api.query("SELECT sender_id, receiver_id FROM chat_messages") == []
+
+
+def test_real_anchor_manual_reactions_are_replayed_to_offline_user(activity_api):
+    api = activity_api
+    api.query("UPDATE app_users SET is_real=1, nickname='Robin' WHERE user_id=43")
+    api.query("INSERT INTO chat_messages (sender_id, receiver_id, is_delivered, content) "
+              "VALUES (999999, 42, 0, 'Old system message')")
+    for action in ("follow", "like"):
+        response = api.client.post(f"/api/user/{action}", headers={"Authorization": api.token(43)},
+                                   json={"target_user_id": 42})
+        assert response.json()["code"] == 200
+
+    assert api.query("SELECT user_id, follow_user_id FROM app_user_follows") == [(43, 42)]
+    assert api.query("SELECT user_id, like_user_id FROM app_user_likes") == [(43, 42)]
+    assert api.query("SELECT is_delivered FROM chat_messages ORDER BY id") == [(0,), (0,), (0,)]
+    for replay in (True, False):
+        with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as socket:
+            socket.send_json({"action": "ping"})
+            if replay:
+                for text in ("Robin followed you.", "Robin liked you."):
+                    push = socket.receive_json()
+                    assert push["event"] == "ws_event_send_chat_message"
+                    assert push["data"]["user_id"] == 999999
+                    assert push["data"]["content"] == text
+            assert socket.receive_json()["event"] == "error"
+    assert api.query("SELECT is_delivered FROM chat_messages ORDER BY id") == [(0,), (1,), (1,)]
+
+
+@pytest.mark.parametrize(("chance", "verb", "counter"), [
+    (0.25, "followed", "fans_count"),
+    (0.75, "liked", "like_count"),
+])
+def test_only_ai_anchor_automatically_reacts_and_notifies_once(activity_api, monkeypatch, chance, verb, counter):
+    from app import social_notifications
+
+    api = activity_api
+    monkeypatch.setattr(social_notifications, "random", SimpleNamespace(random=lambda: chance))
+    api.query("UPDATE app_users SET nickname='AI Host' WHERE user_id=43")
+    for action in ("follow", "like"):
+        assert api.client.post(f"/api/user/{action}", headers=api.headers,
+                               json={"target_user_id": 43}).json()["code"] == 200
+
+    assert api.query("SELECT user_id, follow_user_id FROM app_user_follows WHERE user_id=43") == (
+        [(43, 42)] if verb == "followed" else []
+    )
+    assert api.query("SELECT user_id, like_user_id FROM app_user_likes WHERE user_id=43") == (
+        [(43, 42)] if verb == "liked" else []
+    )
+    assert api.query(f"SELECT {counter} FROM app_users WHERE user_id=42") == [(1,)]
+    assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == [
+        (999999, 42, f"AI Host {verb} you."),
+    ]
+
+
+def test_social_notification_is_rolled_back_with_reaction(activity_api, monkeypatch):
+    from fastapi import HTTPException
+    from app.routers import social
+
+    api = activity_api
+    api.query("UPDATE app_users SET is_real=1 WHERE user_id=43")
+    notify = social.notify_social_interaction
+
+    async def fail_after_storing(*args):
+        await notify(*args)
+        raise HTTPException(409, "Test rollback")
+
+    monkeypatch.setattr(social, "notify_social_interaction", fail_after_storing)
+    with api.client.websocket_connect(f"/api/ws/connect?token={api.token(43)}") as socket:
+        socket.send_json({"action": "ping"})
+        assert socket.receive_json()["event"] == "error"
+        response = api.client.post("/api/user/follow", headers=api.headers, json={"target_user_id": 43})
+        assert response.status_code == 409
+        socket.send_json({"action": "ping"})
+        assert socket.receive_json()["event"] == "error"
+    assert api.query("SELECT COUNT(*) FROM chat_messages") == [(0,)]
+    assert api.query("SELECT COUNT(*) FROM app_user_follows") == [(0,)]
 
 
 def test_read_only_request_records_activity_with_one_connection(activity_api):
@@ -227,7 +375,6 @@ def test_new_guest_login_records_activity_with_one_connection(activity_api):
     response = api.client.post("/api/auth/loginGuest", headers={
         "device-id": "activity-test-device",
         "package-name": "com.example.activity",
-        "cf-connecting-ip": "2001:db8::42",
         "user-agent": "ChatStar,1.0",
     })
     assert response.status_code == 200
@@ -237,7 +384,346 @@ def test_new_guest_login_records_activity_with_one_connection(activity_api):
 
 def _login_headers(device_id):
     return {"device-id": device_id, "package-name": "com.example.activity",
-            "cf-connecting-ip": "2001:db8::42", "user-agent": "ChatStar,1.0"}
+            "user-agent": "ChatStar,1.0"}
+
+
+@pytest.fixture
+def verify_test_google_identity(monkeypatch):
+    from app.routers import auth
+    from app.security.google_identity import GoogleIdentity
+
+    def verify(token):
+        assert token == "fixture"
+        return GoogleIdentity("google-42", "Test", "", "test@example.com")
+
+    monkeypatch.setattr(auth, "verify_google_identity", verify)
+
+
+def test_guest_can_recover_same_account_after_setting_password(activity_api):
+    api = activity_api
+    headers = _login_headers("same-device")
+    registered = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert registered.status_code == 200
+    first_login = registered.json()["data"]
+    user_id = first_login["user"]["user_id"]
+    password = "test-password"
+    changed = api.client.post("/api/user/setPassword",
+                              headers=headers | {"Authorization": f"Bearer {first_login['accessToken']}"},
+                              json={"password": password})
+    assert changed.status_code == 200
+
+    recovered = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert recovered.status_code == 200
+    assert recovered.json()["data"]["user"]["user_id"] == user_id
+    assert recovered.json()["data"]["user"]["has_password"] is True
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(3,)]
+
+    other_device = api.client.post("/api/auth/loginGuest", headers=_login_headers("other-device"))
+    assert other_device.status_code == 200
+    assert other_device.json()["data"]["user"]["user_id"] != user_id
+    password_login = api.client.post("/api/auth/loginPassword", headers=headers,
+                                     json={"user_id": user_id, "password": password})
+    assert password_login.status_code == 200
+    assert password_login.json()["data"]["user"]["user_id"] == user_id
+
+
+@pytest.mark.parametrize("google_binding", ["google_id", "google_login_subject"])
+def test_guest_login_does_not_return_a_google_account(activity_api, google_binding):
+    api = activity_api
+    api.query(f"UPDATE app_users SET {google_binding}='google-sub', device_id='same-device' WHERE user_id = 42")
+
+    response = api.client.post("/api/auth/loginGuest", headers=_login_headers("same-device"))
+    assert response.status_code == 200
+    assert response.json()["data"]["user"]["user_id"] != 42
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id = 42") == [("fixture",)]
+
+
+def test_anchor_can_sign_in_with_device_id(activity_api):
+    api = activity_api
+    api.query("UPDATE app_users SET device_id='anchor-device' WHERE user_id=43")
+    response = api.client.post("/api/auth/loginGuest", headers=_login_headers("anchor-device"))
+    assert response.status_code == 200
+    profile = response.json()["data"]["user"]
+    assert profile["user_id"] == 43
+    assert profile["is_anchor"] is True
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+
+
+def test_anchor_can_sign_in_with_google_subject(activity_api, verify_test_google_identity):
+    api = activity_api
+    api.query("UPDATE app_users SET google_id='google-42' WHERE user_id=43")
+
+    for device in ("original-device", "replacement-device"):
+        response = api.client.post("/api/auth/loginGoogle", headers=_login_headers(device),
+                                   json={"access_token": "fixture"})
+        assert response.status_code == 200
+        profile = response.json()["data"]["user"]
+        assert profile["user_id"] == 43
+        assert profile["is_anchor"] is True
+
+    assert api.query("SELECT google_login_subject FROM app_users WHERE user_id=43") == [("google-42",)]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+
+
+def test_guest_login_reuses_oldest_device_account_and_preserves_data(activity_api):
+    api = activity_api
+    api.query("UPDATE app_users SET device_id='same-device'")
+    api.query("UPDATE app_users SET balance=250 WHERE user_id=42")
+
+    response = api.client.post("/api/auth/loginGuest", headers=_login_headers("same-device"))
+    assert response.status_code == 200
+    user = response.json()["data"]["user"]
+    assert user["user_id"] == 42
+    assert user["balance"] == 250
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id=43") == [("fixture",)]
+
+
+@pytest.mark.parametrize("device_id", [None, "", " "])
+def test_guest_login_requires_a_valid_device_header(activity_api, device_id):
+    api = activity_api
+    headers = _login_headers(device_id) if device_id is not None else {"package-name": "com.example.activity"}
+    response = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert response.status_code == 400
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+
+
+@pytest.mark.parametrize("method", ["Guest", "Google", "Password"])
+def test_login_device_id_length_limit(activity_api, verify_test_google_identity, method):
+    from app.security import get_hash
+
+    api = activity_api
+    body = {
+        "Guest": None,
+        "Google": {"access_token": "fixture"},
+        "Password": {"user_id": 42, "password": "correct-password"},
+    }[method]
+    if method == "Password":
+        api.query("UPDATE app_users SET password = ? WHERE user_id = 42", (get_hash("correct-password"),))
+
+    path = f"/api/auth/login{method}"
+    rejected = api.client.post(path, headers=_login_headers("a" * 65), json=body)
+    assert rejected.status_code == 400, rejected.text
+    assert rejected.json() == {"detail": "Invalid device_id header"}
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id = 42") == [("fixture",)]
+
+    accepted = api.client.post(path, headers=_login_headers("a" * 64), json=body)
+    assert accepted.status_code == 200, accepted.text
+
+
+@pytest.mark.parametrize("activity_api", [2], indirect=True)
+def test_concurrent_first_guest_logins_reuse_the_same_account(activity_api):
+    api = activity_api
+    headers = _login_headers("new-device")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(api.client.post, "/api/auth/loginGuest", headers=headers) for _ in range(2)]
+        responses = [request.result() for request in requests]
+    for response in responses:
+        assert response.status_code == 200, response.text
+    ids = {response.json()["data"]["user"]["user_id"] for response in responses}
+    assert len(ids) == 1
+    assert api.query("SELECT user_id FROM app_users WHERE device_id='new-device'") == [(ids.pop(),)]
+
+
+def test_ambiguous_legacy_google_identity_is_not_arbitrarily_bound(activity_api, verify_test_google_identity):
+    api = activity_api
+    api.query("UPDATE app_users SET google_id='google-42'")
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("google-device"),
+                               json={"access_token": "fixture"})
+    assert response.status_code == 409
+    assert api.query("SELECT google_login_subject, login_session_id FROM app_users") == [(None, "fixture")] * 2
+
+
+def test_first_google_registration_reuses_concurrent_winner(activity_api, verify_test_google_identity, monkeypatch):
+    from app.routers import auth
+
+    api = activity_api
+    create_user = auth._create_user
+
+    async def create_after_another_request_wins(*args, **kwargs):
+        # Model a competing commit between the first request's read and insert.
+        api.query("UPDATE app_users SET google_login_subject='google-42' WHERE user_id=42")
+        return await create_user(*args, **kwargs)
+
+    monkeypatch.setattr(auth, "_create_user", create_after_another_request_wins)
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("new-device"),
+                               json={"access_token": "fixture"})
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user"]["user_id"] == 42
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+    assert api.query("SELECT user_id FROM app_users WHERE google_login_subject='google-42'") == [(42,)]
+
+
+@pytest.mark.parametrize("body", [{}, {"id_token": "legacy-id-token"}, {"user_id": "google-42", "email": "test@example.com"}])
+def test_google_login_requires_access_token(activity_api, body):
+    api = activity_api
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("google-device"), json=body)
+    assert response.status_code == 401
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id=42") == [("fixture",)]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+
+
+def test_google_login_fails_closed_when_audience_not_configured(activity_api, monkeypatch):
+    monkeypatch.delenv("GOOGLE_OAUTH_CLIENT_IDS", raising=False)
+    api = activity_api
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("google-device"),
+                               json={"access_token": "header.payload.signature"})
+    assert response.status_code == 503
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id=42") == [("fixture",)]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+
+
+def test_google_login_rechecks_device_blacklist_after_verification(activity_api, monkeypatch):
+    from app.routers import auth
+    from app.security.google_identity import GoogleIdentity
+
+    api = activity_api
+    api.query("UPDATE app_users SET google_id = 'verified-subject' WHERE user_id = 42")
+
+    def verify(token):
+        api.query("INSERT INTO app_black_white_device (device_id, status, remarks) VALUES (?, 1, ?)",
+                  ("google-device", "Device blocked during verification"))
+        return GoogleIdentity("verified-subject", "Test", "", None)
+
+    monkeypatch.setattr(auth, "verify_google_identity", verify)
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("google-device"),
+                               json={"access_token": "fixture"})
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Device blocked during verification"}
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id=42") == [("fixture",)]
+
+
+@pytest.mark.parametrize("already_linked", [True, False])
+def test_google_login_uses_verified_subject_and_never_links_by_email(activity_api, monkeypatch, already_linked):
+    from app.routers import auth
+    from app.security.google_identity import GoogleIdentity
+
+    api = activity_api
+    api.query("UPDATE app_users SET google_id = ?, email = ? WHERE user_id = 42",
+              ("verified-subject" if already_linked else None, "verified@example.com"))
+    api.query("UPDATE app_users SET google_id = 'unused-subject' WHERE user_id = 43")
+    monkeypatch.setattr(auth, "verify_google_identity", lambda token: GoogleIdentity(
+        "verified-subject", "Verified Name", "https://example.com/avatar", "verified@example.com"))
+
+    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("google-device"),
+                               json={"access_token": "fixture", "user_id": "unused-subject",
+                                     "nickname": "Not Verified", "email": "other@example.com"})
+    assert response.status_code == 200, response.text
+    profile = response.json()["data"]["user"]
+    assert (profile["user_id"] == 42) is already_linked
+    assert api.query("SELECT google_login_subject FROM app_users WHERE user_id=?", (profile["user_id"],)) == [("verified-subject",)]
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id=43") == [("fixture",)]
+    if not already_linked:
+        assert profile["nickname"] == "Verified Name"
+        assert profile["email"] == "verified@example.com"
+        assert api.query("SELECT login_session_id FROM app_users WHERE user_id=42") == [("fixture",)]
+        assert api.query("SELECT google_id FROM app_users WHERE user_id = ?", (profile["user_id"],)) == [("verified-subject",)]
+
+
+@pytest.mark.parametrize("method", ["Guest", "Google", "Password"])
+@pytest.mark.parametrize("blocked", ["user", "device", "ip"])
+def test_blacklist_blocks_existing_logins_without_replacing_session(
+    activity_api, verify_test_google_identity, method, blocked,
+):
+    from app.security import get_hash
+
+    api = activity_api
+    if method == "Guest":
+        api.query("UPDATE app_users SET device_id = 'registered-device' WHERE user_id = 42")
+        api.query("DELETE FROM daily_user_activity")
+    else:
+        api.query("UPDATE app_users SET device_id = ?, google_id = ?, password = ? WHERE user_id = 42",
+                  ("registered-device", "google-42", get_hash("correct-password")))
+    device = "registered-device" if method == "Guest" else "current-device"
+    body = {
+        "Guest": None,
+        "Google": {"access_token": "fixture"},
+        "Password": {"user_id": 42, "password": "correct-password"},
+    }[method]
+    identifiers = [
+        ("user", "user_id", 42),
+        ("device", "device_id", device),
+        ("ip", "ip", "2001:db8::42"),
+    ]
+    for kind, column, value in identifiers:
+        insert = f"INSERT INTO app_black_white_{kind} ({column}, status, remarks) VALUES (?, ?, ?)"
+        api.query(insert, (value, 2, "白名单备注"))
+        if kind == blocked:
+            # An older white row for this same identifier cannot override black.
+            api.query(insert, (value, 1, "旧备注"))
+            api.query(insert, (value, 1, f"{kind} 已被限制登录"))
+
+    headers = _login_headers(device) | {
+        "X-Forwarded-For": "192.0.2.5", "CF-Connecting-IP": "192.0.2.6",
+        "X-Real-IP": "192.0.2.7", "Fly-Client-IP": "192.0.2.8",
+    }
+    response = api.client.post(f"/api/auth/login{method}", headers=headers, json=body)
+    assert response.status_code == 403
+    assert response.json() == {"detail": f"{blocked} 已被限制登录"}
+    assert api.query("SELECT login_session_id FROM app_users WHERE user_id = 42") == [("fixture",)]
+    assert api.rows() == []
+
+    api.query(f"UPDATE app_black_white_{blocked} SET status = 0 WHERE status = 1")
+    response = api.client.post(f"/api/auth/login{method}", headers=headers, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["accessToken"]
+    assert api.query("SELECT is_review FROM app_users WHERE user_id = 42") == [(1,)]
+
+
+@pytest.mark.parametrize("method", ["Guest", "Google"])
+@pytest.mark.parametrize("blocked", ["device", "ip"])
+def test_blacklist_prevents_registration(activity_api, method, blocked):
+    api = activity_api
+    if blocked == "device":
+        api.query("INSERT INTO app_black_white_device (device_id, status) VALUES ('unknown-device', 1)")
+    else:
+        api.query("INSERT INTO app_black_white_ip (ip, status) VALUES ('2001:0db8:0000:0000:0000:0000:0000:0042', 1)")
+    body = None if method == "Guest" else {"access_token": "fixture"}
+    response = api.client.post(f"/api/auth/login{method}", headers=_login_headers("unknown-device"), json=body)
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Login is not allowed"}
+    assert api.query("SELECT user_id FROM app_users ORDER BY user_id") == [(42,), (43,)]
+    assert api.query("SELECT * FROM app_black_white_user") == []
+    assert api.rows() == []
+
+
+@pytest.mark.parametrize("remarks", [None, "", " \t ", "设备已被限制登录"])
+def test_blacklisted_device_detail_takes_precedence_over_ip(activity_api, remarks):
+    api = activity_api
+    api.query("INSERT INTO app_black_white_device (device_id, status, remarks) VALUES ('blocked-device', 1, ?)",
+              (remarks,))
+    api.query("INSERT INTO app_black_white_ip (ip, status, remarks) VALUES ('2001:db8::42', 1, 'IP 已被限制登录')")
+
+    response = api.client.post("/api/auth/loginGuest", headers=_login_headers("blocked-device"))
+    assert response.status_code == 403
+    assert response.json() == {"detail": remarks if remarks and remarks.strip() else "Login is not allowed"}
+
+
+def test_blacklist_uses_verified_cloudflare_client_ip(activity_api, monkeypatch):
+    from ipaddress import ip_network
+
+    from app.security import client_ip
+
+    api = activity_api
+    monkeypatch.setattr(client_ip, "TRUST_FLY_PROXY", True)
+    monkeypatch.setattr(client_ip, "CLOUDFLARE_NETWORKS", (ip_network("198.51.100.0/24"),))
+    api.query("INSERT INTO app_black_white_ip (ip, status) VALUES ('192.0.2.42', 1)")
+    api.query("INSERT INTO app_black_white_ip (ip, status) VALUES ('2001:db8::42', 1)")
+    for fly_peer, cf_client, expected in [
+        ("198.51.100.2", "::ffff:192.0.2.42", 403),
+        ("2001:db8::42", "192.0.2.10", 403),
+        ("198.51.100.2", "", 400),
+        ("198.51.100.2", "192.0.2.10, 192.0.2.42", 400),
+        ("", "192.0.2.10", 400),
+        ("198.51.100.2", "2001:db8::5", 200),
+    ]:
+        response = api.client.post("/api/auth/loginGuest", headers=_login_headers("unknown-device") | {
+            "Fly-Client-IP": fly_peer, "CF-Connecting-IP": cf_client,
+            "X-Forwarded-For": "192.0.2.10",
+        })
+        assert response.status_code == expected, response.text
+    assert api.query("SELECT ip FROM app_users WHERE device_id = 'unknown-device'") == [("2001:db8::5",)]
 
 
 @pytest.mark.parametrize(("headers", "code", "name"), [
@@ -256,20 +742,22 @@ def test_guest_registration_resolves_profile_language_from_code(activity_api, he
 
 
 @pytest.mark.parametrize("method", ["Guest", "Google", "Password"])
-def test_latest_login_revokes_previous_http_and_websocket_session(activity_api, method):
+def test_latest_login_revokes_previous_http_and_websocket_session(activity_api, verify_test_google_identity, method):
     from app.security import get_hash
     from app.ws_manager import WS_SESSION_REPLACED, ws_manager
 
     api = activity_api
-    api.query("UPDATE app_users SET device_id = ?, google_id = ?, password = ? WHERE user_id = 42",
-              ("registered-device", "google-42", get_hash("correct-password")))
+    if method == "Guest":
+        api.query("UPDATE app_users SET device_id = 'registered-device' WHERE user_id = 42")
+    else:
+        api.query("UPDATE app_users SET device_id = ?, google_id = ?, password = ? WHERE user_id = 42",
+                  ("registered-device", "google-42", get_hash("correct-password")))
     body = {
         "Guest": None,
-        "Google": {"user_id": "google-42", "nickname": "Test", "avatar": "",
-                   "email": "test@example.com", "access_token": "fixture"},
+        "Google": {"access_token": "fixture"},
         "Password": {"user_id": 42, "password": "correct-password"},
     }[method]
-    # Guests only log into the original account using its registration device ID.
+    # Guest login uses the device ID from the request header.
     device = "registered-device" if method == "Guest" else "new-device"
     with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as old:
         old.send_json({"action": "ping"})
@@ -344,12 +832,9 @@ def test_pre_upgrade_token_requires_relogin(activity_api):
 
 
 @pytest.mark.parametrize("method", ["Guest", "Google"])
-def test_new_account_login_replaces_session_on_next_login(activity_api, method):
+def test_new_account_login_replaces_session_on_next_login(activity_api, verify_test_google_identity, method):
     api = activity_api
-    body = None if method == "Guest" else {
-        "user_id": "new-google-id", "nickname": "New", "avatar": "",
-        "email": "new@example.com", "access_token": "fixture",
-    }
+    body = None if method == "Guest" else {"access_token": "fixture"}
     responses = [api.client.post(f"/api/auth/login{method}",
                                  headers=_login_headers("new-device"), json=body) for _ in range(2)]
     for response in responses:
@@ -581,6 +1066,22 @@ def test_login_session_migration_preserves_accounts_and_active_session(activity_
         _upgrade_user_login_session(db)
         assert db.execute(text("SELECT user_id, login_session_id FROM app_users ORDER BY user_id")).all() == [
             (42, None), (43, "active"),
+        ]
+
+
+def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity_api):
+    from sqlalchemy import create_engine, text
+
+    from app.database import _upgrade_chat_message_replay
+
+    with create_engine("sqlite://").begin() as db:
+        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, content TEXT)"))
+        db.execute(text("INSERT INTO chat_messages VALUES (1, 'legacy')"))
+        _upgrade_chat_message_replay(db)
+        db.execute(text("INSERT INTO chat_messages VALUES (2, 'new notification', TRUE)"))
+        _upgrade_chat_message_replay(db)
+        assert db.execute(text("SELECT content, replay_on_reconnect FROM chat_messages ORDER BY id")).all() == [
+            ("legacy", 0), ("new notification", 1),
         ]
 
 

@@ -69,13 +69,11 @@ class GuestLoginIPLocationTests(unittest.TestCase):
             ("192.0.2.10", "192.0.2.10", "United States"),
             ("::ffff:192.0.2.10", "::ffff:192.0.2.10", "United States"),
             ("2001:db8::42", "2001:db8::42", ""),
-            ("invalid-ip", "", ""),
         )
         for (ip, expected_ip, expected_country), app_in_review in product(addresses, (False, True)):
             with self.subTest(ip=ip, app_in_review=app_in_review):
                 db = Mock(spec=AsyncSession)
-                existing_user = Mock()
-                existing_user.scalars.return_value.first.return_value = None
+                db.scalar = AsyncMock(return_value=None)
                 app_package = Mock()
                 app_package.scalar_one_or_none.return_value = object()
                 review_list = Mock()
@@ -85,7 +83,7 @@ class GuestLoginIPLocationTests(unittest.TestCase):
                 counts = Mock()
                 counts.one.return_value = SimpleNamespace(follow_count=0, fans_count=0, like_count=0)
                 db.execute.side_effect = [
-                    existing_user, app_package, review_list, review_list, review_list, app_review, counts,
+                    app_package, review_list, review_list, review_list, app_review, counts,
                 ]
 
                 app = FastAPI()
@@ -94,12 +92,11 @@ class GuestLoginIPLocationTests(unittest.TestCase):
                 with (
                     patch.object(ip_location.q, "lookup", return_value=("美国–加利福尼亚州", "ISP")),
                     patch("app.activity.record_user_activity", new_callable=AsyncMock),
-                    TestClient(app) as client,
+                    TestClient(app, client=(ip, 12345)) as client,
                 ):
                     response = client.post("/api/auth/loginGuest", headers={
                         "device-id": "guest-test-device",
                         "package-name": "com.example.app",
-                        "cf-connecting-ip": ip,
                         "user-agent": "ChatStar,1.0",
                     })
 

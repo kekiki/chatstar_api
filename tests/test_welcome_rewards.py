@@ -56,7 +56,7 @@ def reward_api(tmp_path, monkeypatch):
         return query("""SELECT balance, call_card_num, match_card_num, chat_card_num, is_reward_received
                         FROM app_users WHERE user_id = ?""", (user_id,))
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("2001:db8::42", 12345)) as client:
         def insert_users(*users):
             async def insert():
                 async with sessions.begin() as db:
@@ -68,7 +68,6 @@ def reward_api(tmp_path, monkeypatch):
             response = client.post("/api/auth/loginGuest", headers={
                 "device-id": device_id,
                 "package-name": "com.example.welcome",
-                "cf-connecting-ip": "2001:db8::42",
                 "user-agent": "ChatStar,1.0",
             })
             assert response.status_code == 200, response.text
