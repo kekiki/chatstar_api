@@ -335,7 +335,8 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
     await db.rollback()
     try:
         identity = await asyncio.to_thread(verify_google_identity, data.access_token)
-    except GoogleIdentityInvalid:
+    except GoogleIdentityInvalid as exc:
+        log_event(logger, logging.WARNING, "auth.google_credential_rejected", reason=exc.reason)
         raise HTTPException(401, "Invalid Google sign-in credential") from None
     except GoogleIdentityUnavailable:
         log_event(logger, logging.WARNING, "auth.google_verification_unavailable")
