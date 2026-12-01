@@ -46,11 +46,18 @@ async def participants_with_retry(config, room: str) -> dict:
     raise RuntimeError('LiveKit participant retry exhausted')
 
 
+def can_subscribe(participant: dict) -> bool:
+    permission = participant.get('permission') or {}
+    # LiveKit's Twirp response can use proto field names.
+    return permission.get('canSubscribe', permission.get('can_subscribe')) is True
+
+
 @dataclass(frozen=True)
 class LiveKitConfig:
     url: str
     api_key: str
     secret: str = field(repr=False)
+    client: httpx.AsyncClient = field(repr=False, compare=False)
 
     def _token(self, video: dict, user_id: int | None = None) -> str:
         now = int(time.time())
@@ -73,12 +80,11 @@ class LiveKitConfig:
                           parsed.path.rstrip('/') + '/twirp/livekit.RoomService/' + method, '', ''))
         grant = {'roomCreate': True} if method == 'DeleteRoom' else {'roomAdmin': True, 'room': room}
         headers = {'Authorization': 'Bearer ' + self._token(grant)}
-        async with httpx.AsyncClient(timeout=4) as client:
-            response = await client.post(url, headers=headers, json={'room': room, **data})
-            if response.status_code == 404:
-                return None
-            response.raise_for_status()
-            return response.json()
+        response = await self.client.post(url, headers=headers, json={'room': room, **data})
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
 
     async def participants(self, room: str) -> dict:
         response = await self._room_request('ListParticipants', room)
@@ -92,6 +98,8 @@ class LiveKitConfig:
         })
         if response is None:
             raise RuntimeError('LiveKit participant left before media opened')
+        if not can_subscribe(response):
+            raise RuntimeError('LiveKit did not grant media subscription')
         track_sids = [track['sid'] for track in peer.get('tracks', [])]
         if track_sids and await self._room_request('UpdateSubscriptions', room, identity=str(user),
                                                   trackSids=track_sids, subscribe=True) is None:
@@ -308,11 +316,6 @@ class RealtimeCalls:
                 for sources in (('CAMERA', 1), ('MICROPHONE', 2))
             )
 
-        def can_subscribe(participant):
-            permission = participant.get('permission') or {}
-            # LiveKit's Twirp response can use proto field names.
-            return permission.get('canSubscribe', permission.get('can_subscribe')) is True
-
         async def publish_payment(payment):
             call.payment_ack.clear()
             call.payment = payment
@@ -320,7 +323,18 @@ class RealtimeCalls:
             async with asyncio.timeout(PAYMENT_ACK_SECONDS):
                 await call.payment_ack.wait()
 
+        clock = asyncio.get_running_loop().time
+        started = phase_started = clock()
         phase = 'publish_tracks'
+
+        def advance(next_phase):
+            nonlocal phase, phase_started
+            current = clock()
+            log_event(logger, logging.INFO, 'realtime_call.setup_phase', call_id=call.id,
+                      operation=phase, duration_ms=round((current - phase_started) * 1000, 2),
+                      elapsed_ms=round((current - started) * 1000, 2))
+            phase, phase_started = next_phase, current
+
         try:
             async with asyncio.timeout(MEDIA_READY_SECONDS):
                 while call.state == 'accepted':
@@ -332,25 +346,25 @@ class RealtimeCalls:
                     return
                 if call.state != 'accepted':
                     return
-                phase = 'enable_subscriptions'
+                advance('enable_subscriptions')
                 results = await asyncio.gather(
                     config.open_media(call.room, call.caller, pair[1]),
                     config.open_media(call.room, call.callee, pair[0]),
                     return_exceptions=True,
                 )
-                peers = await connected_during_setup()
                 if call.state != 'accepted':
                     return
-                if (peers is None or any(isinstance(r, BaseException) for r in results)
-                        or not all(map(can_subscribe, peers))):
+                if any(isinstance(result, BaseException) for result in results):
                     self.finish(call, 'media_failed', config, reason=phase)
                     return
-            phase = 'confirm_media'
+            # The authoritative permissions/track recheck happens after both
+            # clients confirm receipt and before the meter can debit anything.
+            advance('confirm_media')
             call.verifying_media = True
             self._publish(call)
             async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
                 await call.media_confirmed.wait()
-            phase = 'verify_participants'
+            advance('verify_participants')
             confirmed = await connected(retry=True)
             if call.state != 'accepted':
                 return
@@ -361,15 +375,16 @@ class RealtimeCalls:
                 self.finish(call, 'media_failed', config, reason=phase)
                 return
             # Both authenticated clients must receive media before the first debit.
-            phase = 'first_debit'
+            advance('first_debit')
             payment = await self.meter.open(call.id)
             if call.state != 'accepted':
                 return
             if payment is None:
                 self.finish(call, 'payer_balance_insufficient', config, reason=phase)
                 return
-            phase = 'payment_acknowledgement'
+            advance('payment_acknowledgement')
             await publish_payment(payment)
+            advance('renewal')
 
             while call.state == 'accepted':
                 phase = 'renewal'

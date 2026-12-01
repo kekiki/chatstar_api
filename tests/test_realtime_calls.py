@@ -40,6 +40,7 @@ def signaling(monkeypatch):
                                balance=1000, call_card_num=0, match_card_num=0, is_anchor=False)
 
     app = FastAPI()
+    app.state.livekit_http = AsyncMock(spec=httpx.AsyncClient)
     app.include_router(routes.router)
     app.dependency_overrides[routes.current_user_readonly] = test_user
     app.dependency_overrides[routes.get_db_readonly] = lambda: db
@@ -48,6 +49,31 @@ def signaling(monkeypatch):
 
 def headers(user, device=None):
     return {'x-test-user': str(user), 'X-ChatStar-Call-Client': (device or uuid4()).hex}
+
+
+@pytest.mark.parametrize('permission', [{'canSubscribe': True}, {'can_subscribe': True}, {'canSubscribe': False}])
+def test_open_media_checks_subscription_grant_in_update_response(signaling, permission):
+    from app.realtime_calls import LiveKitConfig
+
+    methods = []
+
+    def respond(request):
+        method = request.url.path.rsplit('/', 1)[-1]
+        methods.append(method)
+        return httpx.Response(200, json={'permission': permission} if method == 'UpdateParticipant' else {})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = LiveKitConfig('wss://livekit.example.test', 'key', 'secret', client)
+            if True in permission.values():
+                await config.open_media('room', 1, {'tracks': [{'sid': 'track'}]})
+                assert methods == ['UpdateParticipant', 'UpdateSubscriptions']
+            else:
+                with pytest.raises(RuntimeError, match='did not grant'):
+                    await config.open_media('room', 1, {'tracks': [{'sid': 'track'}]})
+                assert methods == ['UpdateParticipant']
+
+    asyncio.run(scenario())
 
 
 def test_update_counts_validated_actions_without_changing_responses(signaling, monkeypatch):
@@ -189,7 +215,7 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
 
 
 def test_decline_cancel_timeout_and_unavailable(signaling, caplog):
-    from app.routers.realtime_calls import config
+    from app.routers.realtime_calls import load_config
 
     app, store, delivered, cleanup, db = signaling
     async def scenario():
@@ -207,7 +233,7 @@ def test_decline_cancel_timeout_and_unavailable(signaling, caplog):
 
             # Run the same callback that the ring timer invokes without sleeping.
             call_id = (await invite())['call_id']
-            store._expire(store.calls[call_id], config())
+            store._expire(store.calls[call_id], load_config(app.state.livekit_http))
             result = await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'status', 'billing_version': 3})
             assert result.json()['data']['state'] == 'timeout'
 
@@ -253,12 +279,12 @@ def test_unavailable_invite_diagnostics_do_not_change_public_response(signaling,
 
 
 def test_heartbeat_from_one_client_does_not_keep_other_client_alive(signaling):
-    from app.routers.realtime_calls import config
+    from app.routers.realtime_calls import load_config
 
-    _, store, _, cleanup, _ = signaling
+    app, store, _, cleanup, _ = signaling
 
     async def scenario():
-        settings = config()
+        settings = load_config(app.state.livekit_http)
         caller, callee = uuid4().hex, uuid4().hex
         invitation = await store.create(1, 2, 'Caller', '', caller, settings, payer_id=1)
         call = store.calls[invitation['call_id']]

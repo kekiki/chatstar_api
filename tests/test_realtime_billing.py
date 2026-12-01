@@ -312,6 +312,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
 
 @pytest.mark.parametrize('outcome', [
     'never_connected', 'room_service_timeout', 'grant_failed', 'one_receiver', 'no_ack', 'connected',
+    'permission_revoked',
 ])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
@@ -370,15 +371,18 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
             store.accept(call, 2, 'b', config)
             assert not store.snapshot(call, 1, 'a')['media_open']
             async with asyncio.timeout(3):
-                if outcome in ('one_receiver', 'no_ack', 'connected'):
+                if outcome in ('one_receiver', 'no_ack', 'connected', 'permission_revoked'):
                     while not call.verifying_media:
                         await asyncio.sleep(.001)
                     assert store.snapshot(call, 1, 'a')['media_verifying']
+                    assert config.participants.await_count == (2 if outcome == 'connected' else 1)
                     store.confirm_media(call, 1, 'a')
                     store.confirm_media(call, 2, 'wrong_device')
                     assert call.media_receivers == {1}
                     async with factory() as db:
                         assert await db.scalar(select(Transaction)) is None
+                    if outcome == 'permission_revoked':
+                        pair['2']['permission']['canSubscribe'] = False
                     if outcome != 'one_receiver':
                         store.confirm_media(call, 2, 'b')
                 if outcome == 'connected':
@@ -390,6 +394,9 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                     assert not await store.acknowledge_payment(call, 1, 'wrong_device', 1)
                     assert await store.acknowledge_payment(call, 1, 'a', 1)
                     assert await store.acknowledge_payment(call, 1, 'a', 1)
+                    # Wait for the billing task to observe the ack and enter the paid loop.
+                    while config.participants.await_count < 5:
+                        await asyncio.sleep(.001)
                     store.end(call, 1, 'a', config)
                 else:
                     assert call.billing_task is not None
@@ -401,7 +408,8 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 assert (await db.scalar(select(User).where(User.user_id == 1))).call_card_num == int(outcome != 'connected')
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
                 amounts = {'never_connected': [], 'room_service_timeout': [], 'grant_failed': [],
-                           'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600]}
+                           'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600],
+                           'permission_revoked': []}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == (outcome == 'connected')
             config.delete_room.assert_awaited_once_with(call.room)
@@ -415,12 +423,22 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
         'room_service_timeout': ('publish_tracks_timeout', 0),
         'grant_failed': ('enable_subscriptions', 0),
         'one_receiver': ('confirm_media_timeout', 1),
+        'permission_revoked': ('verify_participants', 2),
         'no_ack': ('payment_acknowledgement_timeout', 2),
         'connected': ('caller_ended', 2),
     }
     finished, = [record.event_fields for record in caplog.records
                  if record.getMessage() == 'realtime_call.finished']
     assert (finished['reason'], finished['media_receivers']) == expected[outcome]
+    if outcome == 'connected':
+        timings = [record.event_fields for record in caplog.records
+                   if record.getMessage() == 'realtime_call.setup_phase']
+        assert [item['operation'] for item in timings] == [
+            'publish_tracks', 'enable_subscriptions', 'confirm_media', 'verify_participants',
+            'first_debit', 'payment_acknowledgement',
+        ]
+        elapsed = [item['elapsed_ms'] for item in timings]
+        assert elapsed == sorted(elapsed)
 
 
 @pytest.mark.parametrize('phase', ['first', 'renewal'])

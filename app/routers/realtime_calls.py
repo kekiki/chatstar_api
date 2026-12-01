@@ -6,7 +6,8 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +29,7 @@ Device = Annotated[UUID, Header(alias='X-ChatStar-Call-Client')]
 CurrentUser = Annotated[User, Depends(current_user_readonly)]
 
 
-def config() -> LiveKitConfig:
+def load_config(client: httpx.AsyncClient) -> LiveKitConfig:
     url = os.getenv('LIVEKIT_URL', '').strip()
     key = os.getenv('LIVEKIT_API_KEY', '').strip()
     secret = os.getenv('LIVEKIT_API_SECRET', '').strip()
@@ -36,7 +37,11 @@ def config() -> LiveKitConfig:
     if (parsed.scheme != 'wss' or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment or not key or not secret):
         raise HTTPException(503, 'Real-time calls not configured')
-    return LiveKitConfig(url, key, secret)
+    return LiveKitConfig(url, key, secret, client)
+
+
+def config(request: Request) -> LiveKitConfig:
+    return load_config(request.app.state.livekit_http)
 
 
 Settings = Annotated[LiveKitConfig, Depends(config)]

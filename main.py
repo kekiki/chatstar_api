@@ -7,6 +7,7 @@ import logging
 from contextlib import asynccontextmanager
 from time import perf_counter
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,27 +37,27 @@ async def lifespan(app: FastAPI):
         log_event(logger, logging.ERROR, "app.startup_failed", reason="database_init", exc_info=True)
         raise
     log_event(logger, logging.INFO, "app.ready", duration_ms=round((perf_counter() - start) * 1000, 2))
-    recovery = None
-    try:
-        settings = realtime_calls.config()
-    except HTTPException:
-        pass
-    else:
-        recovery = asyncio.create_task(realtime_calls.sessions.maintain(settings))
     from app.presence_subscriptions import presence_subscriptions
-    presence_monitor = asyncio.create_task(presence_subscriptions.monitor())
-    socket_monitor = asyncio.create_task(ws_manager.monitor_sessions())
-    runtime_monitor = asyncio.create_task(monitor_runtime())
-    try:
-        yield
-    finally:
-        tasks = [socket_monitor, presence_monitor, runtime_monitor]
-        if recovery is not None:
-            tasks.append(recovery)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        log_event(logger, logging.INFO, "app.stopped")
+
+    limits = httpx.Limits(max_connections=20, max_keepalive_connections=8, keepalive_expiry=30)
+    async with httpx.AsyncClient(timeout=4, limits=limits) as client:
+        app.state.livekit_http = client
+        tasks = [asyncio.create_task(monitor()) for monitor in (
+            ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime,
+        )]
+        try:
+            try:
+                settings = realtime_calls.load_config(client)
+            except HTTPException:
+                pass
+            else:
+                tasks.append(asyncio.create_task(realtime_calls.sessions.maintain(settings)))
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            log_event(logger, logging.INFO, "app.stopped")
 
 api = FastAPI(
     title="ChatStar API",
