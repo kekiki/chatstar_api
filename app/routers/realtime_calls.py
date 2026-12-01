@@ -17,6 +17,7 @@ from app.logging_config import log_event
 from app.models import User
 from app.models.user_block import UserBlock
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, RealtimeCalls
+from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
 from app.security import current_user_readonly
 from app.ws_manager import ws_manager
 
@@ -48,7 +49,7 @@ class Invite(BaseModel):
 
 
 class Update(BaseModel):
-    action: Literal['status', 'accept', 'end', 'join', 'mediaReady', 'paymentApplied']
+    action: RealtimeCallAction
     billing_period: int | None = Field(default=None, ge=1)
     billing_version: int | None = None
 
@@ -124,6 +125,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
 async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
                  settings: Settings, response: Response,
                  db: AsyncSession = Depends(get_db_readonly, scope='function')):
+    count_realtime_call_action(data.action)
     response.headers['Cache-Control'] = 'no-store'
     if data.billing_version != BILLING_VERSION:
         return ok({'state': 'unavailable'})

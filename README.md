@@ -80,9 +80,14 @@ fly logs -a chatstar-api --no-tail --json | python -m scripts.filter_logs --orde
 
 # 排查验单接口，也可改用 --request-id <响应头中的ID> 查同一次请求
 fly logs -a chatstar-api --no-tail --json | python -m scripts.filter_logs --route /api/order/verify
+
+# 对照进程内存与实时通话请求量
+fly logs -a chatstar-api --json | python -m scripts.filter_logs --event app.runtime_sample --timezone Asia/Shanghai
 ```
 
 `--event` 匹配事件名或事件前缀。常用事件：`http.validation_failed`（请求校验失败）、`order.verify.result`（验单结果）、`rtdn.voided_received`（收到作废通知）、`refund.processed`（退款回收已提交）、`refund.skipped`（跳过及原因）。单个业务事件未必包含路由、订单号或请求 ID：这些筛选条件只匹配有该字段的日志，可以先按订单号找到请求 ID，再用请求 ID 查看完整链路。
+
+`app.runtime_sample` 在启动时和之后约每 30 秒输出一条。`rss_bytes` 和 `peak_rss_bytes` 是 Linux 上单个进程当前和历史峰值的驻留内存，不是整个 Fly 虚拟机的内存用量。`rtc_*_count` 是 `window_seconds` 所示窗口内进入实时通话更新处理器的请求数，按 `action` 分组，不代表请求成功，也不记录用户 ID、通话 ID 或请求正文。进程被强制终止时，最后一个未输出的计数窗口可能丢失。
 
 ## 日活统计
 

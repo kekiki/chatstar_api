@@ -25,8 +25,10 @@ EVENT_FIELDS = frozenset({
     "accepted", "amount", "asset_type", "call_id", "call_type", "close_code", "diamonds_granted", "diamonds_revoked",
     "duration_ms", "environment", "error_count", "error_type", "error_types", "gift_id", "google_order_id",
     "google_status", "login_method", "media_receivers", "method", "missing_fields", "notification_type", "operation", "order_no",
-    "order_status", "outcome", "package_name", "product_id", "provider_status", "purchase_state", "reason",
-    "refund_type", "refunded", "route", "sku", "status", "transaction_type", "user_id", "voided_checked",
+    "order_status", "outcome", "package_name", "peak_rss_bytes", "pid", "product_id", "provider_status", "purchase_state", "reason",
+    "refund_type", "refunded", "route", "rss_bytes", "rtc_accept_count", "rtc_end_count", "rtc_join_count",
+    "rtc_media_ready_count", "rtc_payment_applied_count", "rtc_status_count", "sku", "status", "transaction_type", "user_id",
+    "voided_checked", "window_seconds",
 })
 LEVELS = {name: getattr(logging, name) for name in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")}
 _HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"})

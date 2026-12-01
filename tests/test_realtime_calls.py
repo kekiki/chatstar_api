@@ -50,6 +50,31 @@ def headers(user, device=None):
     return {'x-test-user': str(user), 'X-ChatStar-Call-Client': (device or uuid4()).hex}
 
 
+def test_update_counts_validated_actions_without_changing_responses(signaling, monkeypatch):
+    from app import runtime_observability as runtime
+    from app.realtime_calls import BILLING_VERSION
+
+    app, _, _, _, _ = signaling
+    counts = {'status': 0, 'join': 0}
+    monkeypatch.setattr(runtime, '_action_counts', counts)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            path = f'/api/call/realtime/{uuid4()}'
+            valid = {'action': 'status', 'billing_version': BILLING_VERSION}
+            missing_call = await client.post(path, headers=headers(1), json=valid)
+            assert missing_call.status_code == 404
+            unsupported = await client.post(path, headers=headers(1), json={'action': 'join'})
+            assert unsupported.json()['data'] == {'state': 'unavailable'}
+            invalid = await client.post(path, headers=headers(1), json=valid | {'action': 'invalid'})
+            assert invalid.status_code == 422
+            unauthorized = await client.post(path, headers={'X-ChatStar-Call-Client': uuid4().hex}, json=valid)
+            assert unauthorized.status_code == 401
+
+    asyncio.run(run())
+    assert counts == {'status': 1, 'join': 1}
+
+
 def test_direct_invite_does_not_ring_peer_in_do_not_disturb(signaling):
     from time import time
 
