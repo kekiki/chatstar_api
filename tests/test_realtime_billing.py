@@ -429,6 +429,10 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                     callee_receipt = service.MediaReceipt('participant-2', 'participant-1', 'video-1', 'audio-1')
                     store.confirm_media(call, 1, 'a', caller_receipt)
                     store.confirm_media(call, 2, 'wrong_device', callee_receipt)
+                    if outcome == 'direct_receipts':
+                        async with asyncio.timeout(1):
+                            while config.participants.await_count == 0:
+                                await asyncio.sleep(.001)
                     assert call.media_receivers == {1}
                     async with factory() as db:
                         assert await db.scalar(select(Transaction)) is None

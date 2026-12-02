@@ -26,8 +26,8 @@ MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
 MEDIA_REPAIR_DELAY_SECONDS = 3
 MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS = 2
-MEDIA_ACCEPT_TO_CONFIRM_SECONDS = 26
-MEDIA_DIRECT_REPAIR_DELAYS = (4, 4)
+MEDIA_ACCEPT_TO_CONFIRM_SECONDS = 18
+MEDIA_DIRECT_REPAIR_DELAYS = (1, 3)
 MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
 PARTICIPANT_RETRY_DELAYS = (0.25, 0.75)
@@ -185,6 +185,7 @@ class RealtimeCall:
     media_receipts: dict[int, MediaReceipt] = field(default_factory=dict, repr=False)
     media_receivers: set[int] = field(default_factory=set)
     media_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    media_receipt_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended_at: dt.datetime | None = None
     payment: MeterUpdate | None = None
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -300,6 +301,7 @@ class RealtimeCalls:
                 return
             call.media_receipts[user] = receipt
         call.media_receivers.add(user)
+        call.media_receipt_changed.set()
         if call.media_receivers == {call.caller, call.callee}:
             call.media_confirmed.set()
 
@@ -522,6 +524,34 @@ class RealtimeCalls:
                     return False
             return True
 
+        async def verify_direct_participants():
+            # Start the slow RoomService read as soon as the first device has
+            # received media, so it can overlap the other device's startup.
+            while call.state == 'accepted':
+                if not call.media_receivers:
+                    call.media_receipt_changed.clear()
+                    try:
+                        await asyncio.wait_for(call.media_receipt_changed.wait(), timeout=0.5)
+                    except TimeoutError:
+                        continue
+                    continue
+                try:
+                    participants = await participants_with_retry(config, call.room)
+                except (httpx.HTTPError, RuntimeError, TimeoutError):
+                    if call.media_confirmed.is_set():
+                        raise
+                    await asyncio.sleep(0.25)
+                    continue
+                pair = [participants.get(identity_for(user, participants)) for user in users]
+                if call.media_confirmed.is_set():
+                    return pair if all(pair) else None
+                call.media_receipt_changed.clear()
+                try:
+                    await asyncio.wait_for(call.media_receipt_changed.wait(), timeout=0.5)
+                except TimeoutError:
+                    pass
+            return None
+
         clock = asyncio.get_running_loop().time
         started = phase_started = clock()
         phase = 'confirm_media' if call.subscribe_on_accept else 'publish_tracks'
@@ -535,16 +565,20 @@ class RealtimeCalls:
             phase, phase_started = next_phase, current
 
         try:
+            direct_verification = None
             if call.subscribe_on_accept:
                 # On capable devices, receive media directly after accept. RoomService
                 # tracking/permission mutations are not on the media startup path.
                 repair = asyncio.create_task(repair_direct_subscriptions())
+                direct_verification = asyncio.create_task(verify_direct_participants())
                 try:
                     async with asyncio.timeout(MEDIA_ACCEPT_TO_CONFIRM_SECONDS):
                         await call.media_confirmed.wait()
+                        confirmed = await direct_verification
                 finally:
                     repair.cancel()
-                    await asyncio.gather(repair, return_exceptions=True)
+                    direct_verification.cancel()
+                    await asyncio.gather(repair, direct_verification, return_exceptions=True)
             else:
                 async with asyncio.timeout(MEDIA_READY_SECONDS):
                     pair = await wait_for_tracks()
@@ -568,7 +602,8 @@ class RealtimeCalls:
                 async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
                     await confirm_with_subscription_repair(pair)
             advance('verify_participants')
-            confirmed = await connected(retry=True)
+            if not call.subscribe_on_accept:
+                confirmed = await connected(retry=True)
             if call.state != 'accepted':
                 return
             if (confirmed is None
