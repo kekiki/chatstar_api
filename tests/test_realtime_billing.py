@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -242,7 +243,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
             if rejoined.is_set():
                 restored.set()
 
-        config = SimpleNamespace(participants=AsyncMock(return_value=peers),
+        config = SimpleNamespace(permission_first=False, participants=AsyncMock(return_value=peers),
                                  open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock())
         deadline = clock.now + timedelta(seconds=60)
         meter = SimpleNamespace(reserve=AsyncMock(), finish=AsyncMock(), room_closed=AsyncMock(),
@@ -311,8 +312,11 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
 
 
 @pytest.mark.parametrize('outcome', [
-    'never_connected', 'room_service_timeout', 'grant_failed', 'one_receiver', 'no_ack', 'connected',
-    'permission_revoked',
+    'never_connected', 'room_service_timeout', 'callee_ended_during_setup', 'grant_failed',
+    'one_receiver', 'no_ack', 'connected',
+    'permission_revoked', 'subscription_retry_and_repair', 'auto_subscribed', 'explicit_fallback',
+    'direct_receipts', 'direct_repair', 'stale_direct_receipt', 'replaced_direct_participant',
+    'direct_one_receiver', 'replaced_legacy_track', 'direct_retry_identity',
 ])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
@@ -326,21 +330,46 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
         monkeypatch.setattr(service, 'MEDIA_CONFIRM_SECONDS', 0.1)
     if outcome == 'no_ack':
         monkeypatch.setattr(service, 'PAYMENT_ACK_SECONDS', 0.1)
+    if outcome == 'subscription_retry_and_repair':
+        monkeypatch.setattr(service, 'MEDIA_REPAIR_DELAY_SECONDS', 0.1)
+    if outcome == 'explicit_fallback':
+        monkeypatch.setattr(service, 'MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS', 0.1)
     monkeypatch.setattr(service, 'MEDIA_SETUP_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(service, 'MEDIA_DIRECT_REPAIR_DELAYS', (0.1,))
+    if outcome == 'direct_one_receiver':
+        monkeypatch.setattr(service, 'MEDIA_ACCEPT_TO_CONFIRM_SECONDS', 0.2)
 
     async def run():
         engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "rtc.sqlite"}')
         factory = async_sessionmaker(engine)
         meter = RealtimeMeter(factory)
         store = service.RealtimeCalls(AsyncMock(return_value=1), meter)
-        pair = {str(user): {'permission': {}, 'tracks': [
+        direct = outcome.startswith('direct_') or outcome in ('stale_direct_receipt', 'replaced_direct_participant')
+        pair = {str(user): {'sid': f'participant-{user}', 'identity': str(user),
+                           'permission': {'canSubscribe': direct}, 'tracks': [
             {'source': 'CAMERA', 'sid': f'video-{user}'},
             {'source': 'MICROPHONE', 'sid': f'audio-{user}'},
         ]} for user in (1, 2)}
 
+        if outcome == 'direct_retry_identity':
+            # Attempt one arrived late, after the new identity has published.
+            loser = {'identity': '2', 'sid': 'abandoned', 'permission': {'canSubscribe': True}, 'tracks': []}
+            pair['2-retry'] = pair['2'] | {'identity': '2-retry'}
+            pair['2'] = loser
+
+        grants = {1: 0, 2: 0}
+        repaired = asyncio.Event()
+        sampled_missing_camera = asyncio.Event()
+
         async def grant(_room, user, _peer):
+            grants[user] += 1
             if outcome == 'grant_failed' and user == 2:
                 raise RuntimeError('participant left')
+            if outcome == 'subscription_retry_and_repair' and user == 2:
+                if grants[user] == 1:
+                    raise httpx.ReadTimeout('transient RoomService issue')
+                if grants[user] == 3:
+                    repaired.set()
             pair[str(user)]['permission']['canSubscribe'] = True
 
         times_called = 0
@@ -352,40 +381,76 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 return {'1': pair['1']}
             if outcome == 'room_service_timeout':
                 raise httpx.ReadTimeout('RoomService unavailable throughout setup')
+            if outcome == 'callee_ended_during_setup':
+                sampled_missing_camera.set()
+                return {**pair, '2': {'tracks': [{'source': 2}]}}
             if outcome == 'connected' and times_called in (1, 3, 5):
                 raise httpx.ReadTimeout('Transient RoomService timeout')
             return pair
 
+        async def grant_only(room, user):
+            await grant(room, user, None)
+
+        async def subscribe(_room, _user, _peer):
+            repaired.set()
+            # Media receipt can complete before the fallback RPC responds.
+            await asyncio.Future()
+
+        permission_first = outcome in ('auto_subscribed', 'explicit_fallback')
         config = SimpleNamespace(
+            permission_first=permission_first, subscribe_on_accept=direct,
             participants=AsyncMock(side_effect=participants),
             open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock(),
+            grant_subscription=AsyncMock(side_effect=grant_only),
+            subscribe_to_peer=AsyncMock(side_effect=subscribe),
         )
         try:
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
             async with factory.begin() as db:
                 db.add_all([User(user_id=1, call_card_num=1), User(user_id=2, is_anchor=True)])
-            invitation = await store.create(1, 2, '', '', 'a', config, payer_id=1, price=600)
+            invitation = await store.create(1, 2, '', '', 'a', config, payer_id=1, price=600,
+                                            caller_media_receipt=direct)
             call = store.calls[invitation['call_id']]
             assert store.snapshot(call, 1, 'a')['state'] == 'ringing'
-            store.accept(call, 2, 'b', config)
+            store.accept(call, 2, 'b', config, callee_media_receipt=direct)
             assert not store.snapshot(call, 1, 'a')['media_open']
             async with asyncio.timeout(3):
-                if outcome in ('one_receiver', 'no_ack', 'connected', 'permission_revoked'):
+                if outcome == 'callee_ended_during_setup':
+                    await sampled_missing_camera.wait()
+                    store.end(call, 2, 'b', config)
+                    config.open_media.assert_not_awaited()
+                elif outcome not in ('never_connected', 'room_service_timeout', 'grant_failed'):
                     while not call.verifying_media:
                         await asyncio.sleep(.001)
                     assert store.snapshot(call, 1, 'a')['media_verifying']
-                    assert config.participants.await_count == (2 if outcome == 'connected' else 1)
-                    store.confirm_media(call, 1, 'a')
-                    store.confirm_media(call, 2, 'wrong_device')
+                    assert config.participants.await_count == (0 if direct else 2 if outcome == 'connected' else 1)
+                    caller_receipt = service.MediaReceipt('participant-1', 'participant-2', 'video-2', 'audio-2')
+                    callee_receipt = service.MediaReceipt('participant-2', 'participant-1', 'video-1', 'audio-1')
+                    store.confirm_media(call, 1, 'a', caller_receipt)
+                    store.confirm_media(call, 2, 'wrong_device', callee_receipt)
                     assert call.media_receivers == {1}
                     async with factory() as db:
                         assert await db.scalar(select(Transaction)) is None
                     if outcome == 'permission_revoked':
                         pair['2']['permission']['canSubscribe'] = False
-                    if outcome != 'one_receiver':
-                        store.confirm_media(call, 2, 'b')
-                if outcome == 'connected':
+                    if outcome == 'subscription_retry_and_repair':
+                        await repaired.wait()
+                        assert grants == {1: 1, 2: 3}
+                    if outcome in ('explicit_fallback', 'direct_repair'):
+                        await repaired.wait()
+                        target = '2' if direct else 2
+                        config.subscribe_to_peer.assert_awaited_once_with(call.room, target, pair['1'])
+                    if outcome in ('stale_direct_receipt', 'replaced_legacy_track'):
+                        pair['2']['tracks'][0]['sid'] = 'replacement-camera'
+                    if outcome == 'replaced_direct_participant':
+                        pair['2']['sid'] = 'replacement-participant'
+                    if outcome not in ('one_receiver', 'direct_one_receiver'):
+                        store.confirm_media(call, 2, 'b', callee_receipt)
+                success = permission_first or outcome in (
+                    'connected', 'subscription_retry_and_repair', 'direct_receipts', 'direct_repair', 'direct_retry_identity',
+                )
+                if success:
                     while call.payment is None and call.state == 'accepted':
                         await asyncio.sleep(.01)
                     assert store.snapshot(call, 1, 'a')['payment']['used_card']
@@ -395,23 +460,37 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                     assert await store.acknowledge_payment(call, 1, 'a', 1)
                     assert await store.acknowledge_payment(call, 1, 'a', 1)
                     # Wait for the billing task to observe the ack and enter the paid loop.
-                    while config.participants.await_count < 5:
+                    while config.participants.await_count < (5 if outcome == 'connected' else
+                                                             2 if outcome in ('direct_receipts', 'direct_retry_identity') else 3):
                         await asyncio.sleep(.001)
+                    if permission_first:
+                        config.open_media.assert_not_awaited()
+                        assert grants == {1: 1, 2: 1}
+                    if direct:
+                        config.open_media.assert_not_awaited()
+                        config.grant_subscription.assert_not_awaited()
+                    if outcome in ('auto_subscribed', 'direct_receipts'):
+                        config.subscribe_to_peer.assert_not_awaited()
                     store.end(call, 1, 'a', config)
-                else:
+                elif outcome != 'callee_ended_during_setup':
                     assert call.billing_task is not None
                     await call.billing_task
                     assert call.state == 'media_failed'
                 while store.tasks:
                     await asyncio.gather(*tuple(store.tasks), return_exceptions=True)
             async with factory() as db:
-                assert (await db.scalar(select(User).where(User.user_id == 1))).call_card_num == int(outcome != 'connected')
+                assert (await db.scalar(select(User).where(User.user_id == 1))).call_card_num == int(not success)
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
                 amounts = {'never_connected': [], 'room_service_timeout': [], 'grant_failed': [],
+                           'callee_ended_during_setup': [],
                            'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600],
-                           'permission_revoked': []}
+                           'permission_revoked': [], 'subscription_retry_and_repair': [-1, 600],
+                           'auto_subscribed': [-1, 600], 'explicit_fallback': [-1, 600],
+                           'direct_receipts': [-1, 600], 'direct_repair': [-1, 600],
+                           'stale_direct_receipt': [], 'replaced_direct_participant': [],
+                           'direct_one_receiver': [], 'replaced_legacy_track': [], 'direct_retry_identity': [-1, 600]}
                 assert [row.amount for row in rows] == amounts[outcome]
-                assert (await db.scalar(select(Call)) is not None) == (outcome == 'connected')
+                assert (await db.scalar(select(Call)) is not None) == success
             config.delete_room.assert_awaited_once_with(call.room)
         finally:
             await engine.dispose()
@@ -421,16 +500,43 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
     expected = {
         'never_connected': ('publish_tracks_timeout', 0),
         'room_service_timeout': ('publish_tracks_timeout', 0),
+        'callee_ended_during_setup': ('callee_ended', 0),
         'grant_failed': ('enable_subscriptions', 0),
         'one_receiver': ('confirm_media_timeout', 1),
         'permission_revoked': ('verify_participants', 2),
         'no_ack': ('payment_acknowledgement_timeout', 2),
         'connected': ('caller_ended', 2),
+        'subscription_retry_and_repair': ('caller_ended', 2),
+        'auto_subscribed': ('caller_ended', 2),
+        'explicit_fallback': ('caller_ended', 2),
+        'direct_receipts': ('caller_ended', 2),
+        'direct_repair': ('caller_ended', 2),
+        'stale_direct_receipt': ('verify_participants', 2),
+        'replaced_direct_participant': ('verify_participants', 2),
+        'direct_one_receiver': ('confirm_media_timeout', 1),
+        'direct_retry_identity': ('caller_ended', 2),
+        'replaced_legacy_track': ('verify_participants', 2),
     }
     finished, = [record.event_fields for record in caplog.records
                  if record.getMessage() == 'realtime_call.finished']
     assert (finished['reason'], finished['media_receivers']) == expected[outcome]
+    from app.logging_config import AppLogFormatter
+
+    samples = [json.loads(AppLogFormatter(as_json=True).format(record)) for record in caplog.records
+                     if record.getMessage() == 'realtime_call.setup_track_checks']
+    if outcome.startswith('direct_') or outcome in ('stale_direct_receipt', 'replaced_direct_participant'):
+        assert not samples
+        return
+    track_checks, = samples
+    expected_tracks = {
+        'never_connected': ('both_published', 'not_active'),
+        'room_service_timeout': ('not_sampled', 'not_sampled'),
+        'callee_ended_during_setup': ('both_published', 'microphone_only'),
+    }
+    assert (track_checks['caller_track_state'], track_checks['callee_track_state']) == expected_tracks.get(
+        outcome, ('both_published', 'both_published'))
     if outcome == 'connected':
+        assert (track_checks['attempt_count'], track_checks['both_active_count'], track_checks['error_count']) == (2, 1, 1)
         timings = [record.event_fields for record in caplog.records
                    if record.getMessage() == 'realtime_call.setup_phase']
         assert [item['operation'] for item in timings] == [
@@ -471,7 +577,7 @@ def test_hangup_after_commit_reverses_unpublished_segment(environment, tmp_path,
         async def grant(_, uid, __):
             peers[str(uid)]['permission']['canSubscribe'] = True
 
-        config = SimpleNamespace(participants=AsyncMock(return_value=peers),
+        config = SimpleNamespace(permission_first=False, participants=AsyncMock(return_value=peers),
                                  open_media=AsyncMock(side_effect=grant), delete_room=AsyncMock())
         store = service.RealtimeCalls(AsyncMock(return_value=1), meter)
         try:

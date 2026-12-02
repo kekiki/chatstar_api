@@ -2,6 +2,7 @@
 import asyncio
 import datetime as dt
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
@@ -20,22 +21,32 @@ RING_SECONDS = 30
 LEASE_SECONDS = 40
 TERMINAL_SECONDS = 90
 TOKEN_SECONDS = 60
+WARMUP_TOKEN_SECONDS = 12
 MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
+MEDIA_REPAIR_DELAY_SECONDS = 3
+MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS = 2
+MEDIA_ACCEPT_TO_CONFIRM_SECONDS = 26
+MEDIA_DIRECT_REPAIR_DELAYS = (4, 4)
 MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
 PARTICIPANT_RETRY_DELAYS = (0.25, 0.75)
 PARTICIPANT_RETRY_TIMEOUT_SECONDS = 8
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
+_CALL_ROOM = re.compile(r'chatstar-1v1-([0-9a-f]{32})')
 
 
 async def participants_with_retry(config, room: str) -> dict:
     """Bound the total time spent rechecking the room before a debit."""
+    return await room_operation_with_retry(config.participants, room)
+
+
+async def room_operation_with_retry(operation, *args):
     async with asyncio.timeout(PARTICIPANT_RETRY_TIMEOUT_SECONDS):
         for delay in (*PARTICIPANT_RETRY_DELAYS, None):
             try:
-                return await config.participants(room)
+                return await operation(*args)
             except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
                 if delay is None:
                     raise
@@ -43,7 +54,7 @@ async def participants_with_retry(config, room: str) -> dict:
                 if exc.response.status_code not in (429, 502, 503, 504) or delay is None:
                     raise
             await asyncio.sleep(delay)
-    raise RuntimeError('LiveKit participant retry exhausted')
+    raise RuntimeError('LiveKit RoomService retry exhausted')
 
 
 def can_subscribe(participant: dict) -> bool:
@@ -58,21 +69,28 @@ class LiveKitConfig:
     api_key: str
     secret: str = field(repr=False)
     client: httpx.AsyncClient = field(repr=False, compare=False)
+    permission_first: bool = False
+    subscribe_on_accept: bool = False
 
-    def _token(self, video: dict, user_id: int | None = None) -> str:
+    def _token(self, video: dict, identity: int | str | None = None, *, ttl: int = TOKEN_SECONDS) -> str:
         now = int(time.time())
-        claims = {'iss': self.api_key, 'nbf': now, 'exp': now + TOKEN_SECONDS, 'video': video}
-        if user_id is not None:
-            claims['sub'] = str(user_id)
+        claims = {'iss': self.api_key, 'nbf': now, 'exp': now + ttl, 'video': video}
+        if identity is not None:
+            claims['sub'] = str(identity)
         return jwt.encode(claims, self.secret, algorithm='HS256')
 
-    def join(self, room: str, user_id: int) -> dict:
-        token = self._token({
-            'roomJoin': True, 'room': room, 'canSubscribe': False,
+    def join(self, room: str, user_id: int, *, warmup: bool = False, subscribe: bool = False) -> dict:
+        grants = {
+            'roomJoin': True, 'room': room, 'canSubscribe': subscribe and not warmup,
             'canPublish': True, 'canPublishSources': ['camera', 'microphone'],
             'canPublishData': False,
-        }, user_id)
-        return {'url': self.url, 'token': token}
+        }
+        data = {'url': self.url,
+                'token': self._token(grants, user_id, ttl=WARMUP_TOKEN_SECONDS if warmup else TOKEN_SECONDS)}
+        if subscribe and not warmup:
+            # A late handshake from attempt one cannot replace attempt two.
+            data['retry_token'] = self._token(grants, retry_identity(user_id))
+        return data
 
     async def _room_request(self, method: str, room: str, **data) -> dict | None:
         parsed = urlsplit(self.url)
@@ -80,18 +98,36 @@ class LiveKitConfig:
                           parsed.path.rstrip('/') + '/twirp/livekit.RoomService/' + method, '', ''))
         grant = {'roomCreate': True} if method == 'DeleteRoom' else {'roomAdmin': True, 'room': room}
         headers = {'Authorization': 'Bearer ' + self._token(grant)}
-        response = await self.client.post(url, headers=headers, json={'room': room, **data})
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        return response.json()
+        start = time.perf_counter()
+        status = error_type = None
+        outcome = 'ok'
+        try:
+            response = await self.client.post(url, headers=headers, json={'room': room, **data})
+            status = response.status_code
+            if status == 404:
+                outcome = 'not_found'
+                return None
+            response.raise_for_status()
+            return response.json()
+        except (Exception, asyncio.CancelledError) as exc:
+            error_type = type(exc).__name__
+            outcome = 'cancelled' if isinstance(exc, asyncio.CancelledError) else 'error'
+            raise
+        finally:
+            # Setup polls ListParticipants frequently; keep per-attempt polling logs at DEBUG.
+            level = logging.DEBUG if method == 'ListParticipants' else logging.INFO
+            if logger.isEnabledFor(level):
+                match = _CALL_ROOM.fullmatch(room)
+                log_event(logger, level, 'realtime_call.room_rpc', call_id=match[1] if match else None,
+                          operation=method, duration_ms=round((time.perf_counter() - start) * 1000, 2),
+                          status=status, outcome=outcome, error_type=error_type)
 
     async def participants(self, room: str) -> dict:
         response = await self._room_request('ListParticipants', room)
         return {p['identity']: p for p in (response or {}).get('participants', [])
                 if p.get('state') in ('ACTIVE', 2)}
 
-    async def open_media(self, room: str, user: int, peer: dict) -> None:
+    async def grant_subscription(self, room: str, user: int | str) -> None:
         response = await self._room_request('UpdateParticipant', room, identity=str(user), permission={
             'canSubscribe': True, 'canPublish': True, 'canPublishData': False,
             'canPublishSources': ['CAMERA', 'MICROPHONE'],
@@ -100,13 +136,31 @@ class LiveKitConfig:
             raise RuntimeError('LiveKit participant left before media opened')
         if not can_subscribe(response):
             raise RuntimeError('LiveKit did not grant media subscription')
+
+    async def subscribe_to_peer(self, room: str, user: int | str, peer: dict) -> None:
         track_sids = [track['sid'] for track in peer.get('tracks', [])]
         if track_sids and await self._room_request('UpdateSubscriptions', room, identity=str(user),
                                                   trackSids=track_sids, subscribe=True) is None:
             raise RuntimeError('LiveKit participant left before media opened')
 
+    async def open_media(self, room: str, user: int | str, peer: dict) -> None:
+        await self.grant_subscription(room, user)
+        await self.subscribe_to_peer(room, user, peer)
+
     async def delete_room(self, room: str) -> None:
         await self._room_request('DeleteRoom', room)
+
+
+def retry_identity(user: int) -> str:
+    return f'{user}-retry'
+
+
+@dataclass(frozen=True)
+class MediaReceipt:
+    local_sid: str
+    peer_sid: str
+    video_sid: str
+    audio_sid: str
 
 
 @dataclass
@@ -125,6 +179,10 @@ class RealtimeCall:
     is_match: bool = False
     payer_id: int = field(kw_only=True)
     verifying_media: bool = False
+    warmup_issued: bool = False
+    caller_media_receipt: bool = False
+    subscribe_on_accept: bool = False
+    media_receipts: dict[int, MediaReceipt] = field(default_factory=dict, repr=False)
     media_receivers: set[int] = field(default_factory=set)
     media_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended_at: dt.datetime | None = None
@@ -178,12 +236,13 @@ class RealtimeCalls:
 
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
-                     is_match: bool = False) -> dict:
+                     is_match: bool = False, caller_media_receipt: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
-                            price=price, is_match=is_match, payer_id=payer_id)
+                            price=price, is_match=is_match, payer_id=payer_id,
+                            caller_media_receipt=caller_media_receipt)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
@@ -225,15 +284,24 @@ class RealtimeCalls:
         if state == 'accepted':
             data.update(media_open=call.payment is not None, billing_version=BILLING_VERSION,
                         media_verifying=call.verifying_media and call.payment is None)
+            if call.subscribe_on_accept:
+                data['media_receipt_required'] = True
             if user == call.payer and call.payment is not None:
                 data['payment'] = call.payment.to_wire(call.price, call.is_match)
         return data
 
-    def confirm_media(self, call: RealtimeCall, user: int, device: str) -> None:
-        if call.verifying_media and call.devices.get(user) == device and call.state == 'accepted':
-            call.media_receivers.add(user)
-            if call.media_receivers == {call.caller, call.callee}:
-                call.media_confirmed.set()
+    def confirm_media(self, call: RealtimeCall, user: int, device: str,
+                      receipt: MediaReceipt | None = None) -> None:
+        if (not call.verifying_media or call.devices.get(user) != device
+                or call.state != 'accepted' or call.media_confirmed.is_set()):
+            return
+        if call.subscribe_on_accept:
+            if receipt is None:
+                return
+            call.media_receipts[user] = receipt
+        call.media_receivers.add(user)
+        if call.media_receivers == {call.caller, call.callee}:
+            call.media_confirmed.set()
 
     async def acknowledge_payment(self, call: RealtimeCall, user: int, device: str, period: int) -> bool:
         if (user != call.payer or call.devices.get(user) != device or call.state != 'accepted'
@@ -253,10 +321,14 @@ class RealtimeCalls:
         call.expires = min(call.leases.values())
         self._schedule(call, config)
 
-    def accept(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
+    def accept(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
+               *, callee_media_receipt: bool = False) -> None:
         if user != call.callee or call.state != 'ringing':
             return
         call.devices[user] = device
+        call.subscribe_on_accept = (call.caller_media_receipt and callee_media_receipt
+                                    and config.subscribe_on_accept and not call.warmup_issued)
+        call.verifying_media = call.subscribe_on_accept
         call.state = 'accepted'
         call.expires = asyncio.get_running_loop().time() + LEASE_SECONDS
         call.leases = {call.caller: call.expires, call.callee: call.expires}
@@ -286,35 +358,91 @@ class RealtimeCalls:
         call.expires = asyncio.get_running_loop().time() + TERMINAL_SECONDS
         self._schedule(call, config)
         self._publish(call)
-        self._start_cleanup(call.id, config, call.ended_at, delete=accepted, call=call)
+        self._start_cleanup(call.id, config, call.ended_at,
+                            delete=accepted or call.warmup_issued, call=call)
 
     async def _bill(self, call: RealtimeCall, config: LiveKitConfig) -> None:
+        users = (call.caller, call.callee)
+        paid_identities: dict[int, str] = {}
+
+        def identity_for(user, participants):
+            if user in paid_identities:
+                return paid_identities[user]
+            if call.subscribe_on_accept and retry_identity(user) in participants:
+                return retry_identity(user)
+            return str(user)
+
         async def connected(*, retry=False):
             peers = (await participants_with_retry(config, call.room) if retry
                      else await config.participants(call.room))
-            pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
+            pair = [peers.get(identity_for(user, peers)) for user in users]
             return pair if all(pair) else None
 
-        async def connected_during_setup():
-            # The media setup deadline bounds retries for transient RoomService errors.
-            while call.state == 'accepted':
-                try:
-                    return await connected()
-                except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
-                    pass
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code not in (429, 502, 503, 504):
-                        raise
-                await asyncio.sleep(MEDIA_SETUP_POLL_SECONDS)
-            return None
+        camera = ('CAMERA', 1)
+        microphone = ('MICROPHONE', 2)
+
+        def has_source(participant, sources, *, unmuted):
+            return any(track.get('source') in sources and (not unmuted or not track.get('muted'))
+                       for track in participant.get('tracks', []))
 
         def has_media_tracks(pair, *, unmuted):
-            return all(
-                any(track.get('source') in sources and (not unmuted or not track.get('muted'))
-                    for track in participant.get('tracks', []))
-                for participant in pair
-                for sources in (('CAMERA', 1), ('MICROPHONE', 2))
-            )
+            return all(has_source(participant, sources, unmuted=unmuted)
+                       for participant in pair for sources in (camera, microphone))
+
+        def media_signature(pair):
+            return tuple((participant.get('sid'), frozenset(
+                track.get('sid') for track in participant.get('tracks', [])
+                if track.get('source') in camera + microphone and not track.get('muted')
+            )) for participant in pair)
+
+        def track_state(participant):
+            if not participant:
+                return 'not_active'
+            video = has_source(participant, camera, unmuted=True)
+            audio = has_source(participant, microphone, unmuted=True)
+            if video and audio:
+                return 'both_published'
+            if video:
+                return 'camera_only'
+            return 'microphone_only' if audio else 'no_unmuted_tracks'
+
+        async def wait_for_tracks():
+            attempts = both_active = errors = 0
+            rpc_time = 0.0
+            ready = False
+            last_pair = None
+            try:
+                # The media setup deadline bounds retries for transient RoomService errors.
+                while call.state == 'accepted':
+                    attempts += 1
+                    poll_start = clock()
+                    try:
+                        peers = await config.participants(call.room)
+                    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
+                        errors += 1
+                    except httpx.HTTPStatusError as exc:
+                        errors += 1
+                        if exc.response.status_code not in (429, 502, 503, 504):
+                            raise
+                    else:
+                        last_pair = [peers.get(str(user)) for user in (call.caller, call.callee)]
+                        if all(last_pair):
+                            both_active += 1
+                            if has_media_tracks(last_pair, unmuted=True):
+                                ready = True
+                                return last_pair
+                    finally:
+                        rpc_time += clock() - poll_start
+                    await asyncio.sleep(MEDIA_SETUP_POLL_SECONDS)
+            finally:
+                caller_tracks, callee_tracks = (map(track_state, last_pair) if last_pair is not None
+                                                else ('not_sampled', 'not_sampled'))
+                log_event(logger, logging.INFO, 'realtime_call.setup_track_checks', call_id=call.id,
+                          attempt_count=attempts, both_active_count=both_active, error_count=errors,
+                          caller_track_state=caller_tracks, callee_track_state=callee_tracks,
+                          duration_ms=round(rpc_time * 1000, 2),
+                          elapsed_ms=round((clock() - started) * 1000, 2),
+                          outcome='ready' if ready else 'incomplete')
 
         async def publish_payment(payment):
             call.payment_ack.clear()
@@ -323,9 +451,80 @@ class RealtimeCalls:
             async with asyncio.timeout(PAYMENT_ACK_SECONDS):
                 await call.payment_ack.wait()
 
+        permission_first = config.permission_first
+
+        async def open_subscriptions(pair, *, only_missing=False):
+            pairs = ((call.caller, pair[1]), (call.callee, pair[0]))
+            if permission_first and not only_missing:
+                return await asyncio.gather(*(
+                    room_operation_with_retry(config.grant_subscription, call.room, user)
+                    for user, _ in pairs
+                ), return_exceptions=True)
+            operation = config.subscribe_to_peer if permission_first else config.open_media
+            return await asyncio.gather(*(
+                room_operation_with_retry(operation, call.room, user, peer)
+                for user, peer in pairs
+                if not only_missing or user not in call.media_receivers
+            ), return_exceptions=True)
+
+        async def confirm_with_subscription_repair(pair):
+            try:
+                delay = MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS if permission_first else MEDIA_REPAIR_DELAY_SECONDS
+                async with asyncio.timeout(delay):
+                    await call.media_confirmed.wait()
+                return
+            except TimeoutError:
+                pass
+            if call.media_confirmed.is_set():
+                return
+            # Explicitly subscribe only the sides still waiting. In the experiment,
+            # successful permission grants need not be repeated.
+            # Do not make a slow RoomService response block either confirmation.
+            log_event(logger, logging.INFO, 'realtime_call.subscription_repair',
+                      call_id=call.id, media_receivers=len(call.media_receivers))
+            repair = asyncio.create_task(open_subscriptions(pair, only_missing=True))
+            try:
+                await call.media_confirmed.wait()
+            finally:
+                repair.cancel()
+                await asyncio.gather(repair, return_exceptions=True)
+
+        async def repair_direct_subscriptions():
+            for delay in MEDIA_DIRECT_REPAIR_DELAYS:
+                await asyncio.sleep(delay)
+                if call.media_confirmed.is_set():
+                    return
+                try:
+                    participants = await config.participants(call.room)
+                except httpx.HTTPError:
+                    continue
+                targets = [(identity_for(user, participants), participants.get(identity_for(peer, participants)))
+                           for user, peer in ((call.caller, call.callee), (call.callee, call.caller))
+                           if user not in call.media_receivers and identity_for(user, participants) in participants]
+                targets = [(user, peer) for user, peer in targets if peer and peer.get('tracks')]
+                if targets:
+                    log_event(logger, logging.INFO, 'realtime_call.subscription_repair',
+                              call_id=call.id, media_receivers=len(call.media_receivers))
+                    await asyncio.gather(*(
+                        room_operation_with_retry(config.subscribe_to_peer, call.room, user, peer)
+                        for user, peer in targets
+                    ), return_exceptions=True)
+
+        def matches_receipts(pair):
+            for user, local, remote in ((call.caller, pair[0], pair[1]),
+                                        (call.callee, pair[1], pair[0])):
+                receipt = call.media_receipts[user]
+                if receipt.local_sid != local.get('sid') or receipt.peer_sid != remote.get('sid'):
+                    return False
+                unmuted = {track.get('sid'): track.get('source')
+                           for track in remote.get('tracks', []) if not track.get('muted')}
+                if unmuted.get(receipt.video_sid) not in camera or unmuted.get(receipt.audio_sid) not in microphone:
+                    return False
+            return True
+
         clock = asyncio.get_running_loop().time
         started = phase_started = clock()
-        phase = 'publish_tracks'
+        phase = 'confirm_media' if call.subscribe_on_accept else 'publish_tracks'
 
         def advance(next_phase):
             nonlocal phase, phase_started
@@ -336,34 +535,38 @@ class RealtimeCalls:
             phase, phase_started = next_phase, current
 
         try:
-            async with asyncio.timeout(MEDIA_READY_SECONDS):
-                while call.state == 'accepted':
-                    pair = await connected_during_setup()
-                    if pair and has_media_tracks(pair, unmuted=True):
-                        break
-                    await asyncio.sleep(MEDIA_SETUP_POLL_SECONDS)
-                else:
-                    return
-                if call.state != 'accepted':
-                    return
-                advance('enable_subscriptions')
-                results = await asyncio.gather(
-                    config.open_media(call.room, call.caller, pair[1]),
-                    config.open_media(call.room, call.callee, pair[0]),
-                    return_exceptions=True,
-                )
-                if call.state != 'accepted':
-                    return
-                if any(isinstance(result, BaseException) for result in results):
-                    self.finish(call, 'media_failed', config, reason=phase)
-                    return
-            # The authoritative permissions/track recheck happens after both
-            # clients confirm receipt and before the meter can debit anything.
-            advance('confirm_media')
-            call.verifying_media = True
-            self._publish(call)
-            async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
-                await call.media_confirmed.wait()
+            if call.subscribe_on_accept:
+                # On capable devices, receive media directly after accept. RoomService
+                # tracking/permission mutations are not on the media startup path.
+                repair = asyncio.create_task(repair_direct_subscriptions())
+                try:
+                    async with asyncio.timeout(MEDIA_ACCEPT_TO_CONFIRM_SECONDS):
+                        await call.media_confirmed.wait()
+                finally:
+                    repair.cancel()
+                    await asyncio.gather(repair, return_exceptions=True)
+            else:
+                async with asyncio.timeout(MEDIA_READY_SECONDS):
+                    pair = await wait_for_tracks()
+                    if pair is None or call.state != 'accepted':
+                        return
+                    initial_tracks = media_signature(pair)
+                    advance('enable_subscriptions')
+                    results = await open_subscriptions(pair)
+                    if call.state != 'accepted':
+                        return
+                    if any(isinstance(result, BaseException) for result in results):
+                        for result in results:
+                            if isinstance(result, BaseException):
+                                log_event(logger, logging.WARNING, 'realtime_call.subscription_failed',
+                                          call_id=call.id, error_type=type(result).__name__)
+                        self.finish(call, 'media_failed', config, reason=phase)
+                        return
+                advance('confirm_media')
+                call.verifying_media = True
+                self._publish(call)
+                async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
+                    await confirm_with_subscription_repair(pair)
             advance('verify_participants')
             confirmed = await connected(retry=True)
             if call.state != 'accepted':
@@ -371,9 +574,15 @@ class RealtimeCalls:
             if (confirmed is None
                     or not has_media_tracks(confirmed, unmuted=True)
                     or not all(map(can_subscribe, confirmed))
-                    or any(before.get('sid') != after.get('sid') for before, after in zip(pair, confirmed))):
+                    or not (matches_receipts(confirmed) if call.subscribe_on_accept
+                            else initial_tracks == media_signature(confirmed))):
                 self.finish(call, 'media_failed', config, reason=phase)
                 return
+            if call.subscribe_on_accept:
+                # Keep billing bound to the verified attempt even if an abandoned
+                # attempt is still visible in the room during the paid period.
+                paid_identities.update((user, participant['identity'])
+                                       for user, participant in zip(users, confirmed))
             # Both authenticated clients must receive media before the first debit.
             advance('first_debit')
             payment = await self.meter.open(call.id)
@@ -399,7 +608,7 @@ class RealtimeCalls:
                                 for user, participant, peer in ((call.caller, peers[0], peers[1]),
                                                                  (call.callee, peers[1], peers[0])):
                                     if not can_subscribe(participant):
-                                        await config.open_media(call.room, user, peer)
+                                        await config.open_media(call.room, paid_identities.get(user, user), peer)
                     except (httpx.HTTPError, RuntimeError, TimeoutError):
                         # The participant may leave again during the update. Retry on the next poll.
                         pass

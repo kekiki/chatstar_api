@@ -17,7 +17,7 @@ from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
 from app.models import User
 from app.models.user_block import UserBlock
-from app.realtime_calls import BILLING_VERSION, LiveKitConfig, RealtimeCalls
+from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
 from app.security import current_user_readonly
 from app.ws_manager import ws_manager
@@ -37,7 +37,9 @@ def load_config(client: httpx.AsyncClient) -> LiveKitConfig:
     if (parsed.scheme != 'wss' or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment or not key or not secret):
         raise HTTPException(503, 'Real-time calls not configured')
-    return LiveKitConfig(url, key, secret, client)
+    return LiveKitConfig(url, key, secret, client,
+                         permission_first=os.getenv('REALTIME_CALL_PERMISSION_FIRST') == '1',
+                         subscribe_on_accept=os.getenv('REALTIME_CALL_SUBSCRIBE_ON_ACCEPT', '1') == '1')
 
 
 def config(request: Request) -> LiveKitConfig:
@@ -51,10 +53,23 @@ class Invite(BaseModel):
     peer_id: int | None = Field(default=None, gt=0, le=2_147_483_647)
     billing_version: int | None = None
     mode: Literal['direct', 'match'] = 'direct'
+    media_receipts: bool = False
+
+
+MediaSid = Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_\-]+$')]
+
+
+class MediaReceiptBody(BaseModel):
+    local_sid: MediaSid
+    peer_sid: MediaSid
+    video_sid: MediaSid
+    audio_sid: MediaSid
 
 
 class Update(BaseModel):
     action: RealtimeCallAction
+    media_receipts: bool = False
+    media_receipt: MediaReceiptBody | None = None
     billing_period: int | None = Field(default=None, ge=1)
     billing_version: int | None = None
 
@@ -120,7 +135,8 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     # Release the read connection before reserving the call in a write transaction.
     await db.close()
     snapshot = await sessions.create(caller_id, peer_id, caller_name, caller_avatar,
-                                     device.hex, settings, price=price, is_match=match_billing, payer_id=payer_id)
+                                     device.hex, settings, price=price, is_match=match_billing, payer_id=payer_id,
+                                     caller_media_receipt=data.media_receipts)
     if random_target and 'call_id' in snapshot:
         snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
     return ok(snapshot)
@@ -138,13 +154,14 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
     if call is None:
         raise HTTPException(404, 'Call not found')
     if data.action == 'accept':
-        sessions.accept(call, user.user_id, device.hex, settings)
+        sessions.accept(call, user.user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
     elif data.action == 'end':
         sessions.end(call, user.user_id, device.hex, settings)
     else:
         sessions.heartbeat(call, user.user_id, device.hex, settings)
         if data.action == 'mediaReady':
-            sessions.confirm_media(call, user.user_id, device.hex)
+            receipt = MediaReceipt(**data.media_receipt.model_dump()) if data.media_receipt else None
+            sessions.confirm_media(call, user.user_id, device.hex, receipt)
     if data.action == 'paymentApplied':
         user_id = user.user_id
         await db.close()  # The meter uses its own short write transaction.
@@ -152,6 +169,14 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
             call, user_id, device.hex, data.billing_period)
         return ok(sessions.snapshot(call, user_id, device.hex) | {'payment_applied': acknowledged})
     snapshot = sessions.snapshot(call, user.user_id, device.hex)
-    if data.action == 'join' and snapshot['state'] == 'accepted':
-        snapshot.update(settings.join(call.room, user.user_id))
+    if (data.action == 'warmup' and snapshot['state'] == 'ringing'
+            and user.user_id == call.caller and not call.warmup_issued
+            and not (settings.subscribe_on_accept and call.caller_media_receipt)
+            and os.getenv('REALTIME_CALL_WARMUP') == '1'):
+        # Only the dialing device may preconnect. The token cannot subscribe
+        # and no recipient token is available before that recipient accepts.
+        call.warmup_issued = True
+        snapshot.update(settings.join(call.room, user.user_id, warmup=True), billing_version=BILLING_VERSION)
+    elif data.action in ('join', 'accept') and snapshot['state'] == 'accepted':
+        snapshot.update(settings.join(call.room, user.user_id, subscribe=call.subscribe_on_accept))
     return ok(snapshot)

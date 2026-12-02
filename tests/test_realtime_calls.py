@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -76,6 +77,57 @@ def test_open_media_checks_subscription_grant_in_update_response(signaling, perm
     asyncio.run(scenario())
 
 
+def test_room_rpc_logs_each_attempt_without_credentials_or_payload(signaling, monkeypatch, caplog):
+    from app import realtime_calls as service
+    from app.logging_config import AppLogFormatter
+
+    attempts = 0
+    call_id = uuid4().hex
+    room = f'chatstar-1v1-{call_id}'
+    monkeypatch.setattr(service, 'PARTICIPANT_RETRY_DELAYS', (0,))
+
+    def respond(request):
+        nonlocal attempts
+        if request.url.path.endswith('/ListParticipants'):
+            return httpx.Response(200, json={'participants': []})
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ReadTimeout('sensitive exception text', request=request)
+        return httpx.Response(200, json={'permission': {'canSubscribe': True}})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            config = service.LiveKitConfig('wss://livekit.example.test', 'key', 'secret', client)
+            await config.participants(room)
+            await service.room_operation_with_retry(config.grant_subscription, room, 42)
+
+    with caplog.at_level(logging.INFO, logger=service.__name__):
+        asyncio.run(scenario())
+    formatter = AppLogFormatter(as_json=True)
+    records = [json.loads(formatter.format(record)) for record in caplog.records
+               if record.getMessage() == 'realtime_call.room_rpc']
+    assert len(records) == 2
+    for record in records:
+        assert record['operation'] == 'UpdateParticipant'
+        assert record['call_id'] == call_id
+        assert record['duration_ms'] >= 0
+        assert not {'user_id', 'message', 'exception'} & record.keys()
+    assert records[0]['error_type'] == 'ReadTimeout'
+    assert records[0]['outcome'] == 'error'
+    assert records[1]['status'] == 200
+    assert records[1]['outcome'] == 'ok'
+
+
+def test_permission_first_is_opt_in(signaling, monkeypatch):
+    from app.routers.realtime_calls import load_config
+
+    client = signaling[0].state.livekit_http
+    monkeypatch.delenv('REALTIME_CALL_PERMISSION_FIRST', raising=False)
+    assert not load_config(client).permission_first
+    monkeypatch.setenv('REALTIME_CALL_PERMISSION_FIRST', '1')
+    assert load_config(client).permission_first
+
+
 def test_update_counts_validated_actions_without_changing_responses(signaling, monkeypatch):
     from app import runtime_observability as runtime
     from app.realtime_calls import BILLING_VERSION
@@ -149,6 +201,45 @@ def test_renewal_participant_check_retries_transient_room_service_errors(monkeyp
     asyncio.run(run())
 
 
+def test_warmup_is_caller_only_and_cancel_closes_room(signaling, monkeypatch):
+    app, store, delivered, cleanup, _ = signaling
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller, callee = headers(1), headers(2)
+            path = '/api/call/realtime'
+            reply = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 3})
+            call_id = reply.json()['data']['call_id']
+
+            async def update(device, action):
+                return await client.post(f'{path}/{call_id}', headers=device,
+                                         json={'action': action, 'billing_version': 3})
+
+            assert (await update(headers(1), 'warmup')).status_code == 404
+            assert 'token' not in (await update(callee, 'warmup')).json()['data']
+            monkeypatch.delenv('REALTIME_CALL_WARMUP', raising=False)
+            assert 'token' not in (await update(caller, 'warmup')).json()['data']
+            monkeypatch.setenv('REALTIME_CALL_WARMUP', '1')
+            warmup = await update(caller, 'warmup')
+            assert warmup.headers['cache-control'] == 'no-store'
+            data = warmup.json()['data']
+            claims = jwt.decode(data['token'], 'test-livekit-secret', algorithms=['HS256'])
+            assert data['state'] == 'ringing' and claims['sub'] == '1'
+            assert claims['video']['room'] == f'chatstar-1v1-{call_id}'
+            assert claims['video']['canSubscribe'] is False
+            assert claims['exp'] - claims['nbf'] == 12
+            assert 'token' not in (await update(caller, 'warmup')).json()['data']
+            assert (await update(caller, 'end')).json()['data']['state'] == 'canceled'
+            assert 'token' not in (await update(caller, 'warmup')).json()['data']
+            if store.tasks:
+                await asyncio.gather(*store.tasks)
+            cleanup.assert_awaited_once_with(f'chatstar-1v1-{call_id}')
+            store.meter.open.assert_not_awaited()
+            assert all('token' not in args.args[-1] for args in delivered.await_args_list)
+
+    asyncio.run(scenario())
+
+
 def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signaling):
     from app.realtime_billing import MeterUpdate, now
 
@@ -177,7 +268,9 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
             assert (await update(headers(1), 'status')).status_code == 404
             assert (await update(caller, 'accept')).json()['data']['state'] == 'ringing'
             assert 'token' not in (await update(callee, 'join')).json()['data']
-            assert (await update(callee, 'accept')).json()['data']['state'] == 'accepted'
+            accepted = (await update(callee, 'accept')).json()['data']
+            assert accepted['state'] == 'accepted'
+            assert jwt.decode(accepted['token'], 'test-livekit-secret', algorithms=['HS256'])['sub'] == '2'
             assert (await update(other_callee_device, 'accept')).json()['data']['state'] == 'handled_elsewhere'
             assert 'token' not in (await update(other_callee_device, 'join')).json()['data']
             assert (await update(other_callee_device, 'end')).json()['data']['state'] == 'handled_elsewhere'
@@ -212,6 +305,60 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
             assert all('token' not in args.args[-1] for args in delivered.await_args_list)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('caller_support,callee_support,enabled', [
+    (True, True, True), (True, False, True), (False, True, True), (True, True, False),
+])
+def test_receipt_capability_only_opens_subscription_for_selected_accepted_devices(
+        signaling, monkeypatch, caller_support, callee_support, enabled):
+    app, store, delivered, _, _ = signaling
+    monkeypatch.setenv('REALTIME_CALL_SUBSCRIBE_ON_ACCEPT', str(int(enabled)))
+    monkeypatch.setenv('REALTIME_CALL_WARMUP', '0')
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller, callee, other = headers(1), headers(2), headers(2)
+            path = '/api/call/realtime'
+            call_id = (await client.post(path, headers=caller, json={
+                'peer_id': 2, 'billing_version': 3, 'media_receipts': caller_support,
+            })).json()['data']['call_id']
+
+            async def update(device, action, **fields):
+                return (await client.post(f'{path}/{call_id}', headers=device, json={
+                    'action': action, 'billing_version': 3, **fields,
+                })).json()['data']
+
+            assert 'token' not in await update(caller, 'join')
+            assert 'token' not in await update(callee, 'join')
+            accepted = await update(callee, 'accept', media_receipts=callee_support)
+            assert 'token' not in await update(other, 'join')
+            fast = enabled and caller_support and callee_support
+            for data in (accepted, await update(caller, 'join')):
+                claims = jwt.decode(data['token'], 'test-livekit-secret', algorithms=['HS256'])
+                assert claims['video']['canSubscribe'] is fast
+                assert data.get('media_receipt_required', False) is fast
+                assert data['media_verifying'] is fast
+                if fast:
+                    retry = jwt.decode(data['retry_token'], 'test-livekit-secret', algorithms=['HS256'])
+                    assert retry['sub'] == f"{claims['sub']}-retry"
+                    assert retry['video'] == claims['video']
+                else:
+                    assert 'retry_token' not in data
+            if fast:
+                receipt = dict(local_sid='PA_a', peer_sid='PA_b', video_sid='TR_v', audio_sid='TR_a')
+                await update(callee, 'mediaReady')
+                await update(other, 'mediaReady', media_receipt=receipt)
+                assert not store.calls[call_id].media_receivers
+                await update(caller, 'mediaReady', media_receipt=receipt)
+                assert store.calls[call_id].media_receipts[1].video_sid == 'TR_v'
+                store.meter.open.assert_not_awaited()
+            assert all('token' not in args.args[-1] for args in delivered.await_args_list)
+            await update(caller, 'end')
+            if store.tasks:
+                await asyncio.gather(*store.tasks, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_decline_cancel_timeout_and_unavailable(signaling, caplog):

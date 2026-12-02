@@ -61,7 +61,7 @@ def test_monitor_emits_structured_memory_and_resets_counts_each_window(monkeypat
     asyncio.run(scenario())
     fields = {
         'rtc_accept_count', 'rtc_end_count', 'rtc_join_count', 'rtc_media_ready_count',
-        'rtc_payment_applied_count', 'rtc_status_count',
+        'rtc_payment_applied_count', 'rtc_status_count', 'rtc_warmup_count',
     }
     for i, sample in enumerate(samples):
         assert sample['event'] == 'app.runtime_sample'

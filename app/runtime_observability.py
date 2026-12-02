@@ -7,7 +7,7 @@ from typing import Literal
 
 from app.logging_config import log_event
 
-RealtimeCallAction = Literal['status', 'accept', 'end', 'join', 'mediaReady', 'paymentApplied']
+RealtimeCallAction = Literal['status', 'accept', 'end', 'join', 'warmup', 'mediaReady', 'paymentApplied']
 
 logger = logging.getLogger('app.runtime')
 _PROC_STATUS = Path('/proc/self/status')
@@ -17,6 +17,7 @@ _ACTION_FIELDS = {
     'accept': 'rtc_accept_count',
     'end': 'rtc_end_count',
     'join': 'rtc_join_count',
+    'warmup': 'rtc_warmup_count',
     'mediaReady': 'rtc_media_ready_count',
     'paymentApplied': 'rtc_payment_applied_count',
 }
