@@ -24,9 +24,10 @@ TOKEN_SECONDS = 60
 WARMUP_TOKEN_SECONDS = 12
 MEDIA_READY_SECONDS = 35
 MEDIA_CONFIRM_SECONDS = 15
+MEDIA_RECEIPT_REPLY_SECONDS = 1.5
 MEDIA_REPAIR_DELAY_SECONDS = 3
 MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS = 2
-# Allow two initial joins (8s + 10s), plus signaling, publication and verification.
+# Bound direct setup including both join attempts, publication and verification.
 MEDIA_ACCEPT_TO_CONFIRM_SECONDS = 35
 MEDIA_DIRECT_REPAIR_DELAYS = (1, 3)
 MEDIA_SETUP_POLL_SECONDS = 0.25
@@ -188,6 +189,7 @@ class RealtimeCall:
     media_receivers: set[int] = field(default_factory=set)
     media_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     media_receipt_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    media_setup_resolved: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended_at: dt.datetime | None = None
     payment: MeterUpdate | None = None
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -297,18 +299,41 @@ class RealtimeCalls:
         return data
 
     def confirm_media(self, call: RealtimeCall, user: int, device: str,
-                      receipt: MediaReceipt | None = None) -> None:
+                      receipt: MediaReceipt | None = None) -> bool:
         if (not call.verifying_media or call.devices.get(user) != device
-                or call.state != 'accepted' or call.media_confirmed.is_set()):
-            return
+                or call.state != 'accepted' or (call.subscribe_on_accept and receipt is None)):
+            return False
+        if call.media_confirmed.is_set():
+            # An HTTP retry may wait for the original confirmation to resolve.
+            return not call.subscribe_on_accept or call.media_receipts.get(user) == receipt
         if call.subscribe_on_accept:
-            if receipt is None:
-                return
             call.media_receipts[user] = receipt
+        first_for_device = user not in call.media_receivers
         call.media_receivers.add(user)
         call.media_receipt_changed.set()
+        if first_for_device and call.media_setup_deadline is not None:
+            accepted_at = call.media_setup_deadline - MEDIA_ACCEPT_TO_CONFIRM_SECONDS
+            elapsed = asyncio.get_running_loop().time() - accepted_at
+            log_event(logger, logging.INFO, 'realtime_call.media_receipt', call_id=call.id,
+                      operation='caller' if user == call.caller else 'callee',
+                      elapsed_ms=round(elapsed * 1000, 2), media_receivers=len(call.media_receivers))
         if call.media_receivers == {call.caller, call.callee}:
             call.media_confirmed.set()
+        return True
+
+    async def wait_for_media_setup_reply(self, call: RealtimeCall) -> None:
+        # Let the normal billing task finish verification and the first debit.
+        # If it takes longer, the existing WS notification/status checks apply.
+        if call.media_setup_resolved.is_set() or call.media_setup_deadline is None:
+            return
+        remaining = call.media_setup_deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return
+        try:
+            async with asyncio.timeout(min(remaining, MEDIA_RECEIPT_REPLY_SECONDS)):
+                await call.media_setup_resolved.wait()
+        except TimeoutError:
+            pass
 
     async def acknowledge_payment(self, call: RealtimeCall, user: int, device: str, period: int) -> bool:
         if (user != call.payer or call.devices.get(user) != device or call.state != 'accepted'
@@ -362,6 +387,7 @@ class RealtimeCalls:
             log_event(logger, logging.INFO, 'realtime_call.finished', call_id=call.id,
                       outcome=state, reason=reason, media_receivers=len(call.media_receivers))
         call.state = state
+        call.media_setup_resolved.set()
         call.ended_at = now()
         self.active.pop(call.caller, None)
         self.active.pop(call.callee, None)
@@ -457,6 +483,7 @@ class RealtimeCalls:
         async def publish_payment(payment):
             call.payment_ack.clear()
             call.payment = payment
+            call.media_setup_resolved.set()
             self._publish(call)
             async with asyncio.timeout(PAYMENT_ACK_SECONDS):
                 await call.payment_ack.wait()
@@ -591,6 +618,7 @@ class RealtimeCalls:
                 try:
                     async with asyncio.timeout_at(call.media_setup_deadline):
                         await call.media_confirmed.wait()
+                        advance('verify_participants')
                         confirmed = await direct_verification
                 finally:
                     repair.cancel()
@@ -618,8 +646,7 @@ class RealtimeCalls:
                 self._publish(call)
                 async with asyncio.timeout(MEDIA_CONFIRM_SECONDS):
                     await confirm_with_subscription_repair(pair)
-            advance('verify_participants')
-            if not call.subscribe_on_accept:
+                advance('verify_participants')
                 confirmed = await connected(retry=True)
             if call.state != 'accepted':
                 return

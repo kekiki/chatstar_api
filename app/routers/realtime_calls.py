@@ -1,7 +1,7 @@
 """Authenticated signaling and room credentials for LiveKit 1:1 calls."""
 import logging
 import os
-from time import time
+from time import perf_counter, time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -150,33 +150,47 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
     response.headers['Cache-Control'] = 'no-store'
     if data.billing_version != BILLING_VERSION:
         return ok({'state': 'unavailable'})
-    call = sessions.for_user(call_id.hex, user.user_id, device.hex)
+    user_id = user.user_id
+    call = sessions.for_user(call_id.hex, user_id, device.hex)
     if call is None:
         raise HTTPException(404, 'Call not found')
     if data.action == 'accept':
-        sessions.accept(call, user.user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
+        sessions.accept(call, user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
     elif data.action == 'end':
-        sessions.end(call, user.user_id, device.hex, settings)
+        sessions.end(call, user_id, device.hex, settings)
     else:
-        sessions.heartbeat(call, user.user_id, device.hex, settings)
+        sessions.heartbeat(call, user_id, device.hex, settings)
         if data.action == 'mediaReady':
             receipt = MediaReceipt(**data.media_receipt.model_dump()) if data.media_receipt else None
-            sessions.confirm_media(call, user.user_id, device.hex, receipt)
+            accepted = sessions.confirm_media(call, user_id, device.hex, receipt)
+            if accepted and call.subscribe_on_accept:
+                # Return the authoritative open/terminal snapshot if it becomes
+                # available without another HTTP round trip. Release the read
+                # connection before the first debit gets its own transaction.
+                await db.close()
+                started = perf_counter()
+                await sessions.wait_for_media_setup_reply(call)
+                snapshot = sessions.snapshot(call, user_id, device.hex)
+                outcome = ('open' if snapshot.get('media_open') else
+                           'pending' if snapshot['state'] == 'accepted' else 'terminal')
+                log_event(logger, logging.INFO, 'realtime_call.media_receipt_reply', call_id=call.id,
+                          operation='caller' if user_id == call.caller else 'callee', outcome=outcome,
+                          duration_ms=round((perf_counter() - started) * 1000, 2))
+                return ok(snapshot)
     if data.action == 'paymentApplied':
-        user_id = user.user_id
         await db.close()  # The meter uses its own short write transaction.
         acknowledged = data.billing_period is not None and await sessions.acknowledge_payment(
             call, user_id, device.hex, data.billing_period)
         return ok(sessions.snapshot(call, user_id, device.hex) | {'payment_applied': acknowledged})
-    snapshot = sessions.snapshot(call, user.user_id, device.hex)
+    snapshot = sessions.snapshot(call, user_id, device.hex)
     if (data.action == 'warmup' and snapshot['state'] == 'ringing'
-            and user.user_id == call.caller and not call.warmup_issued
+            and user_id == call.caller and not call.warmup_issued
             and not (settings.subscribe_on_accept and call.caller_media_receipt)
             and os.getenv('REALTIME_CALL_WARMUP') == '1'):
         # Only the dialing device may preconnect. The token cannot subscribe
         # and no recipient token is available before that recipient accepts.
         call.warmup_issued = True
-        snapshot.update(settings.join(call.room, user.user_id, warmup=True), billing_version=BILLING_VERSION)
+        snapshot.update(settings.join(call.room, user_id, warmup=True), billing_version=BILLING_VERSION)
     elif data.action in ('join', 'accept') and snapshot['state'] == 'accepted':
-        snapshot.update(settings.join(call.room, user.user_id, subscribe=call.subscribe_on_accept))
+        snapshot.update(settings.join(call.room, user_id, subscribe=call.subscribe_on_accept))
     return ok(snapshot)

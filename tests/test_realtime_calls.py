@@ -358,6 +358,7 @@ def test_receipt_capability_only_opens_subscription_for_selected_accepted_device
                 await update(callee, 'mediaReady')
                 await update(other, 'mediaReady', media_receipt=receipt)
                 assert not store.calls[call_id].media_receivers
+                monkeypatch.setattr('app.realtime_calls.MEDIA_RECEIPT_REPLY_SECONDS', 0)
                 await update(caller, 'mediaReady', media_receipt=receipt)
                 assert store.calls[call_id].media_receipts[1].video_sid == 'TR_v'
                 store.meter.open.assert_not_awaited()
@@ -367,6 +368,123 @@ def test_receipt_capability_only_opens_subscription_for_selected_accepted_device
                 await asyncio.gather(*store.tasks, return_exceptions=True)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome', ['open', 'hangup', 'pending', 'invalid_tracks'])
+def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeypatch, caplog, outcome):
+    from datetime import timedelta
+
+    from app import realtime_calls as service
+    from app.realtime_billing import MeterUpdate, now
+
+    app, store, delivered, _, db = signaling
+    monkeypatch.setenv('REALTIME_CALL_SUBSCRIBE_ON_ACCEPT', '1')
+    monkeypatch.setattr(service, 'MEDIA_DIRECT_REPAIR_DELAYS', ())
+    monkeypatch.setattr(service, 'MEDIA_RECEIPT_REPLY_SECONDS', .02 if outcome == 'pending' else 10)
+
+    def participant(user_id):
+        return {'identity': user_id, 'sid': f'participant-{user_id}', 'permission': {'canSubscribe': True},
+                'tracks': [{'sid': f'video-{user_id}', 'source': 'CAMERA'},
+                           {'sid': f'audio-{user_id}', 'source': 'MICROPHONE'}]}
+
+    def receipt(local, remote):
+        return {'local_sid': f'participant-{local}', 'peer_sid': f'participant-{remote}',
+                'video_sid': f'video-{remote}', 'audio_sid': f'audio-{remote}'}
+
+    async def scenario():
+        verifying, allow_verify = asyncio.Event(), asyncio.Event()
+        debiting, allow_debit = asyncio.Event(), asyncio.Event()
+
+        async def participants(_config, _room):
+            verifying.set()
+            await allow_verify.wait()
+            return {'1': participant('1'), '2': participant('2')}
+
+        async def debit(_call_id):
+            debiting.set()
+            await allow_debit.wait()
+            return MeterUpdate(now() + timedelta(seconds=60), True, 60, True)
+
+        store.meter.open.side_effect = debit
+        monkeypatch.setattr(service.LiveKitConfig, 'participants', participants)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller, callee, other = headers(1), headers(2), headers(2)
+            path = '/api/call/realtime'
+            invite = (await client.post(path, headers=caller, json={
+                'peer_id': 2, 'billing_version': 3, 'media_receipts': True,
+            })).json()['data']
+            call = store.calls[invite['call_id']]
+
+            async def update(device, action, **fields):
+                return (await client.post(f'{path}/{call.id}', headers=device,
+                                          json={'action': action, 'billing_version': 3, **fields})).json()['data']
+
+            jobs = []
+            try:
+                await update(callee, 'accept', media_receipts=True)
+                # Drop all subsequent notifications. No status request is issued.
+                delivered.return_value = 0
+                db.close.reset_mock()
+                assert (await update(other, 'mediaReady', media_receipt=receipt(2, 1)))['state'] == 'handled_elsewhere'
+                assert (await update(callee, 'mediaReady'))['media_open'] is False
+                db.close.assert_not_awaited()
+
+                first = asyncio.create_task(update(caller, 'mediaReady', media_receipt=receipt(1, 2)))
+                jobs.append(first)
+                await verifying.wait()
+                assert call.media_receivers == {1}
+                db.close.assert_awaited_once()
+                store.meter.open.assert_not_awaited()
+                if outcome == 'pending':
+                    data = await first
+                    assert data['media_open'] is False and data['media_verifying'] is True
+                    return
+                assert not first.done()
+                if outcome == 'hangup':
+                    await update(callee, 'end')
+                    assert (await first)['state'] == 'ended'
+                    store.meter.open.assert_not_awaited()
+                    return
+
+                peer_receipt = receipt(2, 1)
+                if outcome == 'invalid_tracks':
+                    peer_receipt['video_sid'] = 'wrong-track'
+                second = asyncio.create_task(update(callee, 'mediaReady', media_receipt=peer_receipt))
+                jobs.append(second)
+                await call.media_confirmed.wait()
+                store.meter.open.assert_not_awaited()
+                allow_verify.set()
+                if outcome == 'invalid_tracks':
+                    assert all(data['state'] == 'media_failed' for data in await asyncio.gather(first, second))
+                    store.meter.open.assert_not_awaited()
+                    return
+
+                await debiting.wait()
+                assert not first.done() and not second.done()
+                assert call.payment is None
+                allow_debit.set()
+                payer, peer = await asyncio.gather(first, second)
+                assert payer['media_open'] and peer['media_open']
+                assert payer['payment']['billing_period'] == 1 and 'payment' not in peer
+                assert all('token' not in data and 'media_receipt' not in data for data in (payer, peer))
+                store.meter.open.assert_awaited_once_with(call.id)
+                assert not call.payment_ack.is_set()
+                assert (await update(caller, 'paymentApplied', billing_period=1))['payment_applied']
+            finally:
+                if call.state == 'accepted':
+                    await update(caller, 'end')
+                await asyncio.gather(*jobs, *tuple(store.tasks), return_exceptions=True)
+
+    async def run():
+        async with asyncio.timeout(2):
+            await scenario()
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(run())
+    replies = [record for record in caplog.records if record.getMessage() == 'realtime_call.media_receipt_reply']
+    assert len(replies) == (2 if outcome in ('open', 'invalid_tracks') else 1)
+    assert all(record.event_fields['outcome'] == ('terminal' if outcome in ('hangup', 'invalid_tracks') else outcome)
+               for record in replies)
 
 
 def test_decline_cancel_timeout_and_unavailable(signaling, caplog):

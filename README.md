@@ -65,6 +65,7 @@ OPENAI_MODEL=gpt-4o-mini
 - `LOG_FORMAT`：`console`（默认）或 `json`。
 - `LOG_LEVEL`：`DEBUG`、`INFO`（默认）、`WARNING`、`ERROR` 或 `CRITICAL`。`DEBUG` 会额外显示资产流水记录等细节。
 - 请求日志不包含原始查询参数、请求体、认证头或客户端 IP。支付、聊天和外部服务事件只记录排查需要的元数据；异常日志保留类型和栈帧，不打印原始异常内容。此设置不删除旧日志。
+- 实时通话直订阅模式中，`mediaReady` 最多等待 1.5 秒，双端回执验证和首笔结算完成后可以直接返回 `media_open`。超时则继续靠 WebSocket 和状态查询，不改变计费规则。按 `call_id` 对照 `realtime_call.media_receipt`、`realtime_call.setup_phase` 和 `realtime_call.media_receipt_reply`，区分等待双端回执、房间验证、首笔扣费与回执响应。
 
 在仓库根目录（已激活 `.venv`）运行：
 
