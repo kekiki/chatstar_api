@@ -312,6 +312,8 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
 ])
 def test_receipt_capability_only_opens_subscription_for_selected_accepted_devices(
         signaling, monkeypatch, caller_support, callee_support, enabled):
+    from app.realtime_calls import MEDIA_ACCEPT_TO_CONFIRM_SECONDS
+
     app, store, delivered, _, _ = signaling
     monkeypatch.setenv('REALTIME_CALL_SUBSCRIBE_ON_ACCEPT', str(int(enabled)))
     monkeypatch.setenv('REALTIME_CALL_WARMUP', '0')
@@ -332,9 +334,11 @@ def test_receipt_capability_only_opens_subscription_for_selected_accepted_device
             assert 'token' not in await update(caller, 'join')
             assert 'token' not in await update(callee, 'join')
             accepted = await update(callee, 'accept', media_receipts=callee_support)
+            deadline = store.calls[call_id].media_setup_deadline
             assert 'token' not in await update(other, 'join')
             fast = enabled and caller_support and callee_support
-            for data in (accepted, await update(caller, 'join')):
+            joined = await update(caller, 'join')
+            for data in (accepted, joined):
                 claims = jwt.decode(data['token'], 'test-livekit-secret', algorithms=['HS256'])
                 assert claims['video']['canSubscribe'] is fast
                 assert data.get('media_receipt_required', False) is fast
@@ -345,7 +349,11 @@ def test_receipt_capability_only_opens_subscription_for_selected_accepted_device
                     assert retry['video'] == claims['video']
                 else:
                     assert 'retry_token' not in data
+                    assert 'media_setup_remaining_ms' not in data
+            assert store.calls[call_id].media_setup_deadline == deadline
             if fast:
+                assert (0 < joined['media_setup_remaining_ms'] <= accepted['media_setup_remaining_ms']
+                        <= MEDIA_ACCEPT_TO_CONFIRM_SECONDS * 1000)
                 receipt = dict(local_sid='PA_a', peer_sid='PA_b', video_sid='TR_v', audio_sid='TR_a')
                 await update(callee, 'mediaReady')
                 await update(other, 'mediaReady', media_receipt=receipt)

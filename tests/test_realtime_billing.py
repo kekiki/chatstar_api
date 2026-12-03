@@ -316,7 +316,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
     'one_receiver', 'no_ack', 'connected',
     'permission_revoked', 'subscription_retry_and_repair', 'auto_subscribed', 'explicit_fallback',
     'direct_receipts', 'direct_repair', 'stale_direct_receipt', 'replaced_direct_participant',
-    'direct_one_receiver', 'replaced_legacy_track', 'direct_retry_identity',
+    'direct_one_receiver', 'replaced_legacy_track', 'direct_retry_identity', 'direct_stale_snapshot',
 ])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
@@ -335,7 +335,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
     if outcome == 'explicit_fallback':
         monkeypatch.setattr(service, 'MEDIA_AUTO_SUBSCRIBE_GRACE_SECONDS', 0.1)
     monkeypatch.setattr(service, 'MEDIA_SETUP_POLL_SECONDS', 0.01)
-    monkeypatch.setattr(service, 'MEDIA_DIRECT_REPAIR_DELAYS', (0.1,))
+    monkeypatch.setattr(service, 'MEDIA_DIRECT_REPAIR_DELAYS', () if outcome == 'direct_stale_snapshot' else (0.1,))
     if outcome == 'direct_one_receiver':
         monkeypatch.setattr(service, 'MEDIA_ACCEPT_TO_CONFIRM_SECONDS', 0.2)
 
@@ -360,6 +360,8 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
         grants = {1: 0, 2: 0}
         repaired = asyncio.Event()
         sampled_missing_camera = asyncio.Event()
+        sampled_stale_pair = asyncio.Event()
+        return_stale_pair = asyncio.Event()
 
         async def grant(_room, user, _peer):
             grants[user] += 1
@@ -381,6 +383,13 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 return {'1': pair['1']}
             if outcome == 'room_service_timeout':
                 raise httpx.ReadTimeout('RoomService unavailable throughout setup')
+            if outcome == 'direct_stale_snapshot' and times_called == 1:
+                # The caller sees the callee's tracks, but the caller's audio
+                # is not yet in the sample taken before the callee's receipt.
+                stale_pair = pair | {'1': pair['1'] | {'tracks': pair['1']['tracks'][:1]}}
+                sampled_stale_pair.set()
+                await return_stale_pair.wait()
+                return stale_pair
             if outcome == 'callee_ended_during_setup':
                 sampled_missing_camera.set()
                 return {**pair, '2': {'tracks': [{'source': 2}]}}
@@ -433,6 +442,8 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                         async with asyncio.timeout(1):
                             while config.participants.await_count == 0:
                                 await asyncio.sleep(.001)
+                    if outcome == 'direct_stale_snapshot':
+                        await sampled_stale_pair.wait()
                     assert call.media_receivers == {1}
                     async with factory() as db:
                         assert await db.scalar(select(Transaction)) is None
@@ -451,8 +462,11 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                         pair['2']['sid'] = 'replacement-participant'
                     if outcome not in ('one_receiver', 'direct_one_receiver'):
                         store.confirm_media(call, 2, 'b', callee_receipt)
+                    if outcome == 'direct_stale_snapshot':
+                        return_stale_pair.set()
                 success = permission_first or outcome in (
                     'connected', 'subscription_retry_and_repair', 'direct_receipts', 'direct_repair', 'direct_retry_identity',
+                    'direct_stale_snapshot',
                 )
                 if success:
                     while call.payment is None and call.state == 'accepted':
@@ -492,7 +506,8 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                            'auto_subscribed': [-1, 600], 'explicit_fallback': [-1, 600],
                            'direct_receipts': [-1, 600], 'direct_repair': [-1, 600],
                            'stale_direct_receipt': [], 'replaced_direct_participant': [],
-                           'direct_one_receiver': [], 'replaced_legacy_track': [], 'direct_retry_identity': [-1, 600]}
+                           'direct_one_receiver': [], 'replaced_legacy_track': [], 'direct_retry_identity': [-1, 600],
+                           'direct_stale_snapshot': [-1, 600]}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == success
             config.delete_room.assert_awaited_once_with(call.room)
@@ -519,6 +534,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
         'replaced_direct_participant': ('verify_participants', 2),
         'direct_one_receiver': ('confirm_media_timeout', 1),
         'direct_retry_identity': ('caller_ended', 2),
+        'direct_stale_snapshot': ('caller_ended', 2),
         'replaced_legacy_track': ('verify_participants', 2),
     }
     finished, = [record.event_fields for record in caplog.records
