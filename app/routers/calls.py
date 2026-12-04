@@ -1,6 +1,6 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from typing import Optional
 
 from app.call_fees import (
@@ -528,8 +528,12 @@ async def get_call_records(
     if target_user_id != user.user_id:
         raise HTTPException(status_code=403, detail="Permission denied")
 
+    # For RTC, user_id is the payer even when the anchor initiated the call.
+    # Simulated calls only involve the viewer and stay in their history.
     base_query = select(Call).where(
-        Call.user_id == target_user_id, Call.call_type != CALL_TYPE_LIVE,
+        or_(Call.user_id == target_user_id,
+            (Call.anchor_id == target_user_id) & Call.call_type.in_(RTC_CALL_TYPES)),
+        Call.call_type != CALL_TYPE_LIVE,
         ~select(SimulatedBilling.call_id).where(
             SimulatedBilling.call_id == Call.id, SimulatedBilling.billing_period == 0,
         ).correlate(Call).exists(),
@@ -540,14 +544,16 @@ async def get_call_records(
     )
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
+    peer_id_column = case((Call.user_id == target_user_id, Call.anchor_id), else_=Call.user_id)
     result = await db.execute(
-        base_query.add_columns(SimulatedBilling).outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
+        base_query.add_columns(SimulatedBilling, peer_id_column)
+        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
         .order_by(Call.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
     )
     calls = result.all()
 
     # 批量取对端用户信息，避免 N+1 查询
-    peer_ids = list({call.anchor_id for call, _ in calls if call.anchor_id})
+    peer_ids = {peer_id for _, _, peer_id in calls if peer_id}
     peers = {}
     if peer_ids:
         peer_result = await db.execute(select(User).where(User.user_id.in_(peer_ids)))
@@ -556,8 +562,8 @@ async def get_call_records(
     online_statuses = await get_user_online_statuses(db, list(peers.values()))
 
     items = []
-    for call, billing in calls:
-        peer = peers.get(call.anchor_id)
+    for call, billing, peer_id in calls:
+        peer = peers.get(peer_id)
         duration_seconds = 0
         if call.is_ended and call.created_time and call.updated_time:
             if billing is not None:
@@ -565,23 +571,9 @@ async def get_call_records(
             else:
                 duration_seconds = max(0, int((call.updated_time - call.created_time).total_seconds()))
 
-        if peer is None:
-            items.append({
-                "call_id": call.id,
-                "peer_id": call.anchor_id,
-                "call_type": call.call_type,
-                "is_ended": call.is_ended,
-                "is_paid": call.is_paid,
-                "duration_seconds": duration_seconds,
-                "created_time": int(call.created_time.timestamp()) if call.created_time else None,
-                "updated_time": int(call.updated_time.timestamp()) if call.updated_time else None,
-                "peer_info": None,
-            })
-            continue
-
         items.append({
             "call_id": call.id,
-            "peer_id": call.anchor_id,
+            "peer_id": peer_id,
             "call_type": call.call_type,
             "is_ended": call.is_ended,
             "is_paid": call.is_paid,
@@ -595,7 +587,7 @@ async def get_call_records(
                 "gender": peer.gender,
                 "is_real": bool(peer.is_real),
                 "online_status": online_statuses[peer.user_id],
-            } if peer else None,
+            } if peer is not None else None,
         })
 
     return {

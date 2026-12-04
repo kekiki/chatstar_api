@@ -929,6 +929,51 @@ def test_websocket_does_not_count_anchors_or_invalid_tokens(activity_api):
     assert api.rows() == []
 
 
+def test_call_records_show_realtime_calls_to_both_participants(activity_api):
+    from app.call_fees import CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH
+    from app.models import Call, RealtimeBilling, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add(User(user_id=44, is_anchor=True, login_session_id="fixture"))
+            for call_id, call_type, anchor_id in (
+                (1, CALL_TYPE_RTC, 43),
+                (2, CALL_TYPE_RTC_MATCH, 43),
+                (3, CALL_TYPE_RTC, 43),
+                (4, CALL_TYPE_CALL, 43),
+                (5, CALL_TYPE_LIVE, 43),
+                (6, CALL_TYPE_RTC, 44),
+            ):
+                db.add(Call(id=call_id, user_id=42, anchor_id=anchor_id, call_type=call_type,
+                            created_time=datetime(2026, 1, 1, 0, call_id), is_ended=True))
+            for call_id, caller_id, callee_id in ((1, 43, 42), (2, 42, 43), (3, 42, 43), (6, 42, 44)):
+                db.add(RealtimeBilling(session_id=f"rtc-{call_id}", call_id=call_id,
+                                       caller_id=caller_id, callee_id=callee_id, payer_id=42,
+                                       is_match=call_id == 2, price=600, opened=True,
+                                       billing_period=1, applied_period=0 if call_id == 3 else 1))
+
+    api.client.portal.call(seed)
+    anchor_headers = {"Authorization": f"Bearer {api.token(43)}"}
+
+    def history(headers, **params):
+        response = api.client.get("/api/call/records", headers=headers, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    def entries(history_page):
+        return [(item["call_id"], item["peer_id"], item["peer_info"]["user_id"])
+                for item in history_page["items"]]
+
+    assert entries(history(api.headers)) == [(6, 44, 44), (4, 43, 43), (2, 43, 43), (1, 43, 43)]
+    first_page = history(anchor_headers, page_size=1)
+    assert first_page["total"] == first_page["total_pages"] == 2
+    assert entries(first_page) == [(2, 42, 42)]
+    assert entries(history(anchor_headers, user_id=43, page=2, page_size=1)) == [(1, 42, 42)]
+    assert api.client.get("/api/call/records", headers=anchor_headers, params={"user_id": 42}).status_code == 403
+
+
 def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, monkeypatch):
     from app import presence
     from app.models import Call, Media, User, UserFollow
