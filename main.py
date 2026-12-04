@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from time import perf_counter
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 # from fastapi.staticfiles import StaticFiles
@@ -17,8 +17,9 @@ from app import models
 from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
-from app.routers import auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
+from app.routers import android_restore, auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
 from app.runtime_observability import monitor_runtime
+from app.security.android_restore import PACKAGE, fingerprints
 from app.ws_manager import ws_manager
 
 
@@ -97,6 +98,18 @@ async def home():
 async def health_check():
     return {"status": "ok"}
 
+@api.get("/.well-known/assetlinks.json", include_in_schema=False)
+async def android_asset_links(response: Response):
+    values = fingerprints()
+    if not values:
+        raise HTTPException(404, "Android Restore Credentials is not enabled")
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return [{
+        "relation": ["delegate_permission/common.get_login_creds"],
+        "target": {"namespace": "android_app", "package_name": PACKAGE, "sha256_cert_fingerprints": list(values)},
+    }]
+
+
 # # ===================== Mount files =====================
 # # static 
 # api.mount("/static", StaticFiles(directory="web"), name="static")
@@ -104,6 +117,7 @@ async def health_check():
 
 # ===================== Register routers =====================
 api.include_router(auth.router)
+api.include_router(android_restore.router)
 api.include_router(users.router)
 api.include_router(web.router)
 api.include_router(orders.router)

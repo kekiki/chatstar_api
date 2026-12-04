@@ -10,6 +10,8 @@ LOG_FORMAT = "json"
 LOG_LEVEL = "INFO"
 GOOGLE_SERVICE_ACCOUNT_FILE = "/app/secrets/google-play-service-account.json"
 LOGIN_TRUST_FLY_PROXY = "1"
+# Google Play app signing certificates for Android Restore Credentials.
+ANDROID_RESTORE_SHA256_CERT_FINGERPRINTS = "4B:24:0C:8C:2A:F9:C1:42:D1:A8:B6:F6:F4:61:FF:BD:F0:55:4B:5C:42:4D:F1:A8:7A:29:25:80:38:7E:E8:45,83:D5:48:DD:AB:27:C0:4C:D6:76:1F:0E:6F:F7:95:74:C5:D0:B5:CC:2E:D1:F9:FC:92:BA:C5:E8:25:B1:08:A9,3A:6E:48:97:EF:9E:40:E5:76:44:95:76:C4:5B:EA:94:78:92:BC:19:7C:8B:1B:C8:81:C7:15:92:48:E7:97:28"
 # Keep in sync with https://www.cloudflare.com/ips/ for the public API's Cloudflare ingress.
 LOGIN_CLOUDFLARE_NETWORKS = """
 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18

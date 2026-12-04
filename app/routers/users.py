@@ -2,7 +2,7 @@
 User information routes.
 """
 
-from fastapi import APIRouter, Depends, Query, HTTPException
+from fastapi import APIRouter, Depends, Header, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import desc, asc, func, select, delete
 
@@ -23,6 +23,7 @@ from app.profile_languages import PROFILE_LANGUAGES
 from app.models import Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
+from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
 from app.translator import Translator
 from app.r2_client import get_r2_client
 
@@ -112,13 +113,17 @@ async def set_user_attribution(
 
 
 @router.post("/user/setPassword")
-async def set_password(data: SetPasswordRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
-    """Set user password"""
+async def set_password(data: SetPasswordRequest, authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
+    """Set user password and invalidate old restore credentials."""
+    user = await lock_current_session(db, authorization)
+    await revoke_restore_key(db, user.id)
     user.password = get_hash(data.password)
     return {"code": 200, "data": {"message": "Password set successfully"}}
 
-async def _delete_user_related_records(db: AsyncSession, user_id: int):
-    """Delete records related to the user: chat messages, calls, task records and reports."""
+async def _delete_user_related_records(db: AsyncSession, user: User):
+    """Delete records related to the user, including Android restore credentials."""
+    user_id = user.user_id
+    await revoke_restore_key(db, user.id)
     await db.execute(delete(ChatMessage).where(
         (ChatMessage.sender_id == user_id) | (ChatMessage.receiver_id == user_id)
     ))
@@ -132,9 +137,10 @@ async def _delete_user_related_records(db: AsyncSession, user_id: int):
 
 
 @router.post("/user/deleteAccount")
-async def delete_account(user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
+async def delete_account(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
     """Delete the current user's account."""
-    await _delete_user_related_records(db, user.user_id)
+    user = await lock_current_session(db, authorization)
+    await _delete_user_related_records(db, user)
     await db.delete(user)
     log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="session")
     return {"code": 200, "data": {"message": "Account deleted successfully"}}
@@ -142,7 +148,8 @@ async def delete_account(user: User = Depends(current_user), db: AsyncSession = 
 @router.post("/user/deleteAccountWithAccountPassword")
 async def delete_account_with_account_password(data: DeleteAccountWithAccountPasswordRequest, db: AsyncSession = Depends(get_db, scope="function")):
     """Delete account with user_id and password."""
-    result = await db.execute(select(User).where(User.user_id == data.username))
+    await begin_auth_write(db)
+    result = await db.execute(select(User).where(User.user_id == data.username).with_for_update())
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -150,7 +157,7 @@ async def delete_account_with_account_password(data: DeleteAccountWithAccountPas
     if not user.password or not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
     
-    await _delete_user_related_records(db, user.user_id)
+    await _delete_user_related_records(db, user)
     await db.delete(user)
     log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="password")
     return {"code": 200, "data": {"message": "Account deleted successfully"}}

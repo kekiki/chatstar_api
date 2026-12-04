@@ -21,3 +21,4 @@ openai
 pydantic
 faker
 uvloop
+webauthn>=2.8,<3

@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from sqlalchemy import func, or_, select, text
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from faker import Faker
@@ -25,6 +25,7 @@ from app.models.black_white import BlackWhiteStatus
 from app.profile_languages import PROFILE_LANGUAGES
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
+from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
 from app.security.client_ip import ip_list_keys, login_client_ip
 from app.security.google_identity import (
     GoogleIdentity, GoogleIdentityInvalid, GoogleIdentityUnavailable, verify_google_identity,
@@ -305,14 +306,17 @@ async def _query_user(
 
 
 async def _login_response(db: AsyncSession, user: User, user_dict: dict,
-                          background_tasks: BackgroundTasks, method: str, *, registered: bool = False):
+                          background_tasks: BackgroundTasks, method: str, *, registered: bool = False,
+                          keep_restore_key: bool = False):
     user_id, is_anchor = user.user_id, user.is_anchor
     previous_session = None
     if not registered:
         # Serialize with other logins and with WebSocket registration, even across workers.
         previous_session = await db.scalar(
-            select(User.login_session_id).where(User.user_id == user_id).with_for_update()
+            select(User.login_session_id).where(User.id == user.id).with_for_update()
         )
+    if not registered and not keep_restore_key:
+        await revoke_restore_key(db, user.id)
     session_id = uuid4().hex
     user.login_session_id = session_id
     token = create_token({"sub": str(user_id), "sid": session_id})
@@ -346,6 +350,7 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
     source = await _login_source(request, db)
     user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
     if user is not None:
+        await begin_auth_write(db)
         user_dict = await _query_user(request, db, source, user)
         return await _login_response(db, user, user_dict, background_tasks, "google")
 
@@ -369,6 +374,7 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
         await db.rollback()
         # A simultaneous first login can win the unique insert. Re-read the
         # winner from a fresh transaction before issuing a session.
+        await begin_auth_write(db)
         user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
         if user is None:
             raise
@@ -385,9 +391,7 @@ async def login_guest(
 ):
     """Sign in or register a guest using the device-id request header."""
     dialect = db.get_bind().dialect.name
-    if dialect == "sqlite":
-        # SQLite takes a database write lock before the lookup and insert.
-        await db.execute(text("BEGIN IMMEDIATE"))
+    await begin_auth_write(db)
     source = await _login_source(request, db)
     if dialect == "postgresql":
         # Serialize registrations for the same device across API workers.
@@ -412,9 +416,10 @@ async def login_guest(
 @router.post("/auth/loginPassword")
 async def login_password(request: Request, data: PasswordLoginRequest, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
     """Login using user_id and password."""
+    await begin_auth_write(db)
     source = await _login_source(request, db)
 
-    result = await db.execute(select(User).where(User.user_id == data.user_id))
+    result = await db.execute(select(User).where(User.user_id == data.user_id).with_for_update())
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
@@ -427,3 +432,14 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
 
     user_dict = await _query_user(request, db, source, user)
     return await _login_response(db, user, user_dict, background_tasks, "password")
+
+
+@router.post("/auth/logout")
+async def logout(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
+    user = await lock_current_session(db, authorization)
+    user_id, previous_session = user.user_id, user.login_session_id
+    await revoke_restore_key(db, user.id)
+    user.login_session_id = None
+    await db.commit()
+    await ws_manager.revoke_session(user_id, previous_session)
+    return {"code": 200}
