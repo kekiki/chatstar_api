@@ -119,7 +119,8 @@ def _upgrade_call_billing(sync_conn):
     for table, ddl in {
         'realtime_call_billing': {'payer_id': 'INTEGER', 'last_renewed_at': 'TIMESTAMP',
                                   'previous_paid_until': 'TIMESTAMP', 'billing_period': 'INTEGER',
-                                  'applied_period': 'INTEGER'},
+                                  'applied_period': 'INTEGER',
+                                  'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
                       'legacy_paid_until': 'TIMESTAMP'},
@@ -215,10 +216,12 @@ def _upgrade_media_playback(sync_conn):
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
+    from sqlalchemy import text
     from app.welcome_rewards import backfill_claimed_devices
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("INSERT INTO host_settlement_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_user_presence)

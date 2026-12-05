@@ -18,8 +18,9 @@ from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.private_playback import validate_private_playback_settings
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
-from app.routers import android_restore, auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
+from app.routers import android_restore, auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn, hosts
 from app.runtime_observability import monitor_runtime
+from app.host_settlement import monitor_host_settlements
 from app.security.android_restore import PACKAGE, fingerprints
 from app.ws_manager import ws_manager
 
@@ -50,7 +51,7 @@ async def lifespan(app: FastAPI):
     async with httpx.AsyncClient(timeout=4, limits=limits) as client:
         app.state.livekit_http = client
         tasks = [asyncio.create_task(monitor()) for monitor in (
-            ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime,
+            ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime, monitor_host_settlements,
         )]
         try:
             try:
@@ -128,6 +129,7 @@ api.include_router(users.router)
 api.include_router(web.router)
 api.include_router(orders.router)
 api.include_router(gifts.router)
+api.include_router(hosts.router)
 api.include_router(tasks.router)
 api.include_router(chat.router)
 api.include_router(social.router)

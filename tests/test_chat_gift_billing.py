@@ -394,3 +394,17 @@ def test_completed_gift_updates_task_progress(billing_api):
 
     assert response.json()["code"] == 200
     assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
+
+
+def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
+    billing_api.query("INSERT INTO host_settlement_config (id, diamonds_per_usd) VALUES (1, 1000)")
+    billing_api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+        SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id=30""")
+    response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 1})
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert billing_api.query('SELECT diamonds, usd_micros, kind FROM host_earnings') == [(15, 7500, 'gift')]
+    assert billing_api.query('SELECT balance FROM app_users WHERE user_id=30') == [(0,)]
+    billing_api.query("UPDATE host_applications SET status='paused'")
+    response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30})
+    assert response.status_code == 409
+    assert billing_api.query('SELECT COUNT(*) FROM host_earnings') == [(1,)]

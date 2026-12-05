@@ -4,7 +4,7 @@ User information routes.
 
 from fastapi import APIRouter, Depends, Header, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import desc, asc, func, select, delete
+from sqlalchemy import desc, asc, func, select, delete, update
 
 import logging
 import random
@@ -20,7 +20,7 @@ from app.logging_config import log_event
 from app.online_status import LIVE
 from app.presence import get_user_online_statuses
 from app.profile_languages import PROFILE_LANGUAGES
-from app.models import Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
+from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
 from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
@@ -124,6 +124,10 @@ async def _delete_user_related_records(db: AsyncSession, user: User):
     """Delete records related to the user, including Android restore credentials."""
     user_id = user.user_id
     await revoke_restore_key(db, user.id)
+    application_filter = (HostApplication.account_id == user.id, HostApplication.user_id == user_id)
+    await db.execute(delete(HostApplication).where(*application_filter,
+                                                 ~HostApplication.status.in_(['active', 'paused', 'closed'])))
+    await db.execute(update(HostApplication).where(*application_filter).values(status='closed', contact_email=None))
     await db.execute(delete(ChatMessage).where(
         (ChatMessage.sender_id == user_id) | (ChatMessage.receiver_id == user_id)
     ))

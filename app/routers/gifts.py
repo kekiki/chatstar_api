@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
+from app.host_settlement import host_status, record_earning
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
 from app.models import Gift, GiftRecord, User
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
@@ -71,6 +72,10 @@ async def send_gift(
         wallets[wallet_id] = wallet
     user = wallets[user.user_id]
     receiver = wallets[data.user_id]
+    status = await host_status(db, receiver)
+    if status in ('paused', 'closed'):
+        raise HTTPException(409, "This host is not accepting gifts")
+    managed = status == 'active'
     total_cost = gift.gift_price * data.num
     if (user.balance or 0) < total_cost:
         log_event(logger, logging.INFO, "gift.rejected", user_id=user.user_id, reason="insufficient_balance")
@@ -78,7 +83,7 @@ async def send_gift(
 
     user.balance = (user.balance or 0) - total_cost
     await add_transaction(user, -total_cost, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_GIFT, db=db)
-    if receiver.is_anchor:
+    if receiver.is_anchor and not managed:
         receiver.balance = (receiver.balance or 0) + total_cost
         await add_transaction(receiver, total_cost, asset_type=ASSET_DIAMOND,
                               transaction_type=TRANSACTION_GIFT, db=db, notify=False)
@@ -97,11 +102,15 @@ async def send_gift(
         message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
 
+    if managed:
+        await record_earning(db, receiver, kind="gift", source_key=f"gift:{record.id}",
+                             diamonds=total_cost, recognized=True,
+                             gift_quantity=data.num, gift_unit_diamonds=gift.gift_price)
     message_id = message.id if message is not None else None
     gift_sender_id = user.user_id
     anchor_id = receiver.user_id
     gift_id = gift.id
-    receiver_is_anchor = bool(receiver.is_anchor)
+    receiver_is_anchor = bool(receiver.is_anchor) and not managed
     receiver_assets = userinfo_assets_payload(receiver) if receiver_is_anchor else None
 
     await db.commit()

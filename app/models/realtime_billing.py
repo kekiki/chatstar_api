@@ -1,5 +1,5 @@
 """Persistent metering and room cleanup state (signaling remains process-local)."""
-from sqlalchemy import Boolean, Column, DateTime, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, Integer, String, false
 
 from app.database import Base
 
@@ -24,6 +24,7 @@ class RealtimeBilling(Base):
     first_seconds = Column(Integer)
     first_asset = Column(Integer)
     first_amount = Column(Integer)
+    host_usd_managed = Column(Boolean, nullable=False, server_default=false())
     opened = Column(Boolean, nullable=False, default=False)
     finished = Column(Boolean, nullable=False, default=False)
     room_closed = Column(Boolean, nullable=False, default=False, index=True)

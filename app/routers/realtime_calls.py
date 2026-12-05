@@ -12,11 +12,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.host_settlement import not_paused
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
-from app.models import User
+from app.models import HostApplication, User
 from app.models.user_block import UserBlock
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
@@ -110,7 +111,11 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == user.user_id),
     )).correlate(User).exists()
     opposite_role = User.is_anchor.is_not(True) if caller_is_anchor else User.is_anchor.is_(True)
-    query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked)
+    query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked, not_paused(User))
+    if caller_is_anchor:
+        query = query.where(~select(HostApplication.account_id).where(
+            HostApplication.user_id == user.user_id, HostApplication.status == 'paused'
+        ).exists())
     if random_target:
         query = query.where(User.do_not_disturb_until <= int(time()))
         if caller_price is None:

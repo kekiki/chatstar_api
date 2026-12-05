@@ -12,6 +12,7 @@ from app.call_fees import (
     change_anchor_income, initial_debit, refund_call_debit,
 )
 from app.models import Call, RealtimeBilling
+from app.host_settlement import discard_segment, host_status, is_paused, recognize_segment, record_earning
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
 from app.models.transaction import ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
@@ -68,7 +69,7 @@ class RealtimeMeter:
                 return self._snapshot(row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
-            if payer is None:
+            if payer is None or anchor is None or await is_paused(db, anchor):
                 return None
             debit = initial_debit(payer, row.price, row.is_match)
             if debit is None:
@@ -86,8 +87,12 @@ class RealtimeMeter:
             row.billing_period = 1
             row.applied_period = 0
             await apply_call_debit(db, payer, debit, row.is_match, notify=False)
-            income = anchor_income(debit, row.price, is_match=row.is_match, first=True)
+            row.host_usd_managed = await host_status(db, anchor) == 'active'
+            income = 0 if row.host_usd_managed else anchor_income(debit, row.price, is_match=row.is_match, first=True)
             await change_anchor_income(db, anchor, income, row.is_match)
+            if row.host_usd_managed and not row.is_match and debit.asset == ASSET_DIAMOND:
+                await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
+                                     diamonds=debit.amount, recognized=False)
             wallets = [payer] if debit.amount else []
             if income:
                 wallets.append(anchor)
@@ -106,7 +111,8 @@ class RealtimeMeter:
                 return self._snapshot(row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
-            if payer is None or (payer.balance or 0) < row.price:
+            if (payer is None or anchor is None or (payer.balance or 0) < row.price
+                    or await is_paused(db, anchor)):
                 return None
             debit = CallDebit(ASSET_DIAMOND, row.price, 60)
             call = await db.get(Call, row.call_id)
@@ -116,9 +122,13 @@ class RealtimeMeter:
             row.paid_until = row.last_renewed_at + dt.timedelta(seconds=60)
             call.is_paid = True
             await apply_call_debit(db, payer, debit, row.is_match, notify=False)
-            await change_anchor_income(db, anchor, debit.amount, row.is_match)
+            if row.host_usd_managed:
+                await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:{row.billing_period}',
+                                     diamonds=debit.amount, recognized=False)
+            else:
+                await change_anchor_income(db, anchor, debit.amount, row.is_match)
             if debit.amount:
-                wallets = [payer, anchor]
+                wallets = [payer] if row.host_usd_managed else [payer, anchor]
             result = self._snapshot(row)
         await self._notify(*wallets)
         return result
@@ -129,6 +139,8 @@ class RealtimeMeter:
             row = await self._locked_meter(db, session_id)
             if row is None or row.finished or not row.opened or row.billing_period != period:
                 return False
+            if row.host_usd_managed and row.applied_period != period:
+                await recognize_segment(db, session_id, period)
             row.applied_period = period
             return True
 
@@ -144,12 +156,15 @@ class RealtimeMeter:
             call = await db.get(Call, row.call_id)
             payer_id, anchor_id = self._parties(row)
             pending = row.billing_period is not None and row.applied_period != row.billing_period
+            if pending and row.host_usd_managed:
+                await discard_segment(db, session_id, row.billing_period)
             if row.opened and not (pending and row.billing_period == 1):
                 if pending:
                     # The new period committed, but the payer never confirmed it.
                     # This decision does not depend on process-local call state.
                     wallets = await self._reverse(db, row, payer_id, anchor_id,
-                                                  CallDebit(ASSET_DIAMOND, row.price, 60), row.price)
+                                                  CallDebit(ASSET_DIAMOND, row.price, 60),
+                                                  0 if row.host_usd_managed else row.price)
                     row.paid_until = row.previous_paid_until
                     row.billing_period = row.applied_period
                     call.is_paid = row.applied_period > 1 or (not row.is_match and row.first_asset == ASSET_DIAMOND)
@@ -165,7 +180,8 @@ class RealtimeMeter:
                 # A never-acknowledged first segment (or a pre-v2 pending debit)
                 # does not count as a call and must credit back both wallets.
                 debit = self._first_debit(row)
-                income = anchor_income(debit, row.price, is_match=row.is_match, first=True) if row.opened else 0
+                income = (anchor_income(debit, row.price, is_match=row.is_match, first=True)
+                          if row.opened and not row.host_usd_managed else 0)
                 wallets = await self._reverse(db, row, payer_id, anchor_id, debit, income)
                 await db.delete(call)
                 row.call_id = None

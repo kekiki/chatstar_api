@@ -4,6 +4,7 @@ from sqlalchemy import case, func, or_, select, update
 from typing import Optional
 
 from app import config
+from app.host_settlement import host_status, not_managed_host
 from app.call_fees import (
     CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
@@ -152,7 +153,7 @@ async def prepare_call(
     is_match = data.call_type == CALL_TYPE_MATCH
     query = select(Media, User.call_price).join(User, User.user_id == Media.user_id).where(
         Media.video_type == 1, Media.is_video.is_(True), _video_available(),
-        User.is_anchor.is_(True), User.call_price >= 0,
+        User.is_anchor.is_(True), User.call_price >= 0, not_managed_host(User),
     )
     if not is_match:
         query = query.where(Media.user_id == data.peer_id)
@@ -188,12 +189,18 @@ async def createCall(
     if data.call_type != CALL_TYPE_LIVE and user.is_anchor:
         raise HTTPException(status_code=400, detail="Simulated calls require a regular payer")
 
+    if data.call_type != CALL_TYPE_MATCH:
+        peer = await db.scalar(select(User).where(User.user_id == data.peer_id))
+        if peer is not None and await host_status(db, peer) in ('active', 'paused', 'closed'):
+            raise HTTPException(409, 'This host can only be reached through real-time calls')
+
     used_card = False
     call_price = 0
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
         media_result = await db.execute(select(Media).join(User, User.user_id == Media.user_id).where(
-            Media.video_type == 1, Media.is_video.is_(True), _video_available(), User.is_anchor.is_(True), User.call_price >= 0))
+            Media.video_type == 1, Media.is_video.is_(True), _video_available(), User.is_anchor.is_(True), User.call_price >= 0,
+            not_managed_host(User)))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create match call failed")
