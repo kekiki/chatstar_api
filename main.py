@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import models
 from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
+from app.private_playback import validate_private_playback_settings
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
 from app.routers import android_restore, auth, chat, orders, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn
 from app.runtime_observability import monitor_runtime
@@ -32,6 +33,11 @@ async def lifespan(app: FastAPI):
     configure_logging()
     log_event(logger, logging.INFO, "app.starting", environment=ENV_MODE)
     start = perf_counter()
+    try:
+        validate_private_playback_settings()
+    except ValueError:
+        log_event(logger, logging.ERROR, "app.startup_failed", reason="private_playback_settings", exc_info=True)
+        raise
     try:
         await init_db_tables()
     except Exception:

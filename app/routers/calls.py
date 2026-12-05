@@ -1,8 +1,9 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, func, or_, select, update
 from typing import Optional
 
+from app import config
 from app.call_fees import (
     CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
@@ -10,7 +11,8 @@ from app.call_fees import (
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
-from app.media_playback import managed_object_key
+from app.media_playback import managed_object_key, protected_video_key
+from app.private_playback import sign_private_playback_url
 from app.presence import get_user_online_statuses
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
 from app.models import User, Call, Media, RealtimeBilling, SimulatedBilling
@@ -40,8 +42,46 @@ def _video_available():
 
 
 def _playback_source(media: Media):
-    key = media.object_key or managed_object_key(media.url)
-    return {"object_key": key, "url": "" if key else (media.url or ""), "media_id": media.id}
+    key = media.object_key
+    if not key and not media.private_storage:
+        key = managed_object_key(media.url)
+    return {
+        "object_key": key, "url": "" if key or media.private_storage else (media.url or ""),
+        "media_id": media.id, "private_storage": media.private_storage,
+    }
+
+
+def _allows_private_live_preview(media, viewer, anchor):
+    return (not viewer.is_anchor and anchor.is_anchor and viewer.user_id != anchor.user_id
+            and media is not None and media.user_id == anchor.user_id and media.is_video
+            and (media.video_type == 2 or (
+                media.video_type == 1 and (
+                    media.id in config.PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS
+                    or (media.private_storage and media.protected_object_key is not None
+                        and media.protected_object_key not in config.PRIVATE_PLAYBACK_OBJECT_KEYS)
+                )
+            )))
+
+
+def _playback_data(call: Call, response: Response, signed_url: str | None = None):
+    result = call.to_dict()
+    if call.private_storage and not call.protected_object_key and not call.is_ended:
+        raise HTTPException(status_code=503, detail='Private playback is unavailable')
+    if call.protected_object_key and not call.is_ended:
+        result['url'] = signed_url or sign_private_playback_url(
+            call.protected_object_key, private_storage=call.private_storage,
+        )
+        response.headers['Cache-Control'] = 'private, no-store'
+    return result
+
+
+def _preauthorize_private_url(source):
+    # Sign before any legacy debit so a local signing failure cannot deduct funds.
+    private_storage = source['private_storage']
+    key = protected_video_key(source['object_key'], source['url'], private_storage=private_storage)
+    if private_storage and not key:
+        raise HTTPException(status_code=503, detail='Private playback is unavailable')
+    return sign_private_playback_url(key, private_storage=private_storage) if key else None
 
 
 def _call_now():
@@ -99,6 +139,7 @@ async def _get_owned_call(db, call_id, user_id):
 @router.post("/call/prepare")
 async def prepare_call(
     data: CreateCallRequest,
+    response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
@@ -127,13 +168,14 @@ async def prepare_call(
     db.add(call)
     await db.flush()
     db.add(SimulatedBilling(call_id=call.id, call_price=price, start_expires_at=_call_now() + SIMULATED_START_WINDOW))
-    return {"code": 200, "data": call.to_dict() | {"call_price": price, "billing_pending": True}}
+    return {"code": 200, "data": _playback_data(call, response) | {"call_price": price, "billing_pending": True}}
 
 
 @router.post("/call/create")
 async def createCall(
     data: CreateCallRequest,
     background: BackgroundTasks,
+    response: Response,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function")
 ):
@@ -141,6 +183,8 @@ async def createCall(
 
     if data.call_type in RTC_CALL_TYPES:
         raise HTTPException(status_code=400, detail="Use the real-time call endpoint")
+    if data.call_type not in (*SIMULATED_CALL_TYPES, CALL_TYPE_LIVE):
+        raise HTTPException(status_code=400, detail="Invalid call type")
     if data.call_type != CALL_TYPE_LIVE and user.is_anchor:
         raise HTTPException(status_code=400, detail="Simulated calls require a regular payer")
 
@@ -163,6 +207,8 @@ async def createCall(
             log_event(logger, logging.INFO, "call.rejected", operation="create",
                       user_id=user.user_id, reason="insufficient_balance", call_type=data.call_type)
             return {"code": 2001, "msg": "Insufficient balance"}
+        source = _playback_source(media)
+        signed_url = _preauthorize_private_url(source)
         await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
         await apply_call_debit(db, user, debit, True, notify=False)
         _notify_assets_after_commit(background, user)
@@ -175,7 +221,7 @@ async def createCall(
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
-            **_playback_source(media),
+            **source,
             call_type=data.call_type,
             legacy_first_diamond_charge=0,
             legacy_call_price=call_price,
@@ -189,7 +235,7 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": call.to_dict() | {'used_card': used_card, 'call_price': call_price, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response, signed_url) | {'used_card': used_card, 'call_price': call_price, 'free_seconds': free_seconds},
         }
         
     elif data.call_type == CALL_TYPE_LIVE:
@@ -212,15 +258,27 @@ async def createCall(
             .limit(1)
         )
         call = result.scalar_one_or_none()
+        if call and (snapshot_key := call.protected_object_key):
+            if user.is_anchor or not anchor.is_anchor or user.user_id == anchor.user_id:
+                raise HTTPException(status_code=403, detail="Private live playback is unavailable")
+            selected = await db.get(Media, call.media_id) if call.media_id is not None else None
+            # A snapshot can only be signed while the current media still allows previews
+            # and still references that exact private object.
+            if (not _allows_private_live_preview(selected, user, anchor)
+                    or selected.protected_object_key != snapshot_key):
+                call = None
         if call:
             return {
                 "code": 200,
-                "data": call.to_dict() | {'call_price': call_price},
+                "data": _playback_data(call, response) | {'call_price': call_price},
             }
 
         free_seconds = 30
         media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
-        medias = media_result.scalars().all()
+        medias = [media for media in media_result.scalars() if (
+            (not media.private_storage and not media.protected_object_key)
+            or (media.protected_object_key and _allows_private_live_preview(media, user, anchor))
+        )]
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create live call failed")
 
@@ -241,7 +299,7 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": call.to_dict() | {'call_price': call_price, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {'call_price': call_price, 'free_seconds': free_seconds},
         }
     
     else:
@@ -262,6 +320,9 @@ async def createCall(
             log_event(logger, logging.INFO, "call.rejected", operation="create",
                       user_id=user.user_id, reason="insufficient_balance", call_type=data.call_type)
             return {"code": 2001, "msg": "Insufficient balance"}
+        media = random.choice(medias)
+        source = _playback_source(media)
+        signed_url = _preauthorize_private_url(source)
         await apply_call_debit(db, user, debit, False, notify=False)
         income = anchor_income(debit, call_price, is_match=False, first=True)
         await change_anchor_income(db, anchor, income, False)
@@ -272,11 +333,10 @@ async def createCall(
         free_seconds = debit.initial_free_seconds
         is_paid = not used_card
 
-        media = random.choice(medias)
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
-            **_playback_source(media),
+            **source,
             call_type=data.call_type,
             is_paid=is_paid,
             legacy_first_diamond_charge=0 if used_card else debit.amount,
@@ -291,7 +351,7 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": call.to_dict() | {'used_card': used_card, 'call_price': call_price, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response, signed_url) | {'used_card': used_card, 'call_price': call_price, 'free_seconds': free_seconds},
         }
 
 

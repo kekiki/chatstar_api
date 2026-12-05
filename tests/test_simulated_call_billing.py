@@ -55,9 +55,9 @@ def playback_api(tmp_path, monkeypatch):
                                     db=Depends(database.get_db_readonly, scope="function")):
         return await db.scalar(select(User).where(User.user_id == user_id))
 
-    def query(sql):
+    def query(sql, *params):
         with closing(sqlite3.connect(path)) as conn, conn:
-            return conn.execute(sql).fetchall()
+            return conn.execute(sql, params).fetchall()
 
     def advance(seconds):
         clock.now += timedelta(seconds=seconds)
@@ -354,3 +354,170 @@ def test_playback_keeps_url_contract_for_managed_and_external_media(playback_api
     prepare('https://next.example.test/playback/anchors/test%20video.mp4', 'anchors/test video.mp4', '')
     legacy = api.post('create', call_type=0, peer_id=43).json()['data']
     assert (legacy['url'], legacy['media_id']) == ('https://next.example.test/playback/anchors/test%20video.mp4', 1)
+
+
+@pytest.fixture
+def private_pilot(playback_api, monkeypatch):
+    from app import config, private_playback
+
+    private_playback._signing_client.cache_clear()
+    monkeypatch.setattr(config, 'R2_ENDPOINT', 'https://example.r2.cloudflarestorage.com')
+    monkeypatch.setattr(config, 'R2_BUCKET_NAME', 'public-assets')
+    monkeypatch.setattr(config, 'MEDIA_LEGACY_BASE_URLS', ('https://example.test',))
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_OBJECT_KEYS', frozenset({'call.mp4'}))
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS', frozenset())
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_R2_BUCKET', 'private-videos')
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_R2_ACCESS_KEY', 'test-playback-access-key')
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_R2_SECRET_KEY', 'test-playback-secret-key')
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_TTL_SECONDS', '900')
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LONG_OBJECT_KEYS', frozenset())
+    yield playback_api
+    private_playback._signing_client.cache_clear()
+
+
+def test_private_playback_signs_only_the_call_response_and_does_not_persist_it(private_pilot):
+    from urllib.parse import parse_qs, urlsplit
+    from app.models import Call, Media
+
+    api = private_pilot
+    response = api.post('prepare', call_type=0, peer_id=43)
+    data = response.json()['data']
+    url = urlsplit(data['url'])
+    assert (url.scheme, url.hostname, url.path) == (
+        'https', 'example.r2.cloudflarestorage.com', '/private-videos/call.mp4',
+    )
+    query = parse_qs(url.query)
+    assert query['X-Amz-Algorithm'] == ['AWS4-HMAC-SHA256']
+    assert query['X-Amz-Expires'] == ['900']
+    assert query['X-Amz-SignedHeaders'] == ['host']  # Android may make arbitrary Range requests.
+    assert len(query['X-Amz-Signature'][0]) == 64
+    assert response.headers['Cache-Control'] == 'private, no-store'
+    assert data['media_id'] == 1 and data['billing_pending'] is True
+    assert api.ledger() == []
+    assert api.query('SELECT url, object_key FROM app_calls') == [('', 'call.mp4')]
+    assert Call(object_key='call.mp4').to_dict()['url'] == ''
+    assert Media(url='https://example.test/call.mp4').to_dict()['url'] == ''
+    assert Media(object_key='call.mp4', is_video=True, video_type=1).to_dict()['url'] == ''
+    assert api.post('start', call_id=data['call_id']).json()['code'] == 200
+    assert 'X-Amz-Signature' not in str(api.records())
+
+
+def test_only_configured_long_recordings_get_a_two_hour_signature(private_pilot, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    from app import config
+    from app.private_playback import sign_private_playback_url, validate_private_playback_settings
+
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_OBJECT_KEYS', frozenset({'call.mp4', 'long.mp4'}))
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LONG_OBJECT_KEYS', frozenset({'long.mp4'}))
+    for key, ttl in [('call.mp4', '900'), ('long.mp4', '7200')]:
+        signature = sign_private_playback_url(key)
+        assert parse_qs(urlsplit(signature).query)['X-Amz-Expires'] == [ttl]
+
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LONG_OBJECT_KEYS', frozenset({'unknown.mp4'}))
+    with pytest.raises(ValueError, match='Long playback keys must be enabled'):
+        validate_private_playback_settings()
+
+
+def test_private_call_cannot_be_minted_through_live_preview_or_without_wallet_eligibility(private_pilot):
+    api = private_pilot
+    assert api.post('create', call_type=3, peer_id=43).status_code == 400
+    # A live preview row created before the pilot must not bypass the new filter.
+    api.query("INSERT INTO app_calls (user_id, anchor_id, call_type, url, media_id, created_time) "
+              "VALUES (42, 43, 3, 'https://example.test/call.mp4', 1, CURRENT_TIMESTAMP)")
+    assert api.post('create', call_type=3, peer_id=43).status_code == 400
+    api.query('UPDATE app_users SET balance=0, call_card_num=0, match_card_num=0 WHERE user_id=42')
+    assert api.post('prepare', call_type=0, peer_id=43).json()['code'] == 2001
+    assert api.post('create', call_type=0, peer_id=43).json()['code'] == 2001
+    assert api.post('prepare', call_type=2, peer_id=43).json()['code'] == 2001
+    assert api.ledger() == []
+
+
+def test_explicit_private_call_clip_still_works_in_legacy_live_preview(private_pilot, monkeypatch):
+    from app import config
+
+    api = private_pilot
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS', frozenset({1}))
+    api.query('UPDATE app_users SET balance=0, call_card_num=0 WHERE user_id=42')
+    response = api.post('create', call_type=3, peer_id=43)
+    assert response.status_code == 200
+    assert response.headers['Cache-Control'] == 'private, no-store'
+    live = response.json()['data']
+    assert live['media_id'] == 1 and live['free_seconds'] == 30
+    assert 'X-Amz-Signature=' in live['url']
+    again = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert again['call_id'] == live['call_id'] and 'X-Amz-Signature=' in again['url']
+    assert api.query('SELECT url, object_key, media_id FROM app_calls') == [('', 'call.mp4', 1)]
+    assert api.post('prepare', call_type=0, peer_id=43).json()['code'] == 2001
+    assert api.ledger() == []
+
+    denied = api.client.post('/api/call/create', headers={'user-id': '43'}, json={'call_type': 3, 'peer_id': 43})
+    assert denied.status_code in (400, 403)
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS', frozenset())
+    assert api.post('create', call_type=3, peer_id=43).status_code == 400
+
+
+def test_private_live_clip_is_signed_for_an_active_preview_but_not_for_an_ended_one(private_pilot):
+    api = private_pilot
+    api.query('UPDATE app_medias SET video_type=2 WHERE id=1')
+    response = api.post('create', call_type=3, peer_id=43)
+    live = response.json()['data']
+    assert 'X-Amz-Signature=' in live['url']
+    assert response.headers['Cache-Control'] == 'private, no-store'
+    assert api.post('create', call_type=3, peer_id=43).json()['data']['call_id'] == live['call_id']
+    api.query('UPDATE app_calls SET is_ended=TRUE')
+    assert api.post('create', call_type=3, peer_id=43).json()['data']['url'] == ''
+    denied = api.client.post('/api/call/create', headers={'user-id': '43'}, json={'call_type': 3, 'peer_id': 43})
+    assert denied.status_code in (400, 403)
+
+
+def test_private_playback_configuration_failure_never_falls_back_or_charges(private_pilot, monkeypatch):
+    from app import config
+
+    api = private_pilot
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_R2_BUCKET', config.R2_BUCKET_NAME)
+    for action, call_type in (('prepare', 0), ('create', 0), ('create', 2)):
+        response = api.post(action, call_type=call_type, peer_id=43)
+        assert response.status_code == 503
+        assert 'example.test' not in response.text
+    assert api.wallet() == (1500, 1, 1)
+    assert api.query('SELECT id FROM app_calls') == []
+    assert api.ledger() == []
+
+
+def test_new_private_clip_uses_database_marker_without_legacy_allowlist(private_pilot, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from app import config
+    from app.models import Call, Media
+    from app.private_playback import sign_private_playback_url
+
+    api = private_pilot
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_OBJECT_KEYS', frozenset())
+    key = 'uploads/new.mp4'
+    api.query('UPDATE app_medias SET url = ?, object_key = ?, private_storage = TRUE WHERE id=1', '', key)
+    with pytest.raises(ValueError):
+        sign_private_playback_url(key)
+
+    def assert_private(response):
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        data = response.json()['data']
+        signed = urlsplit(data['url'])
+        assert signed.path == f'/private-videos/{key}'
+        assert parse_qs(signed.query)['X-Amz-Expires'] == ['900']
+        assert 'X-Amz-Signature' in signed.query
+        return data
+
+    assert_private(api.post('prepare', call_type=0, peer_id=43))
+    live = assert_private(api.post('create', call_type=3, peer_id=43))
+    assert assert_private(api.post('create', call_type=3, peer_id=43))['call_id'] == live['call_id']
+    assert_private(api.post('create', call_type=0, peer_id=43))
+    assert api.query('SELECT url, object_key, private_storage FROM app_calls') == [('', key, 1)] * 3
+    assert Media(url='https://example.test/fallback.mp4', object_key=key, private_storage=True).to_dict()['url'] == ''
+    assert Call(object_key=key, private_storage=True).to_dict()['url'] == ''
+    assert 'X-Amz-Signature' not in str(api.records())
+
+    api.query('UPDATE app_medias SET object_key = ? WHERE id=1', 'uploads/replacement.mp4')
+    newer = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert newer['call_id'] != live['call_id']
+    assert urlsplit(newer['url']).path == '/private-videos/uploads/replacement.mp4'

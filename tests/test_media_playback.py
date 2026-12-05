@@ -60,6 +60,24 @@ def test_additive_upgrade_is_idempotent_and_keeps_legacy_urls(playback):
         )
 
 
+def test_upgrade_marks_only_migrated_simulated_media(playback, monkeypatch):
+    from app import config
+    from app.database import _upgrade_media_playback
+
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_OBJECT_KEYS', frozenset({'uploads/migrated.mp4'}))
+    with create_engine('sqlite://').begin() as db:
+        db.execute(text('CREATE TABLE app_medias (id INTEGER PRIMARY KEY, object_key VARCHAR, is_video BOOLEAN, video_type INTEGER, url VARCHAR)'))
+        db.execute(text('CREATE TABLE app_calls (id INTEGER PRIMARY KEY)'))
+        db.execute(text("INSERT INTO app_medias VALUES (1, 'uploads/migrated.mp4', TRUE, 1, NULL), "
+                        "(2, 'uploads/migrated.mp4', TRUE, 0, NULL), (3, 'uploads/public.mp4', TRUE, 2, NULL), "
+                        "(4, NULL, TRUE, 2, 'https://old.example.test/r2/uploads/migrated.mp4'), "
+                        "(5, NULL, TRUE, 2, 'https://other.example.test/r2/uploads/migrated.mp4')"))
+        _upgrade_media_playback(db)
+        _upgrade_media_playback(db)
+        assert db.execute(text('SELECT private_storage FROM app_medias ORDER BY id')).scalars().all() == [1, 0, 0, 1, 0]
+        assert db.execute(text('SELECT object_key, url FROM app_medias WHERE id = 4')).one() == ('uploads/migrated.mp4', '')
+
+
 @pytest.mark.parametrize("anyio_backend", ["asyncio"])
 @pytest.mark.anyio
 async def test_backfill_dry_run_then_converts_only_managed_call_and_live_videos(playback, anyio_backend):

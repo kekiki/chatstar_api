@@ -178,14 +178,38 @@ def _upgrade_media_playback(sync_conn):
 
     inspector = inspect(sync_conn)
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    private_storage = 'BOOLEAN NOT NULL DEFAULT FALSE'
     for table, definitions in {
-        'app_medias': {'object_key': 'VARCHAR'},
-        'app_calls': {'object_key': 'VARCHAR', 'media_id': 'INTEGER'},
+        'app_medias': {'object_key': 'VARCHAR', 'private_storage': private_storage},
+        'app_calls': {'object_key': 'VARCHAR', 'media_id': 'INTEGER', 'private_storage': private_storage},
     }.items():
         columns = {column['name'] for column in inspector.get_columns(table)}
         for name, definition in definitions.items():
             if name not in columns:
                 sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
+
+    # Backfill only objects previously copied to the private bucket. Keep the
+    # legacy allowlist for old call snapshots and their playback policies.
+    from .config import PRIVATE_PLAYBACK_OBJECT_KEYS
+    from .media_playback import managed_object_key
+
+    if not PRIVATE_PLAYBACK_OBJECT_KEYS:
+        return
+    rows = sync_conn.execute(text(
+        'SELECT id, object_key, url FROM app_medias '
+        'WHERE private_storage = FALSE AND is_video = TRUE AND video_type IN (1, 2)'
+    )).all()
+    updates = []
+    for media_id, object_key, url in rows:
+        key = object_key or managed_object_key(url)
+        if key in PRIVATE_PLAYBACK_OBJECT_KEYS:
+            updates.append({'id': media_id, 'key': key, 'previous_key': object_key, 'previous_url': url})
+    if updates:
+        sync_conn.execute(text(
+            "UPDATE app_medias SET private_storage = TRUE, object_key = :key, url = '' "
+            'WHERE id = :id AND private_storage = FALSE AND is_video = TRUE AND video_type IN (1, 2) '
+            'AND object_key IS NOT DISTINCT FROM :previous_key AND url IS NOT DISTINCT FROM :previous_url'
+        ), updates)
 
 
 async def init_db_tables():

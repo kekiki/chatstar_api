@@ -11,6 +11,10 @@ LOG_LEVEL = "INFO"
 # R2_PUBLIC_DOMAIN is provided via Fly secrets. Temporary playback URL for pre-release only.
 MEDIA_PLAYBACK_BASE_URL = "https://pub-0675854993c24f3faa980e803c92fb1b.r2.dev"
 MEDIA_LEGACY_BASE_URLS = "https://static.chatstarapp.xyz"
+# These call recordings also provide the corresponding anchors' live previews.
+PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS = "160,161,162,164,165,166,172,178,179,187,190,191,195,201,202,207,212,218,221,222,230"
+# Recordings that need more than the default 15-minute link lifetime.
+PRIVATE_PLAYBACK_LONG_OBJECT_KEYS = "uploads/13675025-bb18-4e5f-905d-7b30672e4cc2.mp4,uploads/8f3ec3fe-cb89-43c6-b1c4-bc9b1011771f.mp4,uploads/1433dd9b-9e0e-4284-95cf-b0346e7e81be.mp4,uploads/70cbbaca-719c-46b8-a6f0-a1b9586526e4.mp4,uploads/c7a125af-6c49-4ab0-875f-347c712ae1a1.mp4,uploads/3cdb2028-5786-42e7-bc4e-e6c2a2013b27.mp4,uploads/23a68188-0449-43e8-9952-1da792c51079.mp4,uploads/d629f8c1-a836-403a-b7e9-806c8305ef77.mp4,uploads/e311df04-f73e-4fe8-85c5-7631e6709360.mp4,uploads/01314ca4-271b-4916-a9dd-84817049a0aa.mp4"
 GOOGLE_SERVICE_ACCOUNT_FILE = "/app/secrets/google-play-service-account.json"
 LOGIN_TRUST_FLY_PROXY = "1"
 # Google Play app signing certificates for Android Restore Credentials.

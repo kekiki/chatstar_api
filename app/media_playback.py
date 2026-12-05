@@ -25,8 +25,8 @@ def _http_url(value):
     return None
 
 
-def _valid_key(key):
-    return (bool(key) and all(part not in ('', '.', '..') for part in key.split('/'))
+def is_valid_object_key(key: str | None) -> bool:
+    return (key is not None and bool(key) and all(part not in ('', '.', '..') for part in key.split('/'))
             and not any(ord(char) < 32 or ord(char) == 127 or char == '\\' for char in key))
 
 
@@ -55,12 +55,12 @@ def managed_object_key(url):
         key = unquote(path[len(max(prefixes, key=len)):], errors='strict')
     except UnicodeError:
         return None
-    return key if _valid_key(key) else None
+    return key if is_valid_object_key(key) else None
 
 
 def playback_url(object_key, legacy_url, *, allow_legacy_rewrite):
     key = object_key or (managed_object_key(legacy_url) if allow_legacy_rewrite else None)
-    if not _valid_key(key):
+    if not is_valid_object_key(key):
         return legacy_url or ''
     return f"{config.MEDIA_PLAYBACK_BASE_URL.rstrip('/')}/{quote(key, safe='/')}"
 
@@ -73,3 +73,10 @@ def public_asset_url(url):
 
 def r2_public_url(key):
     return f"{config.R2_PUBLIC_DOMAIN.rstrip('/')}/{quote(key, safe='/')}"
+
+
+def protected_video_key(object_key, legacy_url, *, private_storage=False):
+    if private_storage:
+        return object_key if is_valid_object_key(object_key) else None
+    key = object_key or managed_object_key(legacy_url)
+    return key if key in config.PRIVATE_PLAYBACK_OBJECT_KEYS else None

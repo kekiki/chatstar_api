@@ -44,6 +44,23 @@ MEDIA_LEGACY_BASE_URLS = tuple(
     value.strip() for value in os.getenv('MEDIA_LEGACY_BASE_URLS', '').split(',') if value.strip()
 )
 
+# Legacy allowlist for videos migrated before storage was tracked in the database.
+PRIVATE_PLAYBACK_OBJECT_KEYS = frozenset(
+    key.strip() for key in os.getenv('PRIVATE_PLAYBACK_OBJECT_KEYS', '').split(',') if key.strip()
+)
+# Explicitly allow selected private call clips to retain their legacy live preview.
+PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS = frozenset(
+    int(value.strip()) for value in os.getenv('PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS', '').split(',') if value.strip()
+)
+PRIVATE_PLAYBACK_R2_BUCKET = os.getenv('PRIVATE_PLAYBACK_R2_BUCKET', '').strip()
+PRIVATE_PLAYBACK_R2_ACCESS_KEY = os.getenv('PRIVATE_PLAYBACK_R2_ACCESS_KEY', '').strip()
+PRIVATE_PLAYBACK_R2_SECRET_KEY = os.getenv('PRIVATE_PLAYBACK_R2_SECRET_KEY', '').strip()
+PRIVATE_PLAYBACK_TTL_SECONDS = os.getenv('PRIVATE_PLAYBACK_TTL_SECONDS', '900')
+# Exact keys whose recording length exceeds the standard link lifetime.
+PRIVATE_PLAYBACK_LONG_OBJECT_KEYS = frozenset(
+    key.strip() for key in os.getenv('PRIVATE_PLAYBACK_LONG_OBJECT_KEYS', '').split(',') if key.strip()
+)
+
 # OpenAI 兼容 AI 服务（BASE_URL 为 API 根路径，例如 https://api.openai.com/v1）
 OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', 'https://api.openai.com/v1')
 OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '') if IS_DEBUG else get_env('OPENAI_API_KEY')

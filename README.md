@@ -28,6 +28,17 @@ python scripts/backfill_media_object_keys.py --apply   # 写入 object_key，清
 
 `unmatched` 是需要人工判断的非托管/不匹配地址，不会被改写。不要在旧版服务仍运行时执行回填；要回退到只读 `url` 的旧版，需先为只存对象键的记录恢复完整 URL。历史通话记录不批量修改；旧记录仍可在接口返回时解析。App 用 `media_id` 记续播，同一条素材之后切换域名不会丢进度。
 
+## 私有 R2 播放试点
+
+只做访问控制：保留现有视频格式，用短期签名 GET 播放，不使用 DRM。未配置 `PRIVATE_PLAYBACK_OBJECT_KEYS` 时不改变任何现有视频。试点无需先回填数据库，也不需要更改公共资源域名或公共桶权限。
+
+1. **准备私有桶。** 在现有 R2 账户中建一个独立的私有桶，不开启 `r2.dev`、不绑定公共域名。选一条 `video_type=1` 通话视频，将原文件复制到私有桶，保留完全相同的原始对象键（例如 `uploads/video.mp4`）和正确的 Content-Type。初期保留公开副本。私有通话视频默认不能用于模拟直播预览。若需保留共用素材的旧行为，在 `PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS` 中显式列出允许的媒体 ID（逗号分隔）；仅已登录的非主播可通过该主播的预览入口取得限时签名。
+2. **配置 API 部署环境。** 为私有桶单独创建只读 R2 S3 凭据，通过 Fly secrets 设置 `PRIVATE_PLAYBACK_R2_ACCESS_KEY` 和 `PRIVATE_PLAYBACK_R2_SECRET_KEY`，不要写进 Git。另设 `PRIVATE_PLAYBACK_R2_BUCKET`（私有桶名）、`PRIVATE_PLAYBACK_OBJECT_KEYS`（试点对象键，逗号分隔，精确匹配）。私有桶须与公共 `R2_BUCKET_NAME` 不同，和现有 `R2_ENDPOINT` 属于同一账户及管辖区。可选 `PRIVATE_PLAYBACK_TTL_SECONDS` 默认 `900`（15 分钟，允许 `180`–`3600`）。时长应覆盖素材和缓冲余量。`PRIVATE_PLAYBACK_LONG_OBJECT_KEYS` 可列出较长的素材对象键（逗号分隔，必须同时在签名对象白名单中），这些素材的签名有效期为 2 小时。到期后的新 Range 请求需要新的签名，可重新进入播放。
+3. **先验私有播放。** 部署 API 并装上包含签名播放改动的 Android 测试包。在配置完整的 API 环境运行 `python scripts/check_private_playback.py uploads/video.mp4`：必须通过「无签名请求被拒、签名 Range 请求返回 `206`」两项验证。命令不输出签名链接。真机确认签名视频首帧、挂断后续播和扣费表现；接口响应不缓存、签名地址不写数据库，客户端跳过整文件缓存。不要以仍能播放的公开副本作为验收依据。
+4. **再关闭单条裸链。** 真机通过后，移除公开桶中该试点视频的副本，清理所有旧 CDN 公共地址的缓存，最后匿名检查旧地址和临时 `r2.dev` 地址都不再返回 `200` 或 `206`。不要删除头像、封面或关闭整个公开桶。若要回滚，先从私有桶恢复公开副本并核对可读，再移除该对象键的签名配置。
+
+签名链接是临时访问凭证：持有者在有效期内仍可下载；结束通话不会立即吊销已发出的链接。现有本地管理后台不会签发私有预览 URL。试点时不要在管理后台替换该视频文件；后台上传的新视频仍走公共桶。
+
 ## AI 聊天配置
 
 AI 聊天使用 OpenAI 兼容的 Chat Completions 接口，可接入 OpenAI 或其他兼容服务。
