@@ -2,6 +2,32 @@
 
 A lightweight FastAPI service for user authentication and profile access.
 
+## R2 资源域名与录播播放
+
+API 和管理后台使用相同配置（请将示例换成实际地址）：
+
+```dotenv
+R2_PUBLIC_DOMAIN=https://media-new.example.com
+MEDIA_PLAYBACK_BASE_URL=https://media-new.example.com
+MEDIA_LEGACY_BASE_URLS=https://media-old.example.com,https://older.example.com/video-prefix
+```
+
+- `R2_PUBLIC_DOMAIN`：头像、封面、普通媒体、新上传资源等的公开访问地址。它不同于用于 S3 上传的 `R2_ENDPOINT`。如果视频与图片同域，可以不设置 `MEDIA_PLAYBACK_BASE_URL`。
+- `MEDIA_PLAYBACK_BASE_URL`：可选，模拟通话和录播的独立播放地址。未设置时使用 `R2_PUBLIC_DOMAIN`。全站换域名时改 `R2_PUBLIC_DOMAIN`，若显式设置了播放域名也同步修改；重启两个服务。旧域名仍需保留在兼容名单（包括实际用过的临时 `r2.dev`）。
+- `MEDIA_LEGACY_BASE_URLS`：可选、逗号分隔，只填写指向同一批 R2 对象的旧 URL 前缀，必须带协议；旧地址若同时有 HTTP 和 HTTPS 版，需分别配置。当前 `R2_PUBLIC_DOMAIN` 也可识别为来源。带查询参数/片段的地址和未匹配的第三方链接原样保留，不自动改写。
+- 读接口会将匹配旧域名的头像、封面、普通媒体和聊天资源换成当前资源域名，不修改这些数据库记录。对象键回填只覆盖通话视频和录播视频（`is_video=true` 且 `video_type=1/2`）。这项迁移不改变存储桶权限，也不会产生签名播放 URL。
+
+Fly 部署的 `R2_PUBLIC_DOMAIN` 由现有同名 Fly secret 提供。换资源域名时更新该 secret（可用 `fly secrets set --stage` 与下一次部署一起生效），不要在 `fly.toml` 中重复定义；`MEDIA_PLAYBACK_BASE_URL` 和兼容名单由 `fly.toml` 配置。
+
+上线顺序：先让新域名指向同一批对象，抽查实际视频路径和播放；再部署 API（启动时添加可空列），然后部署管理后台。App 的 `url` 字段仍是完整 URL。当前 App 尚未上架，可以用待上架版本直接验证通话、续播和后台预览；不需要安排旧版 App 回归或迁移旧版客户端的本地进度。验证后备份 `app_medias`、确认所有读写端已升级，然后在具有正确数据库连接配置的 API 环境运行：
+
+```bash
+python scripts/backfill_media_object_keys.py           # 仅统计，无写入
+python scripts/backfill_media_object_keys.py --apply   # 写入 object_key，清空对应旧 url
+```
+
+`unmatched` 是需要人工判断的非托管/不匹配地址，不会被改写。不要在旧版服务仍运行时执行回填；要回退到只读 `url` 的旧版，需先为只存对象键的记录恢复完整 URL。历史通话记录不批量修改；旧记录仍可在接口返回时解析。App 用 `media_id` 记续播，同一条素材之后切换域名不会丢进度。
+
 ## AI 聊天配置
 
 AI 聊天使用 OpenAI 兼容的 Chat Completions 接口，可接入 OpenAI 或其他兼容服务。

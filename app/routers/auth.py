@@ -19,6 +19,7 @@ from faker import Faker
 from app.activity import schedule_user_activity
 from app.database import get_db
 from app.logging_config import log_event
+from app.media_playback import r2_public_url
 from app.ip_location import IPLocationResult, ip_location
 from app.models import AppList, AppReview, BlackWhiteDevice, BlackWhiteIp, BlackWhiteUser, User, UserFollow, UserLike
 from app.models.black_white import BlackWhiteStatus
@@ -36,44 +37,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["auth"])
 fake = Faker()
 
-MALE_AVATARS = [
-    "https://static.chatstarapp.xyz/defaults/avatars/1_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/2_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/3_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/4_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/5_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/6_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/7_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/8_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/9_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/10_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/11_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/12_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/13_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/14_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/15_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/16_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/17_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/18_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/19_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/20_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/21_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/22_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/23_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/24_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/25_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/26_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/27_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/28_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/29_m.jpg",
-    "https://static.chatstarapp.xyz/defaults/avatars/30_m.jpg",
-]
+MALE_AVATAR_KEYS = tuple(f"defaults/avatars/{index}_m.jpg" for index in range(1, 31))
+
 
 def _random_male_nickname() -> str:
     return fake.first_name()
 
 def _random_male_avatar() -> str:
-    return random.choice(MALE_AVATARS)
+    return r2_public_url(random.choice(MALE_AVATAR_KEYS))
 
 
 @dataclass(frozen=True)

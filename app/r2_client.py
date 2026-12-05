@@ -4,7 +4,8 @@ import uuid
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from app.config import R2_ACCESS_KEY, R2_SECRET_KEY, R2_ACCOUNT_ID, R2_BUCKET_NAME, R2_ENDPOINT, R2_PUBLIC_DOMAIN
+from app.config import R2_ACCESS_KEY, R2_SECRET_KEY, R2_ACCOUNT_ID, R2_BUCKET_NAME, R2_ENDPOINT
+from app.media_playback import r2_public_url
 from app.logging_config import log_event
 from app.tools import get_http_client
 from fastapi import HTTPException
@@ -49,7 +50,7 @@ class R2Client:
                 },
                 ExpiresIn=3600,
             )
-            public_url = f"{R2_PUBLIC_DOMAIN}/{object_key}"
+            public_url = r2_public_url(object_key)
 
             return {
                 "upload_url": upload_url,
@@ -77,7 +78,7 @@ class R2Client:
                 Key=object_key,
                 Body=file_bytes
             )
-            file_url = f"{R2_PUBLIC_DOMAIN}/{object_key}"
+            file_url = r2_public_url(object_key)
             return file_url
         except Exception as e:
             log_event(logger, logging.ERROR, "storage.r2.failed", operation="upload_bytes", exc_info=True)

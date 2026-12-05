@@ -7,6 +7,7 @@ import json
 from sqlalchemy import Boolean, Column, Integer, String, Text, false
 
 from app.database import Base
+from app.media_playback import public_asset_url
 
 MSG_TYPES = ("text", "image", "video", "gift")
 
@@ -35,9 +36,17 @@ class ChatMessage(Base):
             return self.content
 
     def to_dict(self):
+        content = self.content_data()
+        if isinstance(content, dict):
+            fields = ('media_url', 'media_cover') if self.msg_type in ('image', 'video') else (
+                ('gift_icon', 'gift_animation') if self.msg_type == 'gift' else ()
+            )
+            for field in fields:
+                if isinstance(content.get(field), str):
+                    content[field] = public_asset_url(content[field])
         return {
             "id": self.msg_no,
             "type": self.msg_type,
-            "content": self.content_data(),
+            "content": content,
             "timestamp": self.created_time,
         }

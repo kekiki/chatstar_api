@@ -330,3 +330,27 @@ def test_legacy_renew_checks_window_and_locks_original_quote(playback_api, call_
     assert api.post('renew', call_id=call_id).json()['code'] == 200
     assert api.wallet()[0] == 300
     assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(1800 if call_type == 0 else 1200,)]
+
+
+def test_playback_keeps_url_contract_for_managed_and_external_media(playback_api, monkeypatch):
+    from app import config
+
+    api = playback_api
+    monkeypatch.setattr(config, 'MEDIA_PLAYBACK_BASE_URL', 'https://new.example.test')
+    monkeypatch.setattr(config, 'MEDIA_LEGACY_BASE_URLS', ('https://old.example.test',))
+
+    def prepare(expected_url, stored_key, stored_url):
+        result = api.post('prepare', call_type=0, peer_id=43).json()['data']
+        assert (result['url'], result['media_id']) == (expected_url, 1)
+        assert api.query('SELECT object_key, url, media_id FROM app_calls ORDER BY id DESC LIMIT 1') == [
+            (stored_key, stored_url, 1)
+        ]
+
+    prepare('https://example.test/call.mp4', None, 'https://example.test/call.mp4')
+    api.query("UPDATE app_medias SET url='https://old.example.test/anchors/test%20video.mp4'")
+    prepare('https://new.example.test/anchors/test%20video.mp4', 'anchors/test video.mp4', '')
+    api.query("UPDATE app_medias SET object_key='anchors/test video.mp4', url=''")
+    monkeypatch.setattr(config, 'MEDIA_PLAYBACK_BASE_URL', 'https://next.example.test/playback/')
+    prepare('https://next.example.test/playback/anchors/test%20video.mp4', 'anchors/test video.mp4', '')
+    legacy = api.post('create', call_type=0, peer_id=43).json()['data']
+    assert (legacy['url'], legacy['media_id']) == ('https://next.example.test/playback/anchors/test%20video.mp4', 1)

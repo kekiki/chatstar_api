@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
+from app.media_playback import public_asset_url
 from app.models import User
 from app.models.user_block import UserBlock
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
@@ -130,8 +131,8 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     payer_id = peer.user_id if caller_is_anchor else user.user_id
     if not caller_is_anchor and initial_debit(user, price, match_billing) is None:
         return ok({'state': 'payer_balance_insufficient'})
-    caller_id, caller_name, caller_avatar = user.user_id, user.nickname or '', user.avatar or ''
-    peer_id, peer_name, peer_avatar = peer.user_id, peer.nickname or '', peer.avatar or ''
+    caller_id, caller_name, caller_avatar = user.user_id, user.nickname or '', public_asset_url(user.avatar) or ''
+    peer_id, peer_name, peer_avatar = peer.user_id, peer.nickname or '', public_asset_url(peer.avatar) or ''
     # Release the read connection before reserving the call in a write transaction.
     await db.close()
     snapshot = await sessions.create(caller_id, peer_id, caller_name, caller_avatar,

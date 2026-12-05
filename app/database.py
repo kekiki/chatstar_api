@@ -173,6 +173,21 @@ def _upgrade_chat_message_replay(sync_conn):
         ))
 
 
+def _upgrade_media_playback(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table, definitions in {
+        'app_medias': {'object_key': 'VARCHAR'},
+        'app_calls': {'object_key': 'VARCHAR', 'media_id': 'INTEGER'},
+    }.items():
+        columns = {column['name'] for column in inspector.get_columns(table)}
+        for name, definition in definitions.items():
+            if name not in columns:
+                sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -187,6 +202,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_user_login_credentials)
         await conn.run_sync(_upgrade_chat_message_replay)
         await conn.run_sync(_upgrade_call_billing)
+        await conn.run_sync(_upgrade_media_playback)
         await conn.run_sync(backfill_claimed_devices)
 
 

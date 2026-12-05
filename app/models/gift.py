@@ -1,6 +1,7 @@
 from sqlalchemy import Column, Integer, String, DateTime
 from app.database import Base
 import datetime
+from app.media_playback import public_asset_url
 
 class Gift(Base):
     __tablename__ = "app_gifts"
@@ -14,9 +15,9 @@ class Gift(Base):
         return {
             "id": self.id,
             "gift_name": self.gift_name,
-            "gift_icon": self.gift_icon,
+            "gift_icon": public_asset_url(self.gift_icon),
             "gift_price": self.gift_price,
-            "gift_animation": self.gift_animation,
+            "gift_animation": public_asset_url(self.gift_animation),
         }
 
 class GiftRecord(Base):

@@ -4,6 +4,7 @@ Media database model.
 from sqlalchemy import Column, Integer, String, Boolean, DateTime
 from app.database import Base
 import datetime
+from app.media_playback import playback_url, public_asset_url
 
 
 class Media(Base):
@@ -14,17 +15,32 @@ class Media(Base):
     user_id = Column(Integer, index=True)
     cover = Column(String, default="")
     url = Column(String, default="")
+    object_key = Column(String, nullable=True)
     is_vip = Column(Boolean, default=False)
     is_video = Column(Boolean, default=False)
     video_type = Column(Integer, index=True, default=0) # 0: 普通视频, 1: 通话视频, 2: 直播视频
     created_time = Column(DateTime, default=lambda: datetime.datetime.now())
 
+    @property
+    def uses_managed_playback(self):
+        return self.is_video and self.video_type in (1, 2)
+
+    @property
+    def resolved_url(self):
+        if self.object_key or self.uses_managed_playback:
+            return playback_url(self.object_key, self.url, allow_legacy_rewrite=True)
+        return public_asset_url(self.url) or ''
+
+    @property
+    def resolved_cover(self):
+        return public_asset_url(self.cover)
+
     def to_dict(self):
         return {
             "id": self.id,
             "user_id": self.user_id,
-            "cover": self.cover,
-            "url": self.url,
+            "cover": self.resolved_cover,
+            "url": self.resolved_url,
             "is_vip": self.is_vip,
             "is_video": self.is_video,
         }

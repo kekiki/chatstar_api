@@ -4,6 +4,7 @@ User database model.
 from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, false
 from app.database import Base
 import datetime
+from app.media_playback import public_asset_url
 
 class User(Base):
     """User model for SQLAlchemy ORM."""
@@ -68,7 +69,7 @@ class User(Base):
             "user_id": self.user_id,
             "country": self.country,
             "nickname": self.nickname,
-            "avatar": self.avatar,
+            "avatar": self.resolved_avatar,
             "email": self.email,
             "balance": self.balance,
             "is_vip": self.is_vip,
@@ -93,3 +94,7 @@ class User(Base):
             "tags": self.tags,
             "info": self.info,
             }
+
+    @property
+    def resolved_avatar(self):
+        return public_asset_url(self.avatar)

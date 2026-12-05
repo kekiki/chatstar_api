@@ -38,6 +38,11 @@ R2_ACCOUNT_ID = get_env('R2_ACCOUNT_ID')
 R2_BUCKET_NAME = get_env('R2_BUCKET_NAME')
 R2_ENDPOINT = get_env('R2_ENDPOINT')
 R2_PUBLIC_DOMAIN = get_env('R2_PUBLIC_DOMAIN')
+# Only simulated playback is switched; general R2 uploads keep their existing origin.
+MEDIA_PLAYBACK_BASE_URL = os.getenv('MEDIA_PLAYBACK_BASE_URL', '').strip() or R2_PUBLIC_DOMAIN
+MEDIA_LEGACY_BASE_URLS = tuple(
+    value.strip() for value in os.getenv('MEDIA_LEGACY_BASE_URLS', '').split(',') if value.strip()
+)
 
 # OpenAI 兼容 AI 服务（BASE_URL 为 API 根路径，例如 https://api.openai.com/v1）
 OPENAI_BASE_URL = os.getenv('OPENAI_BASE_URL', 'https://api.openai.com/v1')

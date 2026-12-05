@@ -10,6 +10,7 @@ from app.call_fees import (
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
+from app.media_playback import managed_object_key
 from app.presence import get_user_online_statuses
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
 from app.models import User, Call, Media, RealtimeBilling, SimulatedBilling
@@ -32,6 +33,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["calls"])
 
 SIMULATED_START_WINDOW = datetime.timedelta(minutes=2)
+
+
+def _video_available():
+    return or_(Media.object_key != "", Media.url != "")
+
+
+def _playback_source(media: Media):
+    key = media.object_key or managed_object_key(media.url)
+    return {"object_key": key, "url": "" if key else (media.url or ""), "media_id": media.id}
 
 
 def _call_now():
@@ -100,7 +110,7 @@ async def prepare_call(
 
     is_match = data.call_type == CALL_TYPE_MATCH
     query = select(Media, User.call_price).join(User, User.user_id == Media.user_id).where(
-        Media.video_type == 1, Media.is_video.is_(True), Media.url != "",
+        Media.video_type == 1, Media.is_video.is_(True), _video_available(),
         User.is_anchor.is_(True), User.call_price >= 0,
     )
     if not is_match:
@@ -113,7 +123,7 @@ async def prepare_call(
     if initial_debit(user, price, is_match) is None:
         return {"code": 2001, "msg": "Insufficient balance"}
 
-    call = Call(user_id=user.user_id, anchor_id=media.user_id, url=media.url, call_type=data.call_type)
+    call = Call(user_id=user.user_id, anchor_id=media.user_id, call_type=data.call_type, **_playback_source(media))
     db.add(call)
     await db.flush()
     db.add(SimulatedBilling(call_id=call.id, call_price=price, start_expires_at=_call_now() + SIMULATED_START_WINDOW))
@@ -139,7 +149,7 @@ async def createCall(
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
         media_result = await db.execute(select(Media).join(User, User.user_id == Media.user_id).where(
-            Media.video_type == 1, Media.is_video.is_(True), User.is_anchor.is_(True), User.call_price >= 0))
+            Media.video_type == 1, Media.is_video.is_(True), _video_available(), User.is_anchor.is_(True), User.call_price >= 0))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create match call failed")
@@ -165,7 +175,7 @@ async def createCall(
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
-            url=media.url,
+            **_playback_source(media),
             call_type=data.call_type,
             legacy_first_diamond_charge=0,
             legacy_call_price=call_price,
@@ -209,7 +219,7 @@ async def createCall(
             }
 
         free_seconds = 30
-        media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True))
+        media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create live call failed")
@@ -218,7 +228,7 @@ async def createCall(
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
-            url=media.url,
+            **_playback_source(media),
             call_type=data.call_type,
         )
         db.add(call)
@@ -235,7 +245,7 @@ async def createCall(
         }
     
     else:
-        media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type == 1, Media.is_video == True))
+        media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type == 1, Media.is_video == True, _video_available()))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create call failed")
@@ -266,7 +276,7 @@ async def createCall(
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
-            url=media.url,
+            **_playback_source(media),
             call_type=data.call_type,
             is_paid=is_paid,
             legacy_first_diamond_charge=0 if used_card else debit.amount,
@@ -583,7 +593,7 @@ async def get_call_records(
             "peer_info": {
                 "user_id": peer.user_id,
                 "nickname": peer.nickname,
-                "avatar": peer.avatar,
+                "avatar": peer.resolved_avatar,
                 "gender": peer.gender,
                 "is_real": bool(peer.is_real),
                 "online_status": online_statuses[peer.user_id],
