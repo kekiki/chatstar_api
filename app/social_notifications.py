@@ -44,10 +44,10 @@ async def notify_social_interaction(
 
     nickname = (actor.nickname or "").strip() or f"User {actor.user_id}"
     if action == "follow":
-        text = f"{nickname} followed you."
+        text = f"{nickname}(ID:{actor.user_id}) followed you."
         event, data = WS_EVENT_USER_BE_FOLLOWED, {"fans_count": recipient.fans_count}
     else:
-        text = f"{nickname} liked you."
+        text = f"{nickname}(ID:{actor.user_id}) liked you."
         event, data = WS_EVENT_USER_BE_LIKED, {"like_count": recipient.like_count}
 
     message = store_chat_message(db, SYSTEM_USER_ID, recipient.user_id, "text", text, replay_on_reconnect=True)

@@ -1120,19 +1120,93 @@ def test_login_session_migration_preserves_accounts_and_active_session(activity_
 
 
 def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity_api):
-    from sqlalchemy import create_engine, text
+    from sqlalchemy import create_engine, inspect, text
 
     from app.database import _upgrade_chat_message_replay
 
     with create_engine("sqlite://").begin() as db:
-        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, content TEXT)"))
-        db.execute(text("INSERT INTO chat_messages VALUES (1, 'legacy')"))
+        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, receiver_id INTEGER, "
+                        "content TEXT, is_delivered BOOLEAN)"))
+        db.execute(text("INSERT INTO chat_messages (id, content) VALUES (1, 'legacy')"))
         _upgrade_chat_message_replay(db)
-        db.execute(text("INSERT INTO chat_messages VALUES (2, 'new notification', TRUE)"))
+        db.execute(text("INSERT INTO chat_messages (id, content, replay_on_reconnect) "
+                        "VALUES (2, 'new notification', TRUE)"))
         _upgrade_chat_message_replay(db)
-        assert db.execute(text("SELECT content, replay_on_reconnect FROM chat_messages ORDER BY id")).all() == [
-            ("legacy", 0), ("new notification", 1),
+        assert db.execute(text("SELECT content, replay_on_reconnect, refresh_assets_on_delivery "
+                               "FROM chat_messages ORDER BY id")).all() == [
+            ("legacy", 0, 0), ("new notification", 1, 0),
         ]
+        assert [index['name'] for index in inspect(db).get_indexes('chat_messages')] == [
+            'ix_chat_messages_pending_asset_refresh',
+        ]
+
+
+@pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
+def test_admin_recharge_pushes_committed_wallet_and_system_chat(activity_api, monkeypatch, online):
+    from sqlalchemy import text
+
+    from app import android_push
+    from app.chat_delivery import deliver_online_asset_messages
+    from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
+
+    api = activity_api
+    push = AsyncMock()
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'test-project')
+    monkeypatch.setattr(android_push, 'send_chat', push)
+
+    async def commit_admin_payment():
+        async with api.sessions.begin() as db:
+            await db.execute(text('UPDATE app_users SET balance = 125, total = 125 WHERE user_id = 42'))
+            # Mirror the shared row written by admin, rather than enqueue via API chat helpers.
+            await db.execute(text("INSERT INTO chat_messages "
+                                  "(msg_no, sender_id, receiver_id, msg_type, content, created_time, "
+                                  "is_delivered, is_read, replay_on_reconnect, refresh_assets_on_delivery) "
+                                  "VALUES ('admin-recharge', 999999, 42, 'text', 'Recharge successful!', "
+                                  "1700000000, FALSE, FALSE, TRUE, TRUE)"))
+        async with api.sessions.begin() as db:
+            await db.execute(text('UPDATE app_users SET balance = 100 WHERE user_id = 42'))
+
+    delivery_status = "SELECT is_delivered FROM chat_messages WHERE msg_no = 'admin-recharge'"
+    endpoint = f"/api/ws/connect?token={api.token(42)}"
+    if not online:
+        api.client.portal.call(commit_admin_payment)
+        api.client.portal.call(deliver_online_asset_messages)
+        assert api.query(delivery_status) == [(0,)]
+
+    with api.client.websocket_connect(endpoint) as ws:
+        if online:
+            ws.send_json({'action': 'ping'})
+            ws.receive_json()
+            api.client.portal.call(commit_admin_payment)
+            # A failed asset send must not consume the notification. Use real WS on retry.
+            with monkeypatch.context() as failure:
+                failed_send = AsyncMock(return_value=0)
+                failure.setattr(ws_manager, 'send_to_user', failed_send)
+                api.client.portal.call(deliver_online_asset_messages)
+                failed_send.assert_awaited_once()
+                assert failed_send.await_args.args[1] == WS_EVENT_USER_ASSETS_CHANGED
+                assert api.query(delivery_status) == [(0,)]
+            api.client.portal.call(deliver_online_asset_messages)
+
+        assets = ws.receive_json()
+        assert assets['event'] == WS_EVENT_USER_ASSETS_CHANGED
+        assert assets['data']['balance'] == 100  # Not an older grant amount or wallet snapshot.
+        assert assets['data']['total'] == 125
+        chat = ws.receive_json()
+        assert chat['event'] == WS_EVENT_SEND_CHAT_MESSAGE
+        assert chat['data']['id'] == 'admin-recharge'
+        assert chat['data']['user_id'] == 999999
+        assert chat['data']['content'] == 'Recharge successful!'
+        # After replay has finished, a further poll must not send either packet again.
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] not in (WS_EVENT_USER_ASSETS_CHANGED, WS_EVENT_SEND_CHAT_MESSAGE)
+        with monkeypatch.context() as duplicate:
+            unexpected_send = AsyncMock()
+            duplicate.setattr(ws_manager, 'send_to_user', unexpected_send)
+            api.client.portal.call(deliver_online_asset_messages)
+            unexpected_send.assert_not_awaited()
+        assert api.query(delivery_status) == [(1,)]
+    push.assert_not_awaited()
 
 
 def test_presence_subscription_snapshot_changes_and_cleanup(activity_api, monkeypatch):
