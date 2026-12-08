@@ -11,10 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import android_push, database
 from app.logging_config import log_event
 from app.models import ChatMessage, Gift, User
-from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, ws_manager
+from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 
 logger = logging.getLogger(__name__)
 REPLAY_BATCH_SIZE = 500
+ASSET_DELIVERY_POLL_SECONDS = 2
 SYSTEM_USER_ID = 999999
 _delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
@@ -78,11 +79,13 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
 
                 delivered_ids = []
                 for message in messages:
+                    if message.refresh_assets_on_delivery and not await _deliver_assets(receiver_id):
+                        break
                     delivered = await ws_manager.send_to_user(
                         receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {"user_id": message.sender_id},
                     )
                     if not delivered:
-                        if message_id is not None:
+                        if message_id is not None and not message.refresh_assets_on_delivery:
                             await android_push.send_chat(receiver_id, message.sender_id, message.msg_no)
                         # FCM carries a notification only. Keep the row available for WS replay.
                         break
@@ -96,3 +99,41 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                     return
         except Exception:
             log_event(logger, logging.ERROR, "chat.delivery_failed", user_id=receiver_id, exc_info=True)
+
+
+async def _deliver_assets(receiver_id: int) -> int:
+    from app.tools import userinfo_assets_payload
+
+    # Read the current wallet after commit, including any subsequent spending.
+    async with database.AsyncSessionLocal() as db:
+        user = await db.scalar(select(User).where(User.user_id == receiver_id))
+        if user is None:
+            return 0
+        assets = userinfo_assets_payload(user)
+    return await ws_manager.send_to_user(receiver_id, WS_EVENT_USER_ASSETS_CHANGED, assets)
+
+
+async def deliver_online_asset_messages() -> None:
+    """Bridge committed admin messages to the API worker that owns the socket."""
+    online_ids = list(ws_manager.online_user_ids())
+    for start in range(0, len(online_ids), REPLAY_BATCH_SIZE):
+        async with database.AsyncSessionLocal() as db:
+            pending = (await db.execute(
+                select(ChatMessage.id, ChatMessage.receiver_id).where(
+                    ChatMessage.receiver_id.in_(online_ids[start:start + REPLAY_BATCH_SIZE]),
+                    ChatMessage.is_delivered.is_(False),
+                    ChatMessage.refresh_assets_on_delivery.is_(True),
+                ).order_by(ChatMessage.id).limit(REPLAY_BATCH_SIZE)
+            )).all()
+        for message_id, receiver_id in pending:
+            if ws_manager.is_online(receiver_id):
+                await deliver_pending_chat_messages(receiver_id, message_id=message_id)
+
+
+async def monitor_online_asset_messages() -> None:
+    while True:
+        try:
+            await deliver_online_asset_messages()
+        except Exception:
+            log_event(logger, logging.ERROR, "chat.asset_delivery_poll_failed", exc_info=True)
+        await asyncio.sleep(ASSET_DELIVERY_POLL_SECONDS)

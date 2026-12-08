@@ -167,11 +167,19 @@ def _upgrade_chat_message_replay(sync_conn):
     from sqlalchemy import inspect, text
 
     columns = {column['name'] for column in inspect(sync_conn).get_columns('chat_messages')}
-    if 'replay_on_reconnect' not in columns:
-        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
-        sync_conn.execute(text(
-            f'ALTER TABLE chat_messages ADD COLUMN{guard} replay_on_reconnect BOOLEAN NOT NULL DEFAULT FALSE'
-        ))
+    postgres = sync_conn.dialect.name == 'postgresql'
+    guard = ' IF NOT EXISTS' if postgres else ''
+    for name in ('replay_on_reconnect', 'refresh_assets_on_delivery'):
+        if name not in columns:
+            sync_conn.execute(text(
+                f'ALTER TABLE chat_messages ADD COLUMN{guard} {name} BOOLEAN NOT NULL DEFAULT FALSE'
+            ))
+    true_literal, false_literal = ('TRUE', 'FALSE') if postgres else ('1', '0')
+    sync_conn.execute(text(
+        'CREATE INDEX IF NOT EXISTS ix_chat_messages_pending_asset_refresh '
+        'ON chat_messages (receiver_id, id) '
+        f'WHERE refresh_assets_on_delivery IS {true_literal} AND is_delivered IS {false_literal}'
+    ))
 
 
 def _upgrade_media_playback(sync_conn):

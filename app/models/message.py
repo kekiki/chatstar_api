@@ -24,6 +24,7 @@ class ChatMessage(Base):
     content = Column(Text, default="")  # text 为纯文本, 其余类型为 JSON 字符串
     is_delivered = Column(Boolean, default=False, index=True)
     replay_on_reconnect = Column(Boolean, nullable=False, server_default=false())
+    refresh_assets_on_delivery = Column(Boolean, nullable=False, server_default=false())
     is_read = Column(Boolean, default=False, index=True)
     created_time = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp()), index=True)
 
