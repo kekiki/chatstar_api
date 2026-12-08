@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.host_identity import are_paired
 from app.activity import track_user_activity
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
+from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
 from app.database import AsyncSessionLocal, get_db
@@ -41,7 +42,7 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
     if data.msg_type == "text":
         if not data.content:
             raise HTTPException(400, "content is required for text message")
-        return data.content
+        return redact_chat_text(data.content)
     if data.msg_type in ("image", "video"):
         if not data.media_url:
             raise HTTPException(400, f"media_url is required for {data.msg_type} message")

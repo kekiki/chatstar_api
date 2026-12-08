@@ -167,7 +167,8 @@ deactivate
 
 ## 真人主播聊天和送礼
 
-- 真人主播在数据库中标记为 `is_anchor=true`、`is_real=true`。`POST /api/chat/send` 向真人主播发送文本、图片、视频或礼物消息，真人主播用同一接口回复。双方通过 `ws_event_send_chat_message` 接收原消息，不生成 AI 回复。
+- 真人主播在数据库中标记为 `is_anchor=true`、`is_real=true`。`POST /api/chat/send` 向真人主播发送文本、图片、视频或礼物消息，真人主播用同一接口回复。真人接收方通过 `ws_event_send_chat_message` 接收消息，不生成 AI 回复。
+- `POST /api/chat/send` 在保存和投递用户发送的纯文本前，会将 5 位及以上的连续数字、常见电话或手机号码、网址和邮箱地址分别替换为 `***`。发送接口返回脱敏后的文本，图片、视频和礼物数据不受影响。
 - 向真人主播购买并赠送礼物时调用 `POST /api/user/sendGift`。该接口会按原规则结算，并自动发送一条 `gift` 消息，无需再调用 `/api/chat/send` 补发。真人聊天消息先落库，离线时可在接收方重连后补发。
 - AI 主播保留原有自动回复流程。主动搭讪仍可使用真人主播身份；用户回复后，消息会投递给真人主播，不触发 AI 自动回复。
 

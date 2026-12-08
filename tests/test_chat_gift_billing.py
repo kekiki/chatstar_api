@@ -94,9 +94,10 @@ def test_transactions_are_paginated_newest_first(billing_api):
 
 
 def test_chat_card_charges_user_and_credits_anchor(billing_api):
-    response = billing_api.client.post("/api/chat/send", json={"receiver_id": 20, "content": "hello"})
+    response = billing_api.client.post("/api/chat/send", json={"receiver_id": 20, "content": "hello 12345"})
     assert response.status_code == 200, response.text
     assert response.json()["code"] == 200
+    assert billing_api.chat_reply.call_args.kwargs["content"] == "hello ***"
     assert billing_api.query("SELECT balance, chat_card_num FROM app_users WHERE user_id=10") == [(20, 0)]
     assert billing_api.query("SELECT balance FROM app_users WHERE user_id=20") == [(10,)]
     assert billing_api.query("SELECT user_id, amount, asset_type, transaction_type FROM app_transactions ORDER BY id") == [
@@ -181,8 +182,9 @@ def test_gift_payment_credits_anchor(billing_api):
 
 @pytest.mark.parametrize("message", [
     {"content": "hello"},
-    {"msg_type": "image", "media_url": "https://example.test/image.jpg"},
-    {"msg_type": "video", "media_url": "https://example.test/video.mp4"},
+    {"msg_type": "image", "media_url": "https://example.test/image-12345.jpg"},
+    {"msg_type": "video", "media_url": "https://example.test/video-12345.mp4",
+     "media_cover": "https://example.test/cover-12345.jpg"},
     {"msg_type": "gift", "gift_id": 1, "gift_count": 2},
 ])
 def test_chat_to_real_anchor_delivers_original_message_without_ai_reply(billing_api, message):
@@ -192,12 +194,40 @@ def test_chat_to_real_anchor_delivers_original_message_without_ai_reply(billing_
         ws.receive_json()  # Wait for socket setup before sending.
         response = api.client.post("/api/chat/send", json={"receiver_id": 30, **message}).json()
         assert response["code"] == 200
+        content = response["data"]["content"]
+        if "media_url" in message:
+            assert content == {key: message[key] for key in ("media_url", "media_cover") if key in message}
+        elif "gift_id" in message:
+            assert (content["gift_id"], content["count"]) == (message["gift_id"], message["gift_count"])
+        else:
+            assert content == message["content"]
         assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         assert ws.receive_json() == {
             "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 10},
         }
     assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 1)]
     api.chat_reply.assert_not_awaited()
+
+
+def test_chat_text_is_redacted_in_response_storage_delivery_and_history(billing_api):
+    api = billing_api
+    expected = "代码 ***，电话 ***，链接 ***。"
+    with api.connect(30) as ws:
+        ws.send_json({"action": "ping"})
+        ws.receive_json()
+        response = api.client.post("/api/chat/send", json={
+            "receiver_id": 30, "content": "代码 12345，电话 +1 (202) 555-0123，链接 https://example.com/a12345。",
+        })
+        assert response.status_code == 200
+        assert response.json()["data"]["content"] == expected
+        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
+        event = ws.receive_json()
+        assert event["event"] == "ws_event_send_chat_message"
+        assert event["data"]["content"] == expected
+    assert api.query("SELECT content FROM chat_messages") == [(expected,)]
+    for user_id in (10, 30):
+        history = api.client.get("/api/chat/history", headers={"user-id": str(user_id)}).json()
+        assert [message["content"] for message in history["data"]["messages"]] == [expected]
 
 
 def test_real_anchor_reply_is_delivered_to_ordinary_user_without_ai_reply(billing_api):
