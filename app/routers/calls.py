@@ -4,7 +4,8 @@ from sqlalchemy import case, func, or_, select, update
 from typing import Optional
 
 from app import config
-from app.host_settlement import host_status, not_managed_host
+from app.host_identity import are_paired
+from app.host_settlement import HOST_INCOME_STATES, host_status, not_managed_host
 from app.call_fees import (
     CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
@@ -191,7 +192,7 @@ async def createCall(
 
     if data.call_type != CALL_TYPE_MATCH:
         peer = await db.scalar(select(User).where(User.user_id == data.peer_id))
-        if peer is not None and await host_status(db, peer) in ('active', 'paused', 'closed'):
+        if peer is not None and await host_status(db, peer) in (*HOST_INCOME_STATES, 'closed'):
             raise HTTPException(409, 'This host can only be reached through real-time calls')
 
     used_card = False
@@ -246,6 +247,8 @@ async def createCall(
         }
         
     elif data.call_type == CALL_TYPE_LIVE:
+        if await are_paired(db, user.user_id, data.peer_id):
+            raise HTTPException(400, 'Cannot call between your own identities')
         result = await db.execute(select(User).where(User.user_id == data.peer_id))
         anchor = result.scalar_one_or_none()
         if not anchor:

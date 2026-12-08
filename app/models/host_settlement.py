@@ -1,5 +1,5 @@
 """Private host recruitment and USD settlement. The API owns these shared tables."""
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, UniqueConstraint, false
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String, Text, UniqueConstraint, false, text
 
 from app.database import Base
 
@@ -11,20 +11,47 @@ class HostSettlementConfig(Base):
     recruiting = Column(Boolean, nullable=False, server_default=false())
     diamonds_per_usd = Column(Integer)
     last_closed_month = Column(String(7))
+    agreement_version = Column(String(9))
 
 
 class HostApplication(Base):
     __tablename__ = 'host_applications'
+    __table_args__ = (Index('uq_host_applications_host_account_id', 'host_account_id', unique=True),
+                      Index('uq_host_applications_host_user_id', 'host_user_id', unique=True))
 
     account_id = Column(Integer, primary_key=True, autoincrement=False)
     user_id = Column(Integer, nullable=False, index=True)
+    # Both identifiers are retained even after account deletion, for reconciliation.
+    host_account_id = Column(Integer)
+    host_user_id = Column(Integer)
     country = Column(String(80), nullable=False)
     languages = Column(String(120), nullable=False)
     contact_email = Column(String(254))
     paypal_email = Column(String(254))
+    paypal_agreement_version = Column(String(9))
     status = Column(String(16), nullable=False, index=True)
     updated_at = Column(DateTime, nullable=False)
     reviewed_by = Column(String(128))
+    exit_requested_at = Column(DateTime)
+
+
+class HostAgreement(Base):
+    __tablename__ = 'host_agreements'
+
+    version = Column(String(9), primary_key=True)
+    body = Column(Text, nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    published_at = Column(DateTime, nullable=False)
+
+
+class HostAgreementAcceptance(Base):
+    __tablename__ = 'host_agreement_acceptances'
+
+    account_id = Column(Integer, primary_key=True, autoincrement=False)
+    user_id = Column(Integer, primary_key=True, autoincrement=False)
+    version = Column(String(9), primary_key=True)
+    sha256 = Column(String(64), nullable=False)
+    accepted_at = Column(DateTime, nullable=False)
 
 
 class HostEarning(Base):
@@ -47,7 +74,11 @@ class HostEarning(Base):
 
 class HostPayout(Base):
     __tablename__ = 'host_payouts'
-    __table_args__ = (UniqueConstraint('account_id', 'month'),)
+    __table_args__ = (
+        UniqueConstraint('account_id', 'month'),
+        Index('uq_host_final_payout', 'account_id', unique=True,
+              postgresql_where=text('is_final = TRUE'), sqlite_where=text('is_final = TRUE')),
+    )
 
     id = Column(Integer, primary_key=True)
     account_id = Column(Integer, nullable=False, index=True)
@@ -60,3 +91,4 @@ class HostPayout(Base):
     paypal_reference = Column(String(64), unique=True)
     paid_at = Column(DateTime)
     recorded_by = Column(String(128))
+    is_final = Column(Boolean, nullable=False, server_default=false())

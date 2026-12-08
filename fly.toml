@@ -8,9 +8,9 @@ dockerfile = "Dockerfile"
 PORT = "8080"
 LOG_FORMAT = "json"
 LOG_LEVEL = "INFO"
-# R2_PUBLIC_DOMAIN is provided via Fly secrets. Temporary playback URL for pre-release only.
-MEDIA_PLAYBACK_BASE_URL = "https://pub-0675854993c24f3faa980e803c92fb1b.r2.dev"
-MEDIA_LEGACY_BASE_URLS = "https://static.chatstarapp.xyz"
+# R2_PUBLIC_DOMAIN is provided via Fly secrets.
+MEDIA_PLAYBACK_BASE_URL = "https://static.chatstarapp.xyz"
+MEDIA_LEGACY_BASE_URLS = "https://pub-0675854993c24f3faa980e803c92fb1b.r2.dev"
 # These call recordings also provide the corresponding anchors' live previews.
 PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS = "160,161,162,164,165,166,172,178,179,187,190,191,195,201,202,207,212,218,221,222,230"
 # Recordings that need more than the default 15-minute link lifetime.

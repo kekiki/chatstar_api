@@ -46,6 +46,7 @@ class ChatMessage(Base):
                     content[field] = public_asset_url(content[field])
         return {
             "id": self.msg_no,
+            "sequence": self.id,
             "type": self.msg_type,
             "content": content,
             "timestamp": self.created_time,

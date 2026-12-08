@@ -19,10 +19,11 @@ from webauthn.helpers.exceptions import WebAuthnException
 from app.database import get_db
 from app.logging_config import log_event
 from app.models import AndroidRestoreChallengeUse, AndroidRestoreCredential, User
+from app.security.identity_session import lock_identity_session
 from app.routers.auth import _login_response, _login_source, _query_user
 from app.security.android_restore import (
     CHALLENGE_TTL_SECONDS, RP_ID, begin_auth_write, challenge_digest, challenge_expiry,
-    enrollment_binding, invalid_proof, lock_current_session, locked_user, new_challenge,
+    enrollment_binding, invalid_proof, locked_user, new_challenge,
     trusted_origins, user_handle,
 )
 
@@ -47,12 +48,12 @@ async def registration_options(
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     trusted_origins(request.headers.get("package-name"))
-    user = await lock_current_session(db, authorization)
+    user, _, _, actor = await lock_identity_session(db, authorization)
     previous = await db.get(AndroidRestoreCredential, user.id)
     handle = bytes_to_base64url(user_handle(user.user_id))
     response.headers["Cache-Control"] = "no-store"
     return {"code": 200, "data": {
-        "challenge": new_challenge("register", enrollment_binding(user, previous)),
+        "challenge": new_challenge("register", enrollment_binding(user, previous, session_id=actor.login_session_id)),
         "rp": {"id": RP_ID, "name": "ChatStar"},
         "user": {"id": handle, "name": f"chatstar-{user.user_id}", "displayName": "ChatStar"},
         "pubKeyCredParams": [{"type": "public-key", "alg": -7}],
@@ -71,12 +72,12 @@ async def register(
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     origins = trusted_origins(request.headers.get("package-name"))
-    user = await lock_current_session(db, authorization)
+    user, _, _, actor = await lock_identity_session(db, authorization)
     previous = await db.get(AndroidRestoreCredential, user.id)
     try:
         credential = parse_registration_credential_json(data.credential)
         challenge = _native_challenge(credential.response.client_data_json)
-        challenge_expiry(challenge, "register", enrollment_binding(user, previous))
+        challenge_expiry(challenge, "register", enrollment_binding(user, previous, session_id=actor.login_session_id))
         verified = verify_registration_response(
             credential=credential, expected_challenge=challenge, expected_rp_id=RP_ID,
             expected_origin=origins, supported_pub_key_algs=[COSEAlgorithmIdentifier.ECDSA_SHA_256],

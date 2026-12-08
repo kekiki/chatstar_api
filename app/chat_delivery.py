@@ -8,7 +8,7 @@ from weakref import WeakValueDictionary
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import database
+from app import android_push, database
 from app.logging_config import log_event
 from app.models import ChatMessage, Gift, User
 from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, ws_manager
@@ -40,7 +40,7 @@ def store_chat_message(db: AsyncSession, sender_id: int, receiver_id: int, msg_t
 
 async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | None = None) -> None:
     """Push a just-committed message or replay offline messages on reconnect."""
-    if not ws_manager.is_online(receiver_id):
+    if not ws_manager.is_online(receiver_id) and (message_id is None or not android_push.project_id()):
         return
 
     # A reconnect and a send can race in the same worker; don't push the same row twice.
@@ -53,10 +53,10 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
             if message_id is not None:
                 query = query.where(ChatMessage.id == message_id)
             else:
-                # Replay human chat and explicitly queued system notifications,
-                # not old AI openers or legacy system messages.
+                # Replay human chat and explicitly queued messages, excluding
+                # unsolicited AI openers and legacy system messages.
                 query = query.outerjoin(User, User.user_id == ChatMessage.sender_id).where(or_(
-                    and_(ChatMessage.sender_id == SYSTEM_USER_ID, ChatMessage.replay_on_reconnect.is_(True)),
+                    ChatMessage.replay_on_reconnect.is_(True),
                     and_(User.user_id.is_not(None), ChatMessage.sender_id != SYSTEM_USER_ID,
                          or_(User.is_anchor.is_not(True), User.is_real.is_(True))),
                 ))
@@ -82,6 +82,9 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                         receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {"user_id": message.sender_id},
                     )
                     if not delivered:
+                        if message_id is not None:
+                            await android_push.send_chat(receiver_id, message.sender_id, message.msg_no)
+                        # FCM carries a notification only. Keep the row available for WS replay.
                         break
                     delivered_ids.append(message.id)
 

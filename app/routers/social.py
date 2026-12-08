@@ -8,6 +8,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import desc, func, select
 
+from app.host_identity import are_paired
 from app.database import get_db, get_db_readonly
 from app.models import User, UserFollow, UserLike, UserBlock, UserReport
 from app.schemas import ReportUserRequest, TargetUserRequest
@@ -55,6 +56,8 @@ async def follow_user(
     user, target = await lock_social_users(db, user.user_id, target_user_id)
     if user is None or target is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if await are_paired(db, user.user_id, target_user_id):
+        raise HTTPException(400, 'Cannot interact with your own identity')
     existing = (await db.execute(
         select(UserFollow).where(
             UserFollow.user_id == user.user_id,
@@ -213,6 +216,8 @@ async def like_user(
     user, target = await lock_social_users(db, user.user_id, target_user_id)
     if user is None or target is None:
         raise HTTPException(status_code=404, detail="User not found")
+    if await are_paired(db, user.user_id, target_user_id):
+        raise HTTPException(400, 'Cannot interact with your own identity')
     existing = (await db.execute(
         select(UserLike).where(
             UserLike.user_id == user.user_id,

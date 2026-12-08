@@ -4,15 +4,18 @@ import datetime as dt
 import logging
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database
-from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
+from app.host_identity import host_party
+from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig, RealtimeBilling, User
 
 TZ = ZoneInfo('Asia/Shanghai')
 MICROS_PER_CENT = 10_000
 MIN_PAYOUT_CENTS = 1_000
+HOST_INCOME_STATES = ('active', 'paused', 'exiting', 'exited')
+HOST_BLOCKED_STATES = ('paused', 'exiting', 'exited', 'closed')
 logger = logging.getLogger(__name__)
 
 
@@ -34,32 +37,50 @@ def month_window(now: dt.datetime):
 
 def not_managed_host(user):
     return ~select(HostApplication.account_id).where(
-        HostApplication.account_id == user.id, HostApplication.user_id == user.user_id,
-        HostApplication.status.in_(['active', 'paused', 'closed'])
+        host_party(user),
+        HostApplication.status.in_((*HOST_INCOME_STATES, 'closed'))
     ).correlate(user).exists()
 
 
 async def host_status(db: AsyncSession, user: User) -> str | None:
-    app = await db.get(HostApplication, user.id)
-    return app.status if app is not None and app.user_id == user.user_id else None
+    return await db.scalar(select(HostApplication.status).where(host_party(user)))
 
 
-def not_paused(user):
+def host_status_not_in(user, states):
     return ~select(HostApplication.account_id).where(
-        HostApplication.account_id == user.id, HostApplication.user_id == user.user_id,
-        HostApplication.status.in_(['paused', 'closed'])
+        host_party(user),
+        HostApplication.status.in_(states)
     ).correlate(user).exists()
 
 
+def not_paused(user):
+    return host_status_not_in(user, HOST_BLOCKED_STATES)
+
+
 async def is_paused(db: AsyncSession, user: User) -> bool:
-    return await host_status(db, user) in ('paused', 'closed')
+    return await host_status(db, user) in HOST_BLOCKED_STATES
+
+
+async def has_open_call(db: AsyncSession, user_id: int) -> bool:
+    return (await db.scalar(select(RealtimeBilling.session_id).where(
+        RealtimeBilling.opened.is_(True), RealtimeBilling.finished.is_(False),
+        or_(RealtimeBilling.caller_id == user_id, RealtimeBilling.callee_id == user_id),
+    ).limit(1))) is not None
+
+
+async def has_unfinished_call(db: AsyncSession, user_id: int) -> bool:
+    return (await db.scalar(select(RealtimeBilling.session_id).where(
+        RealtimeBilling.finished.is_(False),
+        or_(RealtimeBilling.caller_id == user_id, RealtimeBilling.callee_id == user_id),
+    ).limit(1))) is not None
 
 
 async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
-                         gift_quantity=None, gift_unit_diamonds=None):
+                         gift_quantity=None, gift_unit_diamonds=None, existing_call=False):
     if diamonds <= 0 or anchor is None or not anchor.is_real or not anchor.is_anchor or anchor.is_review:
         return
-    if await host_status(db, anchor) != 'active':
+    status = await host_status(db, anchor)
+    if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
     rate = await db.scalar(select(HostSettlementConfig.diamonds_per_usd)
                            .where(HostSettlementConfig.id == 1).with_for_update(read=True))
@@ -85,13 +106,17 @@ async def discard_segment(db, session_id, period):
     ))
 
 
-async def close_month(db, now: dt.datetime) -> int:
-    """Generate statements for the latest closed month, including unpaid carryover."""
-    month, cutoff, due_on = month_window(now)
+async def lock_host_close(db):
     if db.get_bind().dialect.name == 'sqlite':
         await db.execute(update(HostSettlementConfig).where(HostSettlementConfig.id == 1)
                          .values(recruiting=HostSettlementConfig.recruiting))
-    config = await db.get(HostSettlementConfig, 1, with_for_update=True)
+    return await db.get(HostSettlementConfig, 1, with_for_update=True, populate_existing=True)
+
+
+async def close_month(db, now: dt.datetime) -> int:
+    """Generate statements for the latest closed month, including unpaid carryover."""
+    month, cutoff, due_on = month_window(now)
+    config = await lock_host_close(db)
     if config is None or (config.last_closed_month and config.last_closed_month >= month):
         return 0
     earned = select(HostEarning.account_id, func.sum(HostEarning.usd_micros).label('micros')).where(
@@ -99,11 +124,13 @@ async def close_month(db, now: dt.datetime) -> int:
     ).group_by(HostEarning.account_id).subquery()
     billed = select(HostPayout.account_id, func.sum(HostPayout.gross_cents).label('cents'),
                     func.max(HostPayout.month).label('last_month')).group_by(HostPayout.account_id).subquery()
-    eligible = await db.execute(select(HostApplication.account_id, HostApplication.paypal_email,
+    settlement_id = func.coalesce(HostApplication.host_account_id, HostApplication.account_id)
+    eligible = await db.execute(select(settlement_id, HostApplication.paypal_email,
                                        earned.c.micros, func.coalesce(billed.c.cents, 0)).join(
-        earned, earned.c.account_id == HostApplication.account_id
-    ).outerjoin(billed, billed.c.account_id == HostApplication.account_id).where(
+        earned, earned.c.account_id == settlement_id
+    ).outerjoin(billed, billed.c.account_id == settlement_id).where(
         HostApplication.paypal_email.is_not(None),
+        HostApplication.status.not_in(('exiting', 'exited')),
         (billed.c.last_month.is_(None) | (billed.c.last_month < month)),
     ))
     count = 0

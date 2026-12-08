@@ -1,21 +1,25 @@
-"""Recruitment and private, read-only settlement data for the signed-in host."""
+"""Recruitment, agreement acceptance and private settlement data for the signed-in host."""
 import datetime as dt
 from typing import Annotated
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
-from app.host_settlement import MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, utcnow
-from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
+from app.host_agreement import (VERSION_PATTERN, acceptance_data, current_agreement, latest_acceptance,
+                                matching_acceptance, public_url)
+from app.host_identity import hosting_binding
+from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, utcnow
+from app.models import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
 from app.security import current_user, current_user_readonly
 from app.wallet import locked_wallet
 
 router = APIRouter(prefix='/api/host', tags=['hosts'])
 Email = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254)]
+Version = Annotated[str, StringConstraints(pattern=VERSION_PATTERN)]
 
 
 class Apply(BaseModel):
@@ -23,6 +27,14 @@ class Apply(BaseModel):
     languages: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
     contact_email: Email
     adult: bool
+
+
+class AcceptAgreement(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    version: Version
+    sha256: Annotated[str, StringConstraints(pattern=r'^[a-f0-9]{64}$')]
+    accepted: StrictBool
 
 
 class PayPal(BaseModel):
@@ -41,7 +53,9 @@ def ok(data):
 
 async def owned_application(db, user):
     app = await db.get(HostApplication, user.id)
-    return app if app is not None and app.user_id == user.user_id else None
+    if app is not None and app.user_id == user.user_id:
+        return app
+    return await hosting_binding(db, user) if user.is_anchor else None
 
 
 async def lock_account(db, user):
@@ -58,8 +72,61 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
     response.headers['Cache-Control'] = 'no-store'
     config = await db.get(HostSettlementConfig, 1)
     app = await owned_application(db, user)
-    return ok({'recruiting': bool(config and config.recruiting), 'already_host': bool(user.is_anchor),
-               'status': app.status if app else None, 'paypal_on_file': bool(app and app.paypal_email)})
+    agreement = await current_agreement(db, config)
+    accepted = None
+    linked = app is not None and app.host_account_id is not None
+    on_host = linked and app.host_account_id == user.id
+    if app and (not linked or on_host):
+        signer = await db.get(User, app.account_id) if on_host else user
+        if signer and signer.user_id == app.user_id:
+            accepted = (await matching_acceptance(db, signer, agreement) if app.status == 'approved'
+                        else await latest_acceptance(db, signer))
+    has_paypal = bool(app and app.paypal_email and (app.status != 'approved' or
+                      (accepted and app.paypal_agreement_version == accepted.version)))
+    return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
+               'status': app.status if app else None,
+               'alternate_identity': ('user' if on_host else 'host') if linked and not user.is_review else None,
+               'agreement': agreement_data(agreement) if agreement else None,
+               'agreement_acceptance': acceptance_data(accepted),
+               'paypal_on_file': has_paypal})
+
+
+def agreement_data(agreement):
+    return {'version': agreement.version, 'sha256': agreement.sha256, 'public_url': public_url(agreement.version)}
+
+
+@router.get('/agreement/{version}')
+async def read_agreement(version: Version, response: Response, user: User = Depends(current_user_readonly),
+                         db: AsyncSession = Depends(get_db_readonly, scope='function')):
+    response.headers['Cache-Control'] = 'no-store'
+    config = await db.get(HostSettlementConfig, 1)
+    agreement = await db.get(HostAgreement, version)
+    binding = await hosting_binding(db, user) if user.is_anchor else None
+    signer = await db.get(User, binding.account_id) if binding else user
+    if not agreement or not config or (config.agreement_version != version and
+                                      (not signer or not await matching_acceptance(db, signer, agreement))):
+        raise HTTPException(404, 'Agreement not found')
+    return ok({**agreement_data(agreement), 'body': agreement.body})
+
+
+@router.post('/agreement/accept')
+async def accept_agreement(data: AcceptAgreement, user: User = Depends(current_user),
+                           db: AsyncSession = Depends(get_db, scope='function')):
+    user = await lock_account(db, user)
+    app = await owned_application(db, user)
+    if not app or app.status != 'approved' or user.is_anchor or user.is_review:
+        raise HTTPException(409, 'Only initially approved applicants may accept the agreement')
+    if not data.accepted:
+        raise HTTPException(422, 'Active acceptance is required')
+    agreement = await current_agreement(db, await lock_host_close(db))
+    if agreement is None or (data.version, data.sha256) != (agreement.version, agreement.sha256):
+        raise HTTPException(409, 'The agreement has changed. Read the current version and try again')
+    record = await matching_acceptance(db, user, agreement)
+    if record is None:
+        record = HostAgreementAcceptance(account_id=user.id, user_id=user.user_id,
+                                         version=agreement.version, sha256=agreement.sha256, accepted_at=utcnow())
+        db.add(record)
+    return ok({'agreement_acceptance': acceptance_data(record)})
 
 
 @router.post('/apply')
@@ -69,8 +136,8 @@ async def apply(data: Apply, user: User = Depends(current_user),
     app = await owned_application(db, user)
     if app and app.status == 'pending':
         return ok({'status': 'pending'})
-    config = await db.get(HostSettlementConfig, 1)
-    if not config or not config.recruiting:
+    config = await lock_host_close(db)
+    if not config or not config.recruiting or not await current_agreement(db, config):
         raise HTTPException(409, 'Recruitment is currently closed')
     if user.is_anchor or (app and app.status not in ('withdrawn', 'rejected')):
         raise HTTPException(409, 'This account already has a host application')
@@ -80,6 +147,7 @@ async def apply(data: Apply, user: User = Depends(current_user),
         app = HostApplication(account_id=user.id, user_id=user.user_id)
         db.add(app)
     app.country, app.languages, app.contact_email = data.country, data.languages, email_value(data.contact_email)
+    app.paypal_email = app.paypal_agreement_version = None
     app.status, app.updated_at, app.reviewed_by = 'pending', utcnow(), None
     return ok({'status': app.status})
 
@@ -101,13 +169,31 @@ async def save_paypal(data: PayPal, user: User = Depends(current_user),
     app = await owned_application(db, user)
     if not app or app.status != 'approved':
         raise HTTPException(409, 'PayPal details may only be entered after approval and before activation')
+    agreement = await current_agreement(db, await lock_host_close(db))
+    if not await matching_acceptance(db, user, agreement):
+        raise HTTPException(409, 'Accept the current agreement before saving PayPal details')
+    app.paypal_agreement_version = agreement.version
     app.paypal_email, app.updated_at = email_value(data.email), utcnow()
     return ok({'paypal_on_file': True})
 
 
+@router.post('/exit')
+async def request_exit(user: User = Depends(current_user),
+                       db: AsyncSession = Depends(get_db, scope='function')):
+    user = await lock_account(db, user)
+    app = await owned_application(db, user)
+    if not app or app.status not in HOST_INCOME_STATES or (app.host_account_id and app.host_account_id != user.id):
+        raise HTTPException(409, 'No hosting cooperation to end')
+    if app.status in ('active', 'paused'):
+        await lock_host_close(db)
+        app.status = 'exiting'
+        app.exit_requested_at = app.updated_at = utcnow()
+    return ok({'status': app.status})
+
+
 def _payout_response(row):
     return {'month': row.month, 'gross_cents': row.gross_cents, 'fee_cents': row.fee_cents,
-            'due_on': row.due_on, 'status': row.status,
+            'due_on': row.due_on, 'status': row.status, 'is_final': row.is_final,
             'net_cents': row.gross_cents - row.fee_cents if row.fee_cents is not None else None}
 
 
@@ -117,7 +203,7 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
                  db: AsyncSession = Depends(get_db_readonly, scope='function')):
     response.headers['Cache-Control'] = 'no-store'
     app = await owned_application(db, user)
-    if not app or app.status not in ('active', 'paused'):
+    if not app or app.status not in HOST_INCOME_STATES or (app.host_account_id and app.host_account_id != user.id):
         raise HTTPException(403, 'Host earnings are not available for this account')
     recognized = (HostEarning.account_id == user.id, HostEarning.recognized_at.is_not(None))
     total = await db.scalar(select(func.coalesce(func.sum(HostEarning.usd_micros), 0)).where(*recognized))
@@ -129,7 +215,7 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
     earnings = list(await db.scalars(select(HostEarning).where(*recognized).order_by(
         HostEarning.recognized_at.desc(), HostEarning.id.desc()).offset(offset).limit(26)))
     payouts = list(await db.scalars(select(HostPayout).where(HostPayout.account_id == user.id).order_by(
-        HostPayout.month.desc()).offset(offset).limit(26)))
+        HostPayout.is_final.desc(), HostPayout.month.desc(), HostPayout.id.desc()).offset(offset).limit(26)))
     return ok({'currency': 'USD', 'minimum_cents': MIN_PAYOUT_CENTS,
                'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed),
                'awaiting_payment_cents': int(awaiting_payment),

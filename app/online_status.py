@@ -4,6 +4,7 @@ ONLINE = 0
 OFFLINE = 1
 LIVE = 2
 BUSY = 3
+PUSH_REACHABLE = 4
 
 
 def get_online_status(has_live_media: bool, fans_count: int | None) -> int:

@@ -1,0 +1,117 @@
+"""Session-bound Android push fallback via FCM HTTP v1."""
+import asyncio
+import json
+import logging
+import os
+import re
+from functools import lru_cache
+from threading import Lock
+from time import time
+
+import google.auth
+import httpx
+from google.auth.transport.requests import Request
+from google.oauth2.service_account import Credentials
+from sqlalchemy import select, update
+
+from app import database
+from app.logging_config import log_event
+from app.models import User
+from app.models.user_block import UserBlock
+
+logger = logging.getLogger(__name__)
+_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
+_refresh_lock = Lock()
+
+
+def project_id() -> str:
+    value = os.getenv('FCM_PROJECT_ID', '').strip()
+    return value if re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', value) else ''
+
+
+@lru_cache(maxsize=1)
+def _credentials():
+    raw = os.getenv('FCM_SERVICE_ACCOUNT_JSON')
+    if raw:
+        return Credentials.from_service_account_info(json.loads(raw), scopes=[_SCOPE])
+    return google.auth.default(scopes=[_SCOPE])[0]
+
+
+def _access_token() -> str:
+    with _refresh_lock:
+        credential = _credentials()
+        # Use the credentials' expiration and refresh handling, including ADC.
+        headers = {}
+        credential.before_request(_AuthRequest(), 'POST', '', headers)
+        return headers['authorization']
+
+
+class _AuthRequest(Request):
+    def __call__(self, *args, **kwargs):
+        kwargs['timeout'] = 3
+        return super().__call__(*args, **kwargs)
+
+
+async def _send(user_id: int, kind: str, payload: dict[str, str], *, ttl: int,
+                sender_id: int | None = None) -> bool:
+    project = project_id()
+    if not project or ttl <= 0:
+        return False
+    try:
+        async with database.AsyncSessionLocal() as db:
+            query = select(User.firebase_token, User.login_session_id).where(
+                User.user_id == user_id, User.firebase_token.is_not(None),
+                User.firebase_token != '', User.login_session_id.is_not(None),
+            )
+            if sender_id is not None:
+                query = query.where(
+                    User.do_not_disturb_until <= int(time()),
+                    ~select(UserBlock.id).where(
+                        UserBlock.user_id == user_id, UserBlock.block_user_id == sender_id,
+                    ).exists(),
+                )
+            row = (await db.execute(query)).one_or_none()
+        if row is None:
+            return False
+        token, sid = row
+
+        authorization = await asyncio.to_thread(_access_token)
+        async with httpx.AsyncClient(timeout=3) as http:
+            response = await http.post(
+                f'https://fcm.googleapis.com/v1/projects/{project}/messages:send',
+                headers={'Authorization': authorization},
+                json={'message': {
+                    'token': token,
+                    'data': {'kind': kind, 'account': str(user_id), 'session': sid, **payload},
+                    'android': {'priority': 'high', 'ttl': f'{ttl}s'},
+                }},
+            )
+        if response.is_success:
+            return True
+        if response.status_code == 404:
+            details = response.json().get('error', {}).get('details', [])
+            if any(isinstance(detail, dict) and detail.get('errorCode') == 'UNREGISTERED' for detail in details):
+                async with database.AsyncSessionLocal.begin() as db:
+                    await db.execute(update(User).where(
+                        User.user_id == user_id, User.login_session_id == sid, User.firebase_token == token,
+                    ).values(firebase_token=None))
+        log_event(logger, logging.WARNING, 'fcm.send_rejected', kind=kind, status_code=response.status_code)
+    except Exception as error:
+        # HTTP error bodies and credential exceptions can contain tokens.
+        log_event(logger, logging.WARNING, 'fcm.send_failed', kind=kind, error_type=type(error).__name__)
+    return False
+
+
+async def send_chat(user_id: int, sender_id: int, message_id: str) -> bool:
+    return await _send(user_id, 'chat', {'peer': str(sender_id), 'message': message_id},
+                       ttl=3600, sender_id=sender_id)
+
+
+async def send_call(user_id: int, caller_id: int, call_id: str, expires_at: int) -> bool:
+    return await _send(user_id, 'call', {'call': call_id, 'expires_at': str(expires_at)},
+                       ttl=expires_at - int(time()), sender_id=caller_id)
+
+
+async def cancel_call(user_id: int, call_id: str, expires_at: int) -> bool:
+    return await _send(user_id, 'call_end', {'call': call_id, 'expires_at': str(expires_at)},
+                       ttl=expires_at - int(time()))

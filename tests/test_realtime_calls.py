@@ -30,14 +30,14 @@ def signaling(monkeypatch):
     monkeypatch.setattr(routes, 'sessions', store)
     db = SimpleNamespace(
         close=AsyncMock(),
-        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, call_price=600, is_anchor=True,
+        scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, login_session_id='callee', call_price=600, is_anchor=True,
                                                      nickname='', avatar='', do_not_disturb_until=0)),
     )
 
     async def test_user(x_test_user: int = Header(None)):
         if x_test_user is None:
             raise HTTPException(401)
-        return SimpleNamespace(user_id=x_test_user, nickname='Caller', avatar='',
+        return SimpleNamespace(user_id=x_test_user, login_session_id='caller', nickname='Caller', avatar='',
                                balance=1000, call_card_num=0, match_card_num=0, is_anchor=False)
 
     app = FastAPI()
@@ -487,6 +487,35 @@ def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeyp
                for record in replies)
 
 
+def test_direct_call_uses_fcm_if_socket_unreachable_and_cancels_push(signaling):
+    app, store, socket, _, _ = signaling
+    socket.return_value = 0
+    store.push_invite = AsyncMock(return_value=True)
+    store.push_cancel = AsyncMock(return_value=True)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller, callee = headers(1), headers(2)
+            path = '/api/call/realtime'
+            invite = await client.post(path, headers=caller, json={'peer_id': 2, 'billing_version': 3})
+            data = invite.json()['data']
+            assert data['state'] == 'ringing'
+            call_id = data['call_id']
+            store.push_invite.assert_awaited_once()
+            callee_id, caller_id, pushed_id, expiry = store.push_invite.call_args.args
+            assert (callee_id, caller_id, pushed_id) == (2, 1, call_id)
+            status = await client.post(f'{path}/{call_id}', headers=callee, json={'action': 'status', 'billing_version': 3})
+            assert status.json()['data'] == {
+                'call_id': call_id, 'state': 'ringing', 'peer_id': 1, 'peer_name': 'Caller', 'peer_avatar': '',
+            }
+            canceled = await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'end', 'billing_version': 3})
+            assert canceled.json()['data']['state'] == 'canceled'
+            await asyncio.gather(*store.tasks)
+            store.push_cancel.assert_awaited_once_with(2, call_id, expiry)
+
+    asyncio.run(scenario())
+
+
 def test_decline_cancel_timeout_and_unavailable(signaling, caplog):
     from app.routers.realtime_calls import load_config
 
@@ -700,11 +729,11 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
     from app.routers import realtime_calls as routes
 
     app, store, delivered, _, db = signaling
-    db.scalar.return_value = SimpleNamespace(user_id=1, is_anchor=False, call_price=900, nickname='', avatar='',
+    db.scalar.return_value = SimpleNamespace(user_id=1, login_session_id='callee', is_anchor=False, call_price=900, nickname='', avatar='',
                                              do_not_disturb_until=0)
 
     async def anchor_user():
-        return SimpleNamespace(user_id=2, is_anchor=True, call_price=601.99, balance=0, nickname='', avatar='')
+        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', is_anchor=True, call_price=601.99, balance=0, nickname='', avatar='')
 
     app.dependency_overrides[routes.current_user_readonly] = anchor_user
     monkeypatch.setattr(routes.ws_manager, 'online_user_ids', lambda: {1, 2})
@@ -747,7 +776,7 @@ def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signalin
     monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
 
     async def anchor():
-        return SimpleNamespace(user_id=2, nickname='Anchor', avatar='', is_anchor=True, call_price=600.99, balance=0)
+        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', nickname='Anchor', avatar='', is_anchor=True, call_price=600.99, balance=0)
 
     async def run():
         engine = create_async_engine('sqlite+aiosqlite://')

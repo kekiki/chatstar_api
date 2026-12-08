@@ -215,11 +215,45 @@ def test_real_anchor_reply_is_delivered_to_ordinary_user_without_ai_reply(billin
     api.chat_reply.assert_not_awaited()
 
 
+def test_fcm_fallback_does_not_mark_message_delivered_before_reconnect(billing_api, monkeypatch):
+    import httpx
+    from app import android_push
+
+    api = billing_api
+    monkeypatch.setenv('FCM_PROJECT_ID', 'chatstar-test')
+    api.query("UPDATE app_users SET firebase_token = 'test-device-token' WHERE user_id = 30")
+    monkeypatch.setattr(android_push, '_access_token', lambda: 'Bearer mock')
+    request = AsyncMock(return_value=httpx.Response(200, json={'name': 'accepted'}))
+    monkeypatch.setattr(httpx.AsyncClient, 'post', request)
+
+    response = api.client.post('/api/chat/send', json={'receiver_id': 30, 'content': 'Private text'}).json()
+    assert response['code'] == 200
+    assert api.query('SELECT is_delivered FROM chat_messages') == [(0,)]
+    request.assert_awaited_once()
+    assert request.call_args.kwargs['json']['message']['data'] == {
+        'kind': 'chat', 'account': '30', 'session': 'fixture', 'peer': '10',
+        'message': response['data']['id'],
+    }
+    lookup_path = f"/api/chat/incoming/{response['data']['id']}"
+    lookup = api.client.get(lookup_path, headers={'user-id': '30'})
+    assert lookup.json() == {'code': 200, 'data': response['data'] | {'user_id': 10}}
+    assert api.client.get(lookup_path, headers={'user-id': '10'}).status_code == 404
+    assert api.client.get('/api/chat/incoming/invalid', headers={'user-id': '30'}).status_code == 404
+    assert api.query('SELECT is_delivered FROM chat_messages') == [(0,)]
+    with api.connect(30) as ws:
+        assert ws.receive_json()['data']['content'] == 'Private text'
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] == 'error'
+    assert api.query('SELECT is_delivered FROM chat_messages') == [(1,)]
+    request.assert_awaited_once()
+
+
 def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     api = billing_api
     api.query("UPDATE app_users SET balance = 50 WHERE user_id = 10")
     response = api.client.post("/api/user/sendGift", json={"user_id": 30, "gift_id": 1, "num": 2})
-    assert response.json() == {"code": 200, "data": {}}
+    sent = response.json()
+    assert sent["code"] == 200
     assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 0)]
     assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
 
@@ -227,8 +261,8 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
         ws.send_json({"action": "ping"})
         push = ws.receive_json()
         assert push["event"] == "ws_event_send_chat_message"
+        assert push["data"] == sent["data"] | {"user_id": 10}
         assert push["data"]["type"] == "gift"
-        assert push["data"]["user_id"] == 10
         assert push["data"]["content"] == {
             "gift_id": 1, "gift_name": "Rose", "gift_price": 15, "count": 2,
             "gift_icon": None, "gift_animation": None,
@@ -408,3 +442,49 @@ def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30})
     assert response.status_code == 409
     assert billing_api.query('SELECT COUNT(*) FROM host_earnings') == [(1,)]
+
+
+def test_history_pages_include_sent_received_and_system_messages_without_cross_account_leaks(billing_api):
+    api = billing_api
+    api.query("UPDATE app_users SET nickname = 'Anchor' WHERE user_id = 30")
+    api.query("""INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content,
+                  is_delivered, is_read, created_time) VALUES
+        (1, 'old', 10, 30, 'text', 'sent', 1, 0, 100),
+        (2, 'system', 999999, 10, 'text', 'system', 1, 0, 100),
+        (3, 'private', 20, 30, 'text', 'private', 0, 0, 100),
+        (4, 'new', 30, 10, 'image', '{"media_url":"https://example.com/photo.jpg"}', 0, 0, 100),
+        (5, 'blocked', 20, 10, 'text', 'blocked', 0, 0, 100)
+    """)
+    api.query("INSERT INTO app_user_blocks (user_id, block_user_id) VALUES (10, 20)")
+    before = api.query("SELECT id, is_delivered, is_read FROM chat_messages ORDER BY id")
+
+    page = api.client.get("/api/chat/history", params={"limit": 2}).json()["data"]
+    assert page["next_before_id"] == 2
+    assert [row["id"] for row in page["messages"]] == ["new", "system"]
+    assert page["messages"][0] == {
+        "id": "new", "sequence": 4, "user_id": 30, "is_self_sent": False, "type": "image",
+        "content": {"media_url": "https://example.com/photo.jpg"}, "timestamp": 100,
+    }
+    assert page["peers"] == [
+        {"user_id": 30, "nickname": "Anchor", "avatar": ""},
+        {"user_id": 999999, "nickname": "", "avatar": ""},
+    ]
+    last = api.client.get("/api/chat/history", params={"before_id": page["next_before_id"]}).json()["data"]
+    assert last["next_before_id"] is None
+    assert [(m["id"], m["user_id"], m["is_self_sent"]) for m in last["messages"]] == [("old", 30, True)]
+    peer = api.client.get("/api/chat/history", headers={"user-id": "30"}).json()["data"]
+    assert [(m["id"], m["user_id"], m["is_self_sent"]) for m in peer["messages"]] == [
+        ("new", 10, True), ("private", 20, False), ("old", 10, False),
+    ]
+    assert api.query("SELECT id, is_delivered, is_read FROM chat_messages ORDER BY id") == before
+
+
+def test_paid_gift_to_ai_anchor_returns_same_message_as_history(billing_api):
+    api = billing_api
+    api.query("UPDATE app_users SET balance = 100 WHERE user_id = 10")
+    sent = api.client.post("/api/user/sendGift", json={"user_id": 20, "gift_id": 1, "num": 2}).json()
+    assert sent["code"] == 200
+    assert sent["data"]["content"]["count"] == 2
+    history = api.client.get("/api/chat/history").json()["data"]
+    assert history["messages"] == [sent["data"] | {"user_id": 20, "is_self_sent": True}]
+    api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)

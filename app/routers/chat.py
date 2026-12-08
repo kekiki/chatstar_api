@@ -5,19 +5,22 @@ import asyncio
 import datetime
 import json
 import logging
+import re
 import uuid
 import random
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, BackgroundTasks
-from sqlalchemy import and_, desc, func, or_, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
+from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.host_identity import are_paired
 from app.activity import track_user_activity
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
+from app.media_playback import public_asset_url
 from app.database import AsyncSessionLocal, get_db
-from app.models import Gift, User, ChatMessage, Call, SimulatedBilling, RealtimeBilling
+from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
 from app.security import current_user
@@ -60,6 +63,62 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
 CHAT_MESSAGE_DIAMOND_COST = 10
 
 
+@router.get("/chat/history")
+async def get_chat_history(
+    response: Response,
+    before_id: int | None = Query(None, gt=0, le=2**31 - 1),
+    limit: int = Query(100, ge=1, le=200),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Restore both sides of the user's own chats without changing delivery state."""
+    response.headers["Cache-Control"] = "private, no-store"
+    user_id = user.user_id
+    peer_id = case((ChatMessage.sender_id == user_id, ChatMessage.receiver_id), else_=ChatMessage.sender_id)
+    blocked = select(UserBlock.id).where(
+        UserBlock.user_id == user_id, UserBlock.block_user_id == peer_id,
+    ).exists()
+    query = (
+        select(ChatMessage, User.nickname, User.avatar)
+        .outerjoin(User, User.user_id == peer_id)
+        .where(or_(ChatMessage.sender_id == user_id, ChatMessage.receiver_id == user_id), ~blocked)
+        .order_by(ChatMessage.id.desc())
+        .limit(limit + 1)
+    )
+    if before_id is not None:
+        query = query.where(ChatMessage.id < before_id)
+    rows = (await db.execute(query)).all()
+    next_before_id = rows[limit - 1][0].id if len(rows) > limit else None
+    messages, peers = [], {}
+    for message, nickname, avatar in rows[:limit]:
+        outgoing = message.sender_id == user_id
+        other_id = message.receiver_id if outgoing else message.sender_id
+        messages.append(message.to_dict() | {"user_id": other_id, "is_self_sent": outgoing})
+        if other_id not in peers:
+            peers[other_id] = {"user_id": other_id, "nickname": nickname or "", "avatar": public_asset_url(avatar) or ""}
+    return {"code": 200, "data": {
+        "messages": messages, "peers": list(peers.values()), "next_before_id": next_before_id,
+    }}
+
+
+@router.get("/chat/incoming/{message_id}")
+async def get_incoming_message(
+    message_id: str,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
+):
+    """Resolve an incoming push without changing WebSocket replay state."""
+    if re.fullmatch(r"[0-9a-f]{32}", message_id) is None:
+        raise HTTPException(404, "message not found")
+    message = await db.scalar(select(ChatMessage).where(
+        ChatMessage.msg_no == message_id,
+        ChatMessage.receiver_id == user.user_id,
+    ))
+    if message is None:
+        raise HTTPException(404, "message not found")
+    return {"code": 200, "data": message.to_dict() | {"user_id": message.sender_id}}
+
+
 @router.post("/chat/send")
 async def send_message(
     data: SendMessageRequest,
@@ -71,6 +130,8 @@ async def send_message(
     if data.receiver_id == user.user_id:
         raise HTTPException(400, "cannot send message to yourself")
 
+    if await are_paired(db, user.user_id, data.receiver_id):
+        raise HTTPException(400, 'Cannot message your own identities')
     content = await _build_content(db, data)
     call_active = False
     if data.call_id is not None:
@@ -249,9 +310,13 @@ async def background_chat_task(sender_id: int, receiver_id: int, content: str, b
             ai_input = _build_ai_input(msg_type, content)
             reply_text = await ai_client.chat_endpoint(content=ai_input, lang_code=lang_code, role_desc=role_desc, history_messages=history_msgs)
 
-            if reply_text and len(reply_text) > 0:
-                await send_chat_message(db=db, sender_id=receiver_id, receiver_id=sender_id, msg_type='text', content=reply_text)
+            if not reply_text:
+                return
+            message = store_chat_message(db, receiver_id, sender_id, 'text', reply_text, replay_on_reconnect=True)
+            await db.flush()
+            message_id = message.id
             await db.commit()
+        await deliver_pending_chat_messages(sender_id, message_id=message_id)
     except Exception:
         log_event(logger, logging.ERROR, "chat.ai_reply.failed", user_id=sender_id, exc_info=True)
 

@@ -68,9 +68,9 @@ def challenge_digest(challenge: bytes) -> str:
     return hashlib.sha256(challenge).hexdigest()
 
 
-def enrollment_binding(user: User, previous: AndroidRestoreCredential | None) -> str:
+def enrollment_binding(user: User, previous: AndroidRestoreCredential | None, *, session_id=None) -> str:
     # Invalidate outstanding enrollment options on login, password change or a successful enrollment.
-    return f"{user.id}:{user.user_id}:{user.login_session_id}:{user.password or ''}:{previous.credential_id if previous else ''}"
+    return f"{user.id}:{user.user_id}:{session_id or user.login_session_id}:{user.password or ''}:{previous.credential_id if previous else ''}"
 
 
 async def begin_auth_write(db: AsyncSession) -> None:

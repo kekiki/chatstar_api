@@ -12,7 +12,8 @@ from app.call_fees import (
     change_anchor_income, initial_debit, refund_call_debit,
 )
 from app.models import Call, RealtimeBilling
-from app.host_settlement import discard_segment, host_status, is_paused, recognize_segment, record_earning
+from app.host_identity import are_paired, hosting_binding, login_binding
+from app.host_settlement import HOST_BLOCKED_STATES, discard_segment, host_status, is_paused, recognize_segment, record_earning
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
 from app.models.transaction import ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
@@ -48,6 +49,21 @@ class RealtimeMeter:
 
     async def reserve(self, call):
         async with self.factory.begin() as db:
+            expected = getattr(call, 'expected_sessions', None)
+            if expected is not None:
+                # Serialize reservation with identity switch and use the same
+                # public-ID lock order as other two-party wallet operations.
+                users = {uid: await locked_wallet(db, uid) for uid in sorted((call.caller, call.callee))}
+                caller, callee = users[call.caller], users[call.callee]
+                if (not caller or not callee or not caller.login_session_id or
+                        (caller.login_session_id, callee.login_session_id) != expected):
+                    return False
+                if (not callee.login_session_id and
+                        (await hosting_binding(db, callee) or await login_binding(db, callee))):
+                    return False  # This paired profile isn't the active identity.
+                if (await are_paired(db, call.caller, call.callee) or
+                        await is_paused(db, caller) or await is_paused(db, callee)):
+                    return False
             if await db.get(RealtimeBilling, call.id) is None:
                 db.add(RealtimeBilling(session_id=call.id, caller_id=call.caller, callee_id=call.callee,
                                        payer_id=call.payer_id, is_match=call.is_match, price=call.price,
@@ -69,7 +85,8 @@ class RealtimeMeter:
                 return self._snapshot(row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
-            if payer is None or anchor is None or await is_paused(db, anchor):
+            if (payer is None or anchor is None or await is_paused(db, anchor)
+                    or await are_paired(db, payer_id, anchor_id)):
                 return None
             debit = initial_debit(payer, row.price, row.is_match)
             if debit is None:
@@ -111,8 +128,10 @@ class RealtimeMeter:
                 return self._snapshot(row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
-            if (payer is None or anchor is None or (payer.balance or 0) < row.price
-                    or await is_paused(db, anchor)):
+            if payer is None or anchor is None or (payer.balance or 0) < row.price:
+                return None
+            status = await host_status(db, anchor)
+            if status in HOST_BLOCKED_STATES and not (status == 'exiting' and row.host_usd_managed):
                 return None
             debit = CallDebit(ASSET_DIAMOND, row.price, 60)
             call = await db.get(Call, row.call_id)
@@ -124,7 +143,7 @@ class RealtimeMeter:
             await apply_call_debit(db, payer, debit, row.is_match, notify=False)
             if row.host_usd_managed:
                 await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:{row.billing_period}',
-                                     diamonds=debit.amount, recognized=False)
+                                     diamonds=debit.amount, recognized=False, existing_call=True)
             else:
                 await change_anchor_income(db, anchor, debit.amount, row.is_match)
             if debit.amount:

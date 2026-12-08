@@ -213,6 +213,44 @@ def _upgrade_media_playback(sync_conn):
         ), updates)
 
 
+def _upgrade_host_exit(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table, name, definition in (
+        ('host_applications', 'exit_requested_at', 'TIMESTAMP'),
+        ('host_payouts', 'is_final', 'BOOLEAN NOT NULL DEFAULT FALSE'),
+    ):
+        if name not in {column['name'] for column in inspector.get_columns(table)}:
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
+    sync_conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS uq_host_final_payout '
+                           'ON host_payouts (account_id) WHERE is_final = TRUE'))
+
+
+def _upgrade_host_agreement(sync_conn):
+    from sqlalchemy import inspect, text
+
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    inspector = inspect(sync_conn)
+    for table, name in (('host_settlement_config', 'agreement_version'),
+                        ('host_applications', 'paypal_agreement_version')):
+        if name not in {column['name'] for column in inspector.get_columns(table)}:
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} VARCHAR(9)'))
+
+
+def _upgrade_host_identity(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('host_applications')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for name in ('host_account_id', 'host_user_id'):
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} {name} INTEGER'))
+        sync_conn.execute(text(f'CREATE UNIQUE INDEX IF NOT EXISTS uq_host_applications_{name} '
+                               f'ON host_applications ({name})'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -222,6 +260,9 @@ async def init_db_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(text("INSERT INTO host_settlement_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
+        await conn.run_sync(_upgrade_host_exit)
+        await conn.run_sync(_upgrade_host_agreement)
+        await conn.run_sync(_upgrade_host_identity)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_user_presence)

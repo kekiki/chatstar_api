@@ -2,9 +2,9 @@
 User information routes.
 """
 
-from fastapi import APIRouter, Depends, Header, Query, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import desc, asc, func, select, delete, update
+from sqlalchemy import desc, asc, case, func, select, delete, update
 
 import logging
 import random
@@ -12,7 +12,10 @@ import datetime
 from time import time
 from typing import Literal, Optional
 
+from app.activity import schedule_user_activity
 from app.database import get_db, get_db_readonly
+from app.host_identity import identity_flags, paired_user_filter
+from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, utcnow
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
@@ -24,6 +27,7 @@ from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftR
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
 from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
+from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
 from app.translator import Translator
 from app.r2_client import get_r2_client
 
@@ -40,6 +44,7 @@ async def get_user_info(user: User = Depends(current_user_readonly),
     statuses = await get_user_online_statuses(db, [user])
     return {"code": 200, "data": user.to_dict() | {
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
+        **await identity_flags(db, user),
     }}
 
 @router.get("/user/profileCountries")
@@ -86,6 +91,7 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
     statuses = await get_user_online_statuses(db, [user])
     return {"code": 200, "data": user.to_dict() | {
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
+        **await identity_flags(db, user),
     }}
 
 @router.get("/user/uploadUrl")
@@ -115,36 +121,49 @@ async def set_user_attribution(
 @router.post("/user/setPassword")
 async def set_password(data: SetPasswordRequest, authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
     """Set user password and invalidate old restore credentials."""
-    user = await lock_current_session(db, authorization)
+    user, _, _, _ = await lock_identity_session(db, authorization)
     await revoke_restore_key(db, user.id)
     user.password = get_hash(data.password)
     return {"code": 200, "data": {"message": "Password set successfully"}}
 
-async def _delete_user_related_records(db: AsyncSession, user: User):
+async def _delete_user_related_records(db: AsyncSession, user: User, host: User | None = None):
     """Delete records related to the user, including Android restore credentials."""
     user_id = user.user_id
+    actor_ids = [user_id, host.user_id] if host else [user_id]
     await revoke_restore_key(db, user.id)
     application_filter = (HostApplication.account_id == user.id, HostApplication.user_id == user_id)
+    if (await host_status(db, host or user)) in HOST_INCOME_STATES:
+        if any([await has_unfinished_call(db, actor_id) for actor_id in actor_ids]):
+            raise HTTPException(409, 'End the current call before deleting your account')
+        await lock_host_close(db)
     await db.execute(delete(HostApplication).where(*application_filter,
-                                                 ~HostApplication.status.in_(['active', 'paused', 'closed'])))
-    await db.execute(update(HostApplication).where(*application_filter).values(status='closed', contact_email=None))
+                                                 ~HostApplication.status.in_((*HOST_INCOME_STATES, 'closed'))))
+    await db.execute(update(HostApplication).where(*application_filter).values(
+        status=case((HostApplication.status.in_(('active', 'paused')), 'exiting'), else_=HostApplication.status),
+        exit_requested_at=case((HostApplication.status.in_(('active', 'paused')), utcnow()),
+                               else_=HostApplication.exit_requested_at),
+        contact_email=None,
+    ))
     await db.execute(delete(ChatMessage).where(
-        (ChatMessage.sender_id == user_id) | (ChatMessage.receiver_id == user_id)
+        (ChatMessage.sender_id.in_(actor_ids)) | (ChatMessage.receiver_id.in_(actor_ids))
     ))
     await db.execute(delete(Call).where(
-        (Call.user_id == user_id) | (Call.anchor_id == user_id)
+        (Call.user_id.in_(actor_ids)) | (Call.anchor_id.in_(actor_ids))
     ))
-    await db.execute(delete(TaskRecord).where(TaskRecord.user_id == user_id))
+    await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))
     await db.execute(delete(UserReport).where(
-        (UserReport.user_id == user_id) | (UserReport.report_user_id == user_id)
+        (UserReport.user_id.in_(actor_ids)) | (UserReport.report_user_id.in_(actor_ids))
     ))
 
 
 @router.post("/user/deleteAccount")
 async def delete_account(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
     """Delete the current user's account."""
-    user = await lock_current_session(db, authorization)
-    await _delete_user_related_records(db, user)
+    user, host, _, _ = await lock_identity_session(db, authorization)
+    await _delete_user_related_records(db, user, host)
+    clear_identity_sessions(user, host)
+    if host:
+        await db.delete(host)
     await db.delete(user)
     log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="session")
     return {"code": 200, "data": {"message": "Account deleted successfully"}}
@@ -161,15 +180,23 @@ async def delete_account_with_account_password(data: DeleteAccountWithAccountPas
     if not user.password or not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
     
-    await _delete_user_related_records(db, user)
+    user, host, _ = await lock_login_pair(db, user)
+    await _delete_user_related_records(db, user, host)
+    clear_identity_sessions(user, host)
+    if host:
+        await db.delete(host)
     await db.delete(user)
     log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="password")
     return {"code": 200, "data": {"message": "Account deleted successfully"}}
 
 @router.post("/user/updateFirebaseToken")
-async def update_firebase_token(data: UpdateFirebaseTokenRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
-    """Update user firebase token"""
-    user.firebase_token = data.firebase_token
+async def update_firebase_token(data: UpdateFirebaseTokenRequest, background_tasks: BackgroundTasks,
+                                authorization: str | None = Header(None),
+                                db: AsyncSession = Depends(get_db, scope="function")):
+    """Register Android push for the current login, or clear it with an empty token."""
+    user = await lock_current_session(db, authorization)
+    user.firebase_token = data.firebase_token or None
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
     return {"code": 200, "data": {"message": "update successfully"}}
 
 @router.post("/user/translate")
@@ -193,6 +220,9 @@ async def get_users(
     page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
 ):
     conds = [User.is_anchor == False] if user.is_anchor else [User.is_anchor == True]
+    conds.append(~paired_user_filter(user.user_id, User.user_id))
+    if not user.is_anchor:
+        conds.append(host_status_not_in(User, ('exiting', 'exited', 'closed')))
     if user.is_review:
         conds.append(User.is_review == True)
     if country:

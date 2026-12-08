@@ -21,6 +21,6 @@ from .activity import DailyUserActivity
 from .device_welcome_reward import DeviceWelcomeReward
 from .restore_credential import AndroidRestoreChallengeUse, AndroidRestoreCredential
 
-from .host_settlement import HostApplication, HostEarning, HostPayout, HostSettlementConfig
+from .host_settlement import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig
 
-__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig"]
+__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftRecord", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig"]

@@ -6,18 +6,22 @@ import asyncio
 import hashlib
 import logging
 import random
+from typing import Literal
 from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from faker import Faker
+from pydantic import BaseModel, ConfigDict
 
 from app.activity import schedule_user_activity
 from app.database import get_db
+from app.host_identity import hosting_binding, identity_flags
+from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call
 from app.logging_config import log_event
 from app.media_playback import r2_public_url
 from app.ip_location import IPLocationResult, ip_location
@@ -26,7 +30,8 @@ from app.models.black_white import BlackWhiteStatus
 from app.profile_languages import PROFILE_LANGUAGES
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
-from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
+from app.security.android_restore import begin_auth_write, revoke_restore_key
+from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
 from app.security.client_ip import ip_list_keys, login_client_ip
 from app.security.google_identity import (
     GoogleIdentity, GoogleIdentityInvalid, GoogleIdentityUnavailable, verify_google_identity,
@@ -280,21 +285,26 @@ async def _login_response(db: AsyncSession, user: User, user_dict: dict,
                           background_tasks: BackgroundTasks, method: str, *, registered: bool = False,
                           keep_restore_key: bool = False):
     user_id, is_anchor = user.user_id, user.is_anchor
-    previous_session = None
+    host = None
     if not registered:
-        # Serialize with other logins and with WebSocket registration, even across workers.
-        previous_session = await db.scalar(
-            select(User.login_session_id).where(User.id == user.id).with_for_update()
-        )
-    if not registered and not keep_restore_key:
-        await revoke_restore_key(db, user.id)
+        if user.is_anchor and await hosting_binding(db, user):
+            raise HTTPException(401, 'Sign in with the original account')
+        reviewed = user.is_review
+        user, host, _ = await lock_login_pair(db, user)
+        if user is None:
+            raise HTTPException(401, 'Login session is no longer active')
+        user.is_review = reviewed
+        if not keep_restore_key:
+            await revoke_restore_key(db, user.id)
+    revoked = clear_identity_sessions(user, host)
     session_id = uuid4().hex
     user.login_session_id = session_id
     token = create_token({"sub": str(user_id), "sid": session_id})
+    user_dict.update({'alternate_identity': None, 'has_host_income': False}
+                     if registered else await identity_flags(db, user))
     await db.commit()
-    if previous_session:
-        # Target the replaced session, not sockets already opened by a newer login.
-        await ws_manager.revoke_session(user_id, previous_session)
+    for uid, previous_session in revoked:
+        await ws_manager.revoke_session(uid, previous_session)
     schedule_user_activity(background_tasks, user_id, is_anchor)
     log_event(logger, logging.INFO, "auth.register" if registered else "auth.login",
               login_method=method, user_id=user_id)
@@ -405,12 +415,47 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
     return await _login_response(db, user, user_dict, background_tasks, "password")
 
 
+class SwitchIdentity(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    identity: Literal['user', 'host']
+
+
+@router.post('/auth/switchIdentity')
+async def switch_identity(data: SwitchIdentity, response: Response, background_tasks: BackgroundTasks,
+                          authorization: str | None = Header(None),
+                          db: AsyncSession = Depends(get_db, scope='function')):
+    owner, host, binding, actor = await lock_identity_session(db, authorization)
+    if not binding or not host or binding.status not in HOST_INCOME_STATES:
+        raise HTTPException(409, 'No linked hosting identity')
+    target = host if data.identity == 'host' else owner
+    if target.id == actor.id:
+        raise HTTPException(409, 'This identity is already active')
+    if data.identity == 'host' and (owner.is_anchor or owner.is_review or host.is_review):
+        raise HTTPException(403, 'Hosting identity unavailable')
+    # Neither identity may be used to evade account blocking on the other.
+    await _check_login_user(db, owner.user_id)
+    if target is host:
+        await _check_login_user(db, host.user_id)
+    if (await has_unfinished_call(db, actor.user_id) or await has_unfinished_call(db, target.user_id)):
+        raise HTTPException(409, 'End the current call before switching identities')
+    revoked = clear_identity_sessions(owner, host)
+    target.login_session_id = uuid4().hex
+    token = create_token({'sub': str(target.user_id), 'sid': target.login_session_id})
+    profile = target.to_dict() | await identity_flags(db, target)
+    profile['do_not_disturb_until'] = target.do_not_disturb_until
+    response.headers['Cache-Control'] = 'no-store'
+    await db.commit()
+    for uid, sid in revoked:
+        background_tasks.add_task(ws_manager.revoke_session, uid, sid)
+    return {'code': 200, 'data': {'accessToken': token, 'user': profile}}
+
+
 @router.post("/auth/logout")
 async def logout(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
-    user = await lock_current_session(db, authorization)
-    user_id, previous_session = user.user_id, user.login_session_id
-    await revoke_restore_key(db, user.id)
-    user.login_session_id = None
+    owner, host, _, _ = await lock_identity_session(db, authorization)
+    await revoke_restore_key(db, owner.id)
+    revoked = clear_identity_sessions(owner, host)
     await db.commit()
-    await ws_manager.revoke_session(user_id, previous_session)
+    for uid, sid in revoked:
+        await ws_manager.revoke_session(uid, sid)
     return {"code": 200}

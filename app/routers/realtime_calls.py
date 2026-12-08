@@ -12,12 +12,14 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.host_settlement import not_paused
+from app import android_push
+from app.host_identity import paired_user_filter
+from app.host_settlement import is_paused, not_paused
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
-from app.models import HostApplication, User
+from app.models import User
 from app.models.user_block import UserBlock
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
@@ -25,7 +27,7 @@ from app.security import current_user_readonly
 from app.ws_manager import ws_manager
 
 router = APIRouter(prefix='/api/call/realtime', tags=['realtime calls'])
-sessions = RealtimeCalls()
+sessions = RealtimeCalls(push_invite=android_push.send_call, push_cancel=android_push.cancel_call)
 logger = logging.getLogger(__name__)
 Device = Annotated[UUID, Header(alias='X-ChatStar-Call-Client')]
 CurrentUser = Annotated[User, Depends(current_user_readonly)]
@@ -112,10 +114,9 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     )).correlate(User).exists()
     opposite_role = User.is_anchor.is_not(True) if caller_is_anchor else User.is_anchor.is_(True)
     query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked, not_paused(User))
-    if caller_is_anchor:
-        query = query.where(~select(HostApplication.account_id).where(
-            HostApplication.user_id == user.user_id, HostApplication.status == 'paused'
-        ).exists())
+    query = query.where(~paired_user_filter(user.user_id, User.user_id))
+    if caller_is_anchor and await is_paused(db, user):
+        return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
     if random_target:
         query = query.where(User.do_not_disturb_until <= int(time()))
         if caller_price is None:
@@ -139,10 +140,13 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     caller_id, caller_name, caller_avatar = user.user_id, user.nickname or '', public_asset_url(user.avatar) or ''
     peer_id, peer_name, peer_avatar = peer.user_id, peer.nickname or '', public_asset_url(peer.avatar) or ''
     # Release the read connection before reserving the call in a write transaction.
+    caller_session = user.login_session_id
+    callee_session = peer.login_session_id
     await db.close()
     snapshot = await sessions.create(caller_id, peer_id, caller_name, caller_avatar,
                                      device.hex, settings, price=price, is_match=match_billing, payer_id=payer_id,
-                                     caller_media_receipt=data.media_receipts)
+                                     caller_media_receipt=data.media_receipts, allow_push=not random_target,
+                                     expected_sessions=(caller_session, callee_session))
     if random_target and 'call_id' in snapshot:
         snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
     return ok(snapshot)

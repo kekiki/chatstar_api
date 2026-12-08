@@ -6,15 +6,16 @@ from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.host_identity import are_paired
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
-from app.host_settlement import host_status, record_earning
+from app.host_settlement import HOST_BLOCKED_STATES, host_status, record_earning
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
 from app.models import Gift, GiftRecord, User
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
 from app.schemas import SendGiftRequest
 from app.security import current_user, current_user_readonly
-from app.tools import add_transaction, send_chat_message, userinfo_assets_payload
+from app.tools import add_transaction, userinfo_assets_payload
 from app.wallet import locked_wallet
 from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 
@@ -72,8 +73,10 @@ async def send_gift(
         wallets[wallet_id] = wallet
     user = wallets[user.user_id]
     receiver = wallets[data.user_id]
+    if await are_paired(db, user.user_id, data.user_id):
+        raise HTTPException(400, 'Cannot send a gift between your own identities')
     status = await host_status(db, receiver)
-    if status in ('paused', 'closed'):
+    if status in HOST_BLOCKED_STATES:
         raise HTTPException(409, "This host is not accepting gifts")
     managed = status == 'active'
     total_cost = gift.gift_price * data.num
@@ -97,16 +100,15 @@ async def send_gift(
     db.add(record)
     receiver_is_ai = is_ai_anchor(receiver)
     should_auto_reply = receiver_is_ai and not user.is_review
-    message = None
-    if not receiver_is_ai:
-        message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
+    message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
 
     if managed:
         await record_earning(db, receiver, kind="gift", source_key=f"gift:{record.id}",
                              diamonds=total_cost, recognized=True,
                              gift_quantity=data.num, gift_unit_diamonds=gift.gift_price)
-    message_id = message.id if message is not None else None
+    message_id = message.id
+    message_data = message.to_dict()
     gift_sender_id = user.user_id
     anchor_id = receiver.user_id
     gift_id = gift.id
@@ -127,7 +129,7 @@ async def send_gift(
 
     return {
         "code": 200,
-        "data": {},
+        "data": message_data,
     }
 
 
@@ -144,7 +146,10 @@ async def background_chat_task(sender_id: int, receiver_id: int):
                 return
 
             reply_text = random.choice(GIFT_REPLY_MESSAGES)
-            await send_chat_message(db=db, sender_id=sender_id, receiver_id=receiver_id, msg_type='text', content=reply_text)
+            message = store_chat_message(db, sender_id, receiver_id, 'text', reply_text, replay_on_reconnect=True)
+            await db.flush()
+            message_id = message.id
             await db.commit()
+        await deliver_pending_chat_messages(receiver_id, message_id=message_id)
     except Exception:
         log_event(logger, logging.ERROR, "gift.ai_reply.failed", user_id=receiver_id, exc_info=True)

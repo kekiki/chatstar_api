@@ -5,10 +5,11 @@ from time import time
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import android_push
 from app.call_fees import SIMULATED_CALL_TYPES
 from app.chat_delivery import is_ai_anchor
 from app.models import Call, Media, SimulatedBilling, User
-from app.online_status import BUSY, OFFLINE, ONLINE, get_online_status
+from app.online_status import BUSY, OFFLINE, ONLINE, PUSH_REACHABLE, get_online_status
 from app.ws_manager import ws_manager
 
 
@@ -42,12 +43,16 @@ async def get_user_online_statuses(
 
     now_ts = int(time())
     statuses = {}
+    push_enabled = bool(android_push.project_id())
     for user in users:
         uid = user.user_id
         if uid in ai_ids:
             statuses[uid] = get_online_status(uid in live_media_user_ids, user.fans_count)
         elif uid not in connected_ids:
-            statuses[uid] = OFFLINE
+            if push_enabled and user.is_real and user.firebase_token and user.login_session_id:
+                statuses[uid] = BUSY if uid in sessions.active or (user.do_not_disturb_until or 0) > now_ts else PUSH_REACHABLE
+            else:
+                statuses[uid] = OFFLINE
         else:
             rtc = sessions.active.get(uid)
             busy = uid in in_playback or (rtc is not None and rtc.state == 'accepted')

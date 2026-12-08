@@ -183,6 +183,7 @@ class RealtimeCall:
     verifying_media: bool = False
     warmup_issued: bool = False
     caller_media_receipt: bool = False
+    expected_sessions: tuple[str | None, str | None] | None = field(default=None, repr=False)
     subscribe_on_accept: bool = False
     media_setup_deadline: float | None = None
     media_receipts: dict[int, MediaReceipt] = field(default_factory=dict, repr=False)
@@ -192,6 +193,7 @@ class RealtimeCall:
     media_setup_resolved: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     ended_at: dt.datetime | None = None
     payment: MeterUpdate | None = None
+    pushed_until: int = 0
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     billing_task: asyncio.Task | None = field(default=None, repr=False)
 
@@ -205,10 +207,12 @@ class RealtimeCall:
 
 
 class RealtimeCalls:
-    def __init__(self, notify=ws_manager.send_to_user, meter=None):
+    def __init__(self, notify=ws_manager.send_to_user, meter=None, *, push_invite=None, push_cancel=None):
         self.calls: dict[str, RealtimeCall] = {}
         self.active: dict[int, RealtimeCall] = {}
         self.notify = notify
+        self.push_invite = push_invite
+        self.push_cancel = push_cancel
         self.tasks: set[asyncio.Task] = set()
         self._finalizing: set[str] = set()
         self.meter = meter or RealtimeMeter()
@@ -241,18 +245,21 @@ class RealtimeCalls:
 
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
-                     is_match: bool = False, caller_media_receipt: bool = False) -> dict:
+                     is_match: bool = False, caller_media_receipt: bool = False, allow_push: bool = False,
+                     expected_sessions: tuple[str | None, str | None] | None = None) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
                             price=price, is_match=is_match, payer_id=payer_id,
-                            caller_media_receipt=caller_media_receipt)
+                            caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
         try:
-            await self.meter.reserve(call)
+            if await self.meter.reserve(call) is False:
+                self.finish(call, 'unavailable', config)
+                return {'state': 'unavailable'}
         except Exception:
             self.finish(call, 'ended', config)
             raise
@@ -265,6 +272,17 @@ class RealtimeCalls:
         if callee == call.payer:
             invitation['offer'] = {'call_price': call.price, 'is_match': call.is_match}
         delivered = await self._emit(callee, invitation)
+        if not delivered and allow_push and self.push_invite and call.state == 'ringing':
+            expires_at = int(time.time() + max(0, call.expires - asyncio.get_running_loop().time()))
+            try:
+                delivered = await asyncio.wait_for(self.push_invite(callee, caller, call.id, expires_at), timeout=4)
+            except TimeoutError:
+                delivered = False
+            if delivered:
+                if call.state == 'ringing':
+                    call.pushed_until = expires_at
+                elif self.push_cancel:
+                    self._spawn(self.push_cancel(callee, call.id, expires_at))
         if not delivered and call.state == 'ringing':
             log_event(logger, logging.INFO, 'realtime_call.invite_unavailable',
                       reason='delivery_failed', call_id=call.id)
@@ -286,6 +304,10 @@ class RealtimeCalls:
         if state == 'payer_balance_insufficient' and user != call.payer:
             state = 'ended'
         data = {'call_id': call.id, 'state': state}
+        if state == 'ringing' and user == call.callee:
+            data.update(peer_id=call.caller, peer_name=call.caller_name, peer_avatar=call.caller_avatar)
+            if user == call.payer and not call.is_match:
+                data['quoted_call_price'] = call.price
         if state == 'accepted':
             data.update(media_open=call.payment is not None, billing_version=BILLING_VERSION,
                         media_verifying=call.verifying_media and call.payment is None)
@@ -776,6 +798,9 @@ class RealtimeCalls:
 
     def _publish(self, call: RealtimeCall) -> None:
         # Never include room credentials on the multi-device WebSocket.
+        if call.pushed_until and call.state != 'ringing' and self.push_cancel:
+            self._spawn(self.push_cancel(call.callee, call.id, call.pushed_until))
+            call.pushed_until = 0
         for user in (call.caller, call.callee):
             state = call.state if user == call.payer or call.state != 'payer_balance_insufficient' else 'ended'
             self._spawn(self._emit(user, {'call_id': call.id, 'state': state, 'billing_version': BILLING_VERSION}))

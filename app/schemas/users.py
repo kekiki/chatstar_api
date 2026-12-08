@@ -10,7 +10,7 @@ class SetPasswordRequest(BaseModel):
     password: str
 
 class UpdateFirebaseTokenRequest(BaseModel):
-    firebase_token: str
+    firebase_token: str = Field(max_length=255, pattern=r"^[A-Za-z0-9_:.-]*$")
 
 class GoogleTranslateRequest(BaseModel):
     """
