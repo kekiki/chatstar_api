@@ -270,4 +270,6 @@ deactivate
 
 为当前 API 环境配置 `FCM_PROJECT_ID`，并在该 Firebase 项目启用 Firebase Cloud Messaging API。后端使用 Google Application Default Credentials，也支持以部署 secret 注入 `FCM_SERVICE_ACCOUNT_JSON`。凭据需要在目标 Firebase 项目具备 `cloudmessaging.messages.create` 权限。Android 对应 flavor 的 Firebase 配置需要属于同一目标项目。
 
-聊天消息提交后优先经 WebSocket 发送。WebSocket 未送达时，服务端发送仅携带消息标识的 FCM 通知。消息保留为待同步，客户端重连后补收。实时通话的 FCM 回退适用于一对一呼叫，随机匹配沿用 WebSocket 在线筛选。来电点击后由信令服务确认状态。关闭功能时移除 `FCM_PROJECT_ID`。
+聊天消息提交后优先经 WebSocket 发送。WebSocket 未送达时，服务端通过 FCM 发送通知。消息保留为待同步，客户端重连后补收。实时通话的 FCM 回退适用于一对一呼叫，随机匹配沿用 WebSocket 在线筛选。来电点击后由信令服务确认状态。关闭功能时移除 `FCM_PROJECT_ID`。
+
+Android 聊天 FCM 通知会自动附带可用的预览，无需额外配置。FCM 数据可包含发送者昵称和最多 120 字符的消息摘要；图片、视频、礼物的预览正文只显示类型，不包含媒体地址或礼物明细。旧版 App 或未携带预览的通知仍显示通用提示。先发布对应的隐私政策，再部署服务端和支持预览的 Android 包。

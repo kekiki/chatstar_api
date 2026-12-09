@@ -14,7 +14,7 @@ from google.auth.transport.requests import Request
 from google.oauth2.service_account import Credentials
 from sqlalchemy import select, update
 
-from app import database
+from app import android_push_preview, database
 from app.logging_config import log_event
 from app.models import User
 from app.models.user_block import UserBlock
@@ -53,7 +53,7 @@ class _AuthRequest(Request):
 
 
 async def _send(user_id: int, kind: str, payload: dict[str, str], *, ttl: int,
-                sender_id: int | None = None) -> bool:
+                sender_id: int | None = None, chat_preview: tuple[str, str] | None = None) -> bool:
     project = project_id()
     if not project or ttl <= 0:
         return False
@@ -74,6 +74,14 @@ async def _send(user_id: int, kind: str, payload: dict[str, str], *, ttl: int,
         if row is None:
             return False
         token, sid = row
+        if kind == 'chat' and sender_id is not None and chat_preview:
+            try:
+                async with database.AsyncSessionLocal() as db:
+                    nickname = await db.scalar(select(User.nickname).where(User.user_id == sender_id))
+                message_type, content = chat_preview
+                payload = {**payload, **android_push_preview.preview_fields(nickname or '', message_type, content)}
+            except Exception as error:
+                log_event(logger, logging.WARNING, 'fcm.preview_failed', error_type=type(error).__name__)
 
         authorization = await asyncio.to_thread(_access_token)
         async with httpx.AsyncClient(timeout=3) as http:
@@ -102,9 +110,10 @@ async def _send(user_id: int, kind: str, payload: dict[str, str], *, ttl: int,
     return False
 
 
-async def send_chat(user_id: int, sender_id: int, message_id: str) -> bool:
+async def send_chat(user_id: int, sender_id: int, message_id: str,
+                    *, preview: tuple[str, str] | None = None) -> bool:
     return await _send(user_id, 'chat', {'peer': str(sender_id), 'message': message_id},
-                       ttl=3600, sender_id=sender_id)
+                       ttl=3600, sender_id=sender_id, chat_preview=preview)
 
 
 async def send_call(user_id: int, caller_id: int, call_id: str, expires_at: int) -> bool:

@@ -86,7 +86,10 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                     )
                     if not delivered:
                         if message_id is not None and not message.refresh_assets_on_delivery:
-                            await android_push.send_chat(receiver_id, message.sender_id, message.msg_no)
+                            await android_push.send_chat(
+                                receiver_id, message.sender_id, message.msg_no,
+                                preview=(message.msg_type, message.content or ''),
+                            )
                         # FCM carries a notification only. Keep the row available for WS replay.
                         break
                     delivered_ids.append(message.id)

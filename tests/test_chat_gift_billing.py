@@ -119,6 +119,25 @@ def test_chat_diamond_charges_ten_and_anchor_message_is_free(billing_api):
     assert billing_api.query("SELECT COUNT(*) FROM app_transactions WHERE user_id=20") == [(1,)]
 
 
+@pytest.mark.parametrize("msg_type, extension", [("image", "jpg"), ("video", "mp4")])
+@pytest.mark.parametrize("chat_cards", [0, 1])
+def test_anchor_can_send_media_without_spending(billing_api, msg_type, extension, chat_cards):
+    billing_api.query("UPDATE app_users SET chat_card_num=? WHERE user_id=30", (chat_cards,))
+    media_url = f"https://example.test/chat-media.{extension}"
+    response = billing_api.client.post(
+        "/api/chat/send",
+        headers={"user-id": "30"},
+        json={"receiver_id": 10, "msg_type": msg_type, "media_url": media_url},
+    )
+    assert response.status_code == 200, response.text
+    message = response.json()
+    assert message["code"] == 200
+    assert message["data"]["type"] == msg_type
+    assert message["data"]["content"] == {"media_url": media_url}
+    assert billing_api.query("SELECT balance, chat_card_num FROM app_users WHERE user_id=30") == [(0, chat_cards)]
+    assert billing_api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
+
+
 def test_active_call_message_is_free_and_invalid_call_id_is_rejected(billing_api):
     billing_api.query("""INSERT INTO app_calls (id, user_id, anchor_id, is_ended, is_paid, created_time, updated_time)
                         VALUES (100, 10, 20, 0, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""")
@@ -251,6 +270,7 @@ def test_fcm_fallback_does_not_mark_message_delivered_before_reconnect(billing_a
 
     api = billing_api
     monkeypatch.setenv('FCM_PROJECT_ID', 'chatstar-test')
+    api.query("UPDATE app_users SET nickname = 'Sky' WHERE user_id = 10")
     api.query("UPDATE app_users SET firebase_token = 'test-device-token' WHERE user_id = 30")
     monkeypatch.setattr(android_push, '_access_token', lambda: 'Bearer mock')
     request = AsyncMock(return_value=httpx.Response(200, json={'name': 'accepted'}))
@@ -263,6 +283,7 @@ def test_fcm_fallback_does_not_mark_message_delivered_before_reconnect(billing_a
     assert request.call_args.kwargs['json']['message']['data'] == {
         'kind': 'chat', 'account': '30', 'session': 'fixture', 'peer': '10',
         'message': response['data']['id'],
+        'preview_type': 'text', 'preview_title': 'Sky', 'preview_text': 'Private text',
     }
     lookup_path = f"/api/chat/incoming/{response['data']['id']}"
     lookup = api.client.get(lookup_path, headers={'user-id': '30'})
@@ -276,6 +297,21 @@ def test_fcm_fallback_does_not_mark_message_delivered_before_reconnect(billing_a
         assert ws.receive_json()['event'] == 'error'
     assert api.query('SELECT is_delivered FROM chat_messages') == [(1,)]
     request.assert_awaited_once()
+
+
+def test_fcm_preview_truncates_text_without_sharing_media_urls_or_gift_details():
+    from app.android_push_preview import preview_fields
+
+    fields = preview_fields('Alice\n1234567890', 'text', '\u202eCall 9876543210\n' + '🌟' * 150)
+    assert fields['preview_title'] == 'Alice ***'
+    assert fields['preview_text'].startswith('Call *** 🌟')
+    assert fields['preview_text'].endswith('…')
+    assert len(fields['preview_text']) == 120
+    for kind in ('image', 'video', 'gift'):
+        assert preview_fields('Alice', kind, 'https://example.com/private') == {
+            'preview_type': kind, 'preview_title': 'Alice',
+        }
+    assert preview_fields('Alice', 'unknown', 'text') == {}
 
 
 def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
