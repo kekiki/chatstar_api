@@ -84,7 +84,7 @@ class User(Base):
             "call_card_num": self.call_card_num,
             "match_card_num": self.match_card_num,
             "chat_card_num": self.chat_card_num,
-            "is_anchor": self.is_anchor,
+            "is_anchor": bool(self.is_anchor),
             "age": self.age,
             "follow_count": self.follow_count,
             "fans_count": self.fans_count,

@@ -81,6 +81,83 @@ def test_first_and_later_debits(environment, tmp_path, monkeypatch, is_match, wi
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('managed,match,caller,with_card,card_notice,match_notice', [
+    (True, False, 2, True, True, False),
+    (False, False, 2, True, False, False),
+    (True, False, 1, False, False, False),
+    (True, True, 1, True, False, True),
+    (True, True, 1, False, False, True),
+    (False, True, 1, True, False, True),
+    (False, True, 1, False, False, True),
+    # A host using match to pick a recipient still has direct-call billing.
+    (True, False, 2, False, False, False),
+])
+def test_first_segment_notices_use_committed_billing_and_are_host_only(
+    environment, monkeypatch, managed, match, caller, with_card, card_notice, match_notice,
+):
+    from app.database import Base
+    from app.models import HostApplication, HostEarning, HostSettlementConfig, User
+    from app import realtime_billing as billing
+    from app.realtime_calls import RealtimeCall, RealtimeCalls
+
+    notice_keys = {'host_free_call_card', 'host_free_match_seconds'}
+    fixed_time = datetime(2026, 11, 25, 12)
+    clock = SimpleNamespace(now=fixed_time)
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        factory = async_sessionmaker(engine)
+        meter = billing.RealtimeMeter(factory)
+        calls = RealtimeCalls(meter=meter)
+        call = RealtimeCall('test', caller, 3 - caller, '', '', {2: 'host', 1: 'payer'}, 0,
+                            state='accepted', price=600, is_match=match, payer_id=1)
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(id=1, user_id=1, balance=1200, call_card_num=int(with_card),
+                                 match_card_num=int(with_card)),
+                            User(id=2, user_id=2, is_anchor=True, is_real=True)])
+                if managed:
+                    db.add_all([HostApplication(account_id=2, user_id=2, status='active', country='US',
+                                                languages='English', updated_at=fixed_time),
+                                HostSettlementConfig(id=1, diamonds_per_usd=1200)])
+            await meter.reserve(call)
+            assert notice_keys.isdisjoint(calls.snapshot(call, 2, 'host'))
+            call.payment = await meter.open(call.id)
+            payer = calls.snapshot(call, 1, 'payer')
+            host = calls.snapshot(call, 2, 'host')
+            assert payer['payment']['used_card'] is with_card
+            assert notice_keys.isdisjoint(payer) and 'payment' not in host
+            assert host.get('host_free_call_card', False) is card_notice
+            if match_notice:
+                assert host['host_free_match_seconds'] == payer['payment']['free_seconds'] == 20
+                async with factory() as db:
+                    payer_wallet = await db.get(User, 1)
+                    assert payer_wallet.call_card_num == int(with_card)
+                    assert payer_wallet.match_card_num == 0
+                    assert payer_wallet.balance == (1200 if with_card else 800)
+                    assert (await db.get(User, 2)).balance == 0
+                    assert await db.scalar(select(HostEarning)) is None
+            else:
+                assert 'host_free_match_seconds' not in host
+            assert notice_keys.isdisjoint(calls.snapshot(call, 2, 'other-device'))
+            if card_notice:
+                async with factory() as db:
+                    assert await db.scalar(select(User.call_card_num).where(User.id == 1)) == 0
+                    assert await db.scalar(select(HostEarning)) is None
+            assert await meter.acknowledge(call.id, call.payment.period)
+            clock.now = call.payment.paid_until
+            call.payment = await meter.debit(call.id)
+            assert call.payment.period == 2
+            assert notice_keys.isdisjoint(calls.snapshot(call, 2, 'host'))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('caller_id,is_match,expected_progress', [
     (1, False, [(1, 20)]),
     (2, False, []),

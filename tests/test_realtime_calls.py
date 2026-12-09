@@ -733,7 +733,7 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
                                              do_not_disturb_until=0)
 
     async def anchor_user():
-        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', is_anchor=True, call_price=601.99, balance=0, nickname='', avatar='')
+        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', is_anchor=True, is_real=True, call_price=601.99, balance=0, nickname='', avatar='')
 
     app.dependency_overrides[routes.current_user_readonly] = anchor_user
     monkeypatch.setattr(routes.ws_manager, 'online_user_ids', lambda: {1, 2})
@@ -761,7 +761,7 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
     asyncio.run(run())
 
 
-def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signaling, monkeypatch):
+def test_anchor_direct_call_and_matching_allow_legacy_users(signaling, monkeypatch):
     from time import time
 
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -776,7 +776,7 @@ def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signalin
     monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
 
     async def anchor():
-        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', nickname='Anchor', avatar='', is_anchor=True, call_price=600.99, balance=0)
+        return SimpleNamespace(id=2, user_id=2, login_session_id='caller', nickname='Anchor', avatar='', is_anchor=True, is_real=True, call_price=600.99, balance=0)
 
     async def run():
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -786,7 +786,7 @@ def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signalin
             async with AsyncSession(engine) as db:
                 db.add_all([
                     User(user_id=1, is_real=True, balance=599),
-                    User(user_id=3, is_real=True, balance=0, call_card_num=1),
+                    User(user_id=3, is_real=False, balance=0, call_card_num=1),
                     User(user_id=4, is_real=True, balance=600),
                     User(user_id=5, is_real=True, balance=0, match_card_num=1),
                     User(user_id=6, is_real=True, balance=400),
@@ -808,6 +808,13 @@ def test_anchor_matching_only_rings_users_who_can_pay_for_a_direct_call(signalin
                 path = '/api/call/realtime'
                 device = headers(2)
                 data = {'mode': 'match', 'billing_version': 3}
+                direct = (await client.post(path, headers=device, json={
+                    'peer_id': 3, 'billing_version': 3,
+                })).json()['data']
+                assert direct['state'] == 'ringing'
+                assert store.calls[direct['call_id']].payer_id == 3
+                await client.post(f"{path}/{direct['call_id']}", headers=device,
+                                  json={'action': 'end', 'billing_version': 3})
                 ineligible = {1, 5, 6, 7, 8, 9}
                 for eligible in (3, 4):
                     online.clear()

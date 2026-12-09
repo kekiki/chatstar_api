@@ -94,7 +94,7 @@ def _upgrade_pay_orders(sync_conn) -> None:
 
 
 def _upgrade_app_users(sync_conn) -> None:
-    """Keep existing accounts on simulated calls unless explicitly enabled."""
+    """Add the marker that distinguishes real hosts from simulated hosts."""
     from sqlalchemy import inspect, text
 
     inspector = inspect(sync_conn)

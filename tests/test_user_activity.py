@@ -1038,6 +1038,7 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
         records = api.client.get("/api/call/records", headers=api.headers).json()["data"]["items"]
         assert records[0]["peer_info"]["online_status"] == BUSY
         assert records[0]["peer_info"]["gender"] == 2
+        assert records[0]["peer_info"]["is_anchor"] is True
 
         realtime_calls.sessions.active.clear()
         state = set_dnd(True)
@@ -1048,6 +1049,21 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
 
     assert set_dnd(True)["do_not_disturb_until"] > now[0]
     assert detail(44) == OFFLINE
+
+
+def test_legacy_regular_user_can_be_reached_by_push(activity_api, monkeypatch):
+    from app import android_push
+    from app.online_status import OFFLINE, PUSH_REACHABLE
+
+    api = activity_api
+    monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
+    for session_id, expected in (("fixture", PUSH_REACHABLE), (None, OFFLINE)):
+        api.query("UPDATE app_users SET is_real=0, firebase_token='fixture', login_session_id=? WHERE user_id=42",
+                  (session_id,))
+        response = api.client.get("/api/user/getUserDetail", headers={"Authorization": api.token(43)},
+                                  params={"user_id": 42})
+        assert response.status_code == 200
+        assert response.json()["data"]["online_status"] == expected
 
 
 def test_paid_simulated_playback_makes_only_viewer_busy(activity_api):

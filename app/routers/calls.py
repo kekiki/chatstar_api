@@ -665,6 +665,7 @@ async def get_call_records(
                 "nickname": peer.nickname,
                 "avatar": peer.resolved_avatar,
                 "gender": peer.gender,
+                "is_anchor": bool(peer.is_anchor),
                 "is_real": bool(peer.is_real),
                 "online_status": online_statuses[peer.user_id],
             } if peer is not None else None,

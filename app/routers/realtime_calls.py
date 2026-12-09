@@ -97,6 +97,8 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     if data.peer_id == user.user_id or random_target != (data.peer_id is None):
         return invite_unavailable('invalid_target')
     caller_is_anchor = bool(user.is_anchor)
+    if caller_is_anchor and not user.is_real:
+        return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
     # For an anchor, matching is only a way to pick a recipient for a direct call.
     match_billing = random_target and not caller_is_anchor
     candidates = (ws_manager.online_user_ids() - sessions.active.keys() - {user.user_id}
@@ -112,8 +114,11 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         (UserBlock.user_id == user.user_id) & (UserBlock.block_user_id == User.user_id),
         (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == user.user_id),
     )).correlate(User).exists()
-    opposite_role = User.is_anchor.is_not(True) if caller_is_anchor else User.is_anchor.is_(True)
-    query = select(User).where(User.user_id.in_(candidates), User.is_real.is_(True), opposite_role, ~blocked, not_paused(User))
+    if caller_is_anchor:
+        eligible_role = User.is_anchor.is_not(True)
+    else:
+        eligible_role = User.is_anchor.is_(True) & User.is_real.is_(True)
+    query = select(User).where(User.user_id.in_(candidates), eligible_role, ~blocked, not_paused(User))
     query = query.where(~paired_user_filter(user.user_id, User.user_id))
     if caller_is_anchor and await is_paused(db, user):
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')

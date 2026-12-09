@@ -15,7 +15,7 @@ from app.models import Call, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
 from app.host_settlement import HOST_BLOCKED_STATES, discard_segment, host_status, is_paused, recognize_segment, record_earning
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
-from app.models.transaction import ASSET_DIAMOND
+from app.models.transaction import ASSET_CALL_CARD, ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
 from app.tools import send_userinfo_assets_notification
 from app.wallet import locked_wallet
@@ -32,6 +32,7 @@ class MeterUpdate:
     free_seconds: int
     opened: bool
     period: int = 1
+    host_free_call_card: bool = False
 
     def to_wire(self, price, is_match):
         return {'remaining_ms': max(0, math.ceil((self.paid_until - now()).total_seconds() * 1000)),
@@ -245,8 +246,12 @@ class RealtimeMeter:
     @staticmethod
     def _snapshot(row) -> MeterUpdate:
         used_card = row.first_asset != ASSET_DIAMOND
+        period = row.billing_period or 1
+        # Managed hosts earn only on diamond debits. Other hosts still get the listed price.
+        host_free_call_card = (period == 1 and row.first_asset == ASSET_CALL_CARD
+                               and (row.host_usd_managed or row.price == 0))
         return MeterUpdate(row.paid_until, used_card, row.first_seconds if row.is_match or used_card else 0,
-                           row.opened, row.billing_period or 1)
+                           row.opened, period, host_free_call_card=host_free_call_card)
 
     @staticmethod
     async def _notify(*wallets):

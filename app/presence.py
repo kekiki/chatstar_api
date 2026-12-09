@@ -49,7 +49,7 @@ async def get_user_online_statuses(
         if uid in ai_ids:
             statuses[uid] = get_online_status(uid in live_media_user_ids, user.fans_count)
         elif uid not in connected_ids:
-            if push_enabled and user.is_real and user.firebase_token and user.login_session_id:
+            if push_enabled and user.firebase_token and user.login_session_id:
                 statuses[uid] = BUSY if uid in sessions.active or (user.do_not_disturb_until or 0) > now_ts else PUSH_REACHABLE
             else:
                 statuses[uid] = OFFLINE

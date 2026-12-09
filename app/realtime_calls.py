@@ -316,8 +316,15 @@ class RealtimeCalls:
                 if call.payment is None and call.media_setup_deadline is not None:
                     remaining = call.media_setup_deadline - asyncio.get_running_loop().time()
                     data['media_setup_remaining_ms'] = max(0, int(remaining * 1000))
-            if user == call.payer and call.payment is not None:
-                data['payment'] = call.payment.to_wire(call.price, call.is_match)
+            if call.payment is not None:
+                if user == call.payer:
+                    data['payment'] = call.payment.to_wire(call.price, call.is_match)
+                elif (call.is_match and call.caller == call.payer
+                      and call.payment.period == 1 and call.payment.free_seconds > 0):
+                    # Match admission (card or diamonds) does not pay the host.
+                    data['host_free_match_seconds'] = call.payment.free_seconds
+                elif call.payment.host_free_call_card:
+                    data['host_free_call_card'] = True
         return data
 
     def confirm_media(self, call: RealtimeCall, user: int, device: str,
