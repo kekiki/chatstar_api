@@ -4,11 +4,13 @@ User information routes.
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import desc, asc, case, func, select, delete, update
+from sqlalchemy import case, func, select, delete, update
+from sqlalchemy.orm import load_only
 
 import logging
 import random
 import datetime
+from hashlib import blake2b
 from time import time
 from typing import Literal, Optional
 
@@ -20,7 +22,7 @@ from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
 from app.logging_config import log_event
-from app.online_status import LIVE
+from app.online_status import LIVE, OFFLINE
 from app.presence import get_user_online_statuses
 from app.profile_languages import PROFILE_LANGUAGES
 from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
@@ -211,7 +213,7 @@ async def get_users(
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
     sort_by: Literal["like_count", "created_time", "follow_count", "fans_count"] = Query(
-        default="like_count", description="Sort field"
+        default="like_count", description="Legacy parameter; results are randomized within presence groups"
     ),
     country: Optional[str] = Query(default=None, description="Filter by country"),
     language_code: Optional[str] = Query(default=None, description="Filter by language code"),
@@ -230,20 +232,31 @@ async def get_users(
     if language_code:
         conds.append(User.language_code == language_code)
 
-    query = select(User).where(*conds)
+    # Resolve presence for all matching users before taking a page. Only load the
+    # fields needed for presence here; full profiles and media are loaded per page.
+    has_live_media = select(Media.id).where(
+        Media.user_id == User.user_id, Media.is_video.is_(True), Media.video_type != 0,
+    ).exists()
+    candidates = (await db.execute(select(User, has_live_media).options(load_only(
+        User.user_id, User.is_anchor, User.is_real, User.fans_count,
+        User.firebase_token, User.login_session_id, User.do_not_disturb_until,
+    )).where(*conds))).all()
+    statuses = await get_user_online_statuses(
+        db, [candidate for candidate, _ in candidates],
+        live_media_user_ids={candidate.user_id for candidate, has_media in candidates if has_media},
+    )
 
-    sort_column = getattr(User, sort_by)
-    query = query.order_by(desc(sort_column), asc(User.is_review))
-
-    count_query = select(func.count()).select_from(User).where(*conds)
-
-    total_result = await db.execute(count_query)
-    total = total_result.scalar_one()
-
-    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size))
-    anchors = result.scalars().all()
-
-    if not anchors:
+    # A viewer-specific daily random rank keeps page membership stable across
+    # requests as long as the matching users and their presence groups don't change.
+    seed = f"{user.user_id}:{int(time()) // 86400}:".encode()
+    ordered_ids = sorted(
+        (uid for uid, status in statuses.items() if not is_live or status == LIVE),
+        key=lambda uid: (statuses[uid] == OFFLINE, blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
+    )
+    total = len(ordered_ids)
+    offset = (page - 1) * page_size
+    anchor_user_ids = ordered_ids[offset:offset + page_size]
+    if not anchor_user_ids:
         return {
             "code": 200,
             "data": {
@@ -255,7 +268,12 @@ async def get_users(
             },
         }
 
-    anchor_user_ids = [a.user_id for a in anchors]
+    # Refreshes can reshuffle a page without moving users across page boundaries.
+    random.shuffle(anchor_user_ids)
+    anchor_user_ids.sort(key=lambda uid: statuses[uid] == OFFLINE)
+    anchors_by_id = {anchor.user_id: anchor for anchor in await db.scalars(
+        select(User).where(User.user_id.in_(anchor_user_ids))
+    )}
     followed_result = await db.execute(
         select(UserFollow.follow_user_id).where(
             UserFollow.user_id == user.user_id,
@@ -278,13 +296,12 @@ async def get_users(
     media_map: dict[int, list] = {}
     for media in media_result.scalars().all():
         media_map.setdefault(media.user_id, []).append(media)
-    statuses = await get_user_online_statuses(db, anchors, live_media_user_ids={
-        uid for uid, media in media_map.items() if any(m.is_video and m.video_type != 0 for m in media)
-    })
 
     items = []
-    random.shuffle(anchors)
-    for anchor in anchors:
+    for anchor_id in anchor_user_ids:
+        anchor = anchors_by_id.get(anchor_id)
+        if anchor is None:
+            continue
         anchor_dict = anchor.to_dict()
         anchor_dict["is_hot"] = anchor.fans_count > 100
         anchor_dict["is_new"] = anchor.created_time is not None and anchor.created_time > int((datetime.datetime.now() - datetime.timedelta(days=90)).timestamp())
@@ -299,11 +316,7 @@ async def get_users(
 
         anchor_dict["is_followed"] = anchor.user_id in followed_ids
         anchor_dict["is_liked"] = anchor.user_id in liked_ids
-        if is_live:
-            if anchor_dict["online_status"] == LIVE:
-                items.append(anchor_dict)
-        else:
-            items.append(anchor_dict)
+        items.append(anchor_dict)
 
     return {
         "code": 200,

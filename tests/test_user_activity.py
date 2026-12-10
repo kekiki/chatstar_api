@@ -101,6 +101,68 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         assert {user["user_id"] for user in data["items"]} == expected
 
 
+def test_get_users_randomizes_presence_groups_before_pagination(activity_api, monkeypatch):
+    from app import android_push, presence
+    from app.models import Media, User
+    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
+    from app.routers import users
+
+    api = activity_api
+    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 45, 51, 52}.__contains__)
+    monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
+    monkeypatch.setattr(presence, "time", lambda: 1_800_000_000)
+    monkeypatch.setattr(users, "time", lambda: 1_800_000_000)
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True),
+                User(user_id=45, is_anchor=True, is_real=True, do_not_disturb_until=1_800_000_001),
+                User(user_id=46, is_anchor=True, is_real=True, firebase_token="push", login_session_id="fixture"),
+                User(user_id=47, is_anchor=True, is_real=True, like_count=1000, fans_count=1000),
+                User(user_id=48, is_anchor=True, is_real=True, follow_count=1000),
+                User(user_id=49, is_anchor=True),
+                User(user_id=50, is_anchor=True, fans_count=1),
+                User(user_id=51, is_anchor=True, is_real=True, country="Canada"),
+                User(user_id=52, is_anchor=True, is_real=True, language_code="th"),
+                *(Media(user_id=uid, is_video=True, video_type=1) for uid in (43, 49, 50)),
+            ])
+
+    api.client.portal.call(seed)
+
+    def get_page(**params):
+        response = api.client.get("/api/user/getUsers", headers=api.headers, params={
+            "country": "US", "language_code": "en", **params,
+        })
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        return data, [(item["user_id"], item["online_status"]) for item in data["items"]]
+
+    expected = {43: LIVE, 44: ONLINE, 45: BUSY, 46: PUSH_REACHABLE, 47: OFFLINE, 48: OFFLINE, 49: LIVE, 50: ONLINE}
+    for sort_by in ("like_count", "created_time", "follow_count", "fans_count"):
+        data, first = get_page(sort_by=sort_by, page_size=4)
+        _, second = get_page(sort_by=sort_by, page_size=4, page=2)
+        assert data["total"] == 8 and data["total_pages"] == 2
+        combined = first + second
+        assert len(first) == len(second) == 4 and dict(combined) == expected
+        assert [status == OFFLINE for _, status in combined] == [False] * 6 + [True] * 2
+
+    # Make the shuffler deterministic so the test verifies both groups can
+    # reorder on refresh without depending on chance.
+    monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=lambda ids: None))
+    _, original = get_page(is_live=False)
+    monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=list.reverse))
+    _, shuffled = get_page(is_live=False)
+    assert shuffled == original[:6][::-1] + original[6:][::-1]
+
+    data, first_live = get_page(is_live=True, page_size=1)
+    _, second_live = get_page(is_live=True, page_size=1, page=2)
+    _, past_end = get_page(is_live=True, page_size=1, page=3)
+    assert data["total"] == data["total_pages"] == 2
+    assert len(first_live) == len(second_live) == 1 and dict(first_live + second_live) == {43: LIVE, 49: LIVE}
+    assert past_end == []
+
+
 @pytest.mark.parametrize(("action", "verb", "event", "counter", "table", "column"), [
     ("follow", "followed", "ws_event_user_be_followed", "fans_count", "app_user_follows", "follow_user_id"),
     ("like", "liked", "ws_event_user_be_liked", "like_count", "app_user_likes", "like_user_id"),
@@ -121,7 +183,7 @@ def test_real_anchor_gets_system_notification_without_automatic_reciprocation(
         assert push["event"] == "ws_event_send_chat_message"
         assert push["data"]["user_id"] == 999999
         assert push["data"]["type"] == "text"
-        assert push["data"]["content"] == f"Alex {verb} you."
+        assert push["data"]["content"] == f"Alex(ID:42) {verb} you."
         assert socket.receive_json() == {"event": event, "data": {counter: 1}}
 
         assert api.client.post(f"/api/user/{action}", **args).json()["code"] == 400
@@ -189,7 +251,7 @@ def test_real_anchor_manual_reactions_are_replayed_to_offline_user(activity_api)
         with api.client.websocket_connect(f"/api/ws/connect?token={api.token(42)}") as socket:
             socket.send_json({"action": "ping"})
             if replay:
-                for text in ("Robin followed you.", "Robin liked you."):
+                for text in ("Robin(ID:43) followed you.", "Robin(ID:43) liked you."):
                     push = socket.receive_json()
                     assert push["event"] == "ws_event_send_chat_message"
                     assert push["data"]["user_id"] == 999999
@@ -220,7 +282,7 @@ def test_only_ai_anchor_automatically_reacts_and_notifies_once(activity_api, mon
     )
     assert api.query(f"SELECT {counter} FROM app_users WHERE user_id=42") == [(1,)]
     assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == [
-        (999999, 42, f"AI Host {verb} you."),
+        (999999, 42, f"AI Host(ID:43) {verb} you."),
     ]
 
 

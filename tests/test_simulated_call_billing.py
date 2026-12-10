@@ -144,7 +144,7 @@ def test_call_reactions_are_only_generated_by_ai_anchor(playback_api, monkeypatc
     assert api.query("SELECT user_id, follow_user_id FROM app_user_follows") == ([] if is_real else [(43, 42)])
     assert api.query("SELECT COUNT(*) FROM app_user_likes") == [(0,)]
     assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == (
-        [] if is_real else [(999999, 42, "Host followed you.")]
+        [] if is_real else [(999999, 42, "Host(ID:43) followed you.")]
     )
 
 
