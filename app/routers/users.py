@@ -145,6 +145,20 @@ async def save_album_order(data: AlbumOrder, response: Response,
     return {"code": 200, "data": [album_media_dict(item, can_view_vip=True) for item in items]}
 
 
+@router.delete("/user/album/{media_id}")
+async def delete_album_item(media_id: int, user: User = Depends(current_user),
+                            db: AsyncSession = Depends(get_db, scope="function")):
+    # Coordinate with uploads and reorders, and only remove this owner's album records.
+    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
+    removed_id = await db.scalar(delete(Media).where(
+        Media.id == media_id, Media.user_id == user.user_id, album_filter(),
+    ).returning(Media.id))
+    if removed_id is None:
+        raise HTTPException(status_code=404, detail='Profile album item not found')
+    # Historical media can reference shared assets; don't delete the storage object.
+    return {"code": 200}
+
+
 @router.get("/user/uploadUrl")
 async def get_upload_url(user: User = Depends(current_user_readonly), suffix: str = "png"):
     """Get upload URL for user avatar."""

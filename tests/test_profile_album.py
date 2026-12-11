@@ -59,6 +59,7 @@ def album_api(tmp_path, monkeypatch):
                       url='https://public.example/legacy.mp4', cover='https://public.example/legacy.jpg'),
                 Media(id=3, user_id=10, is_video=True, video_type=1, url='https://public.example/call.mp4'),
                 Media(id=4, user_id=20, url='https://public.example/another-user.jpg'),
+                Media(id=5, user_id=10, is_video=True, video_type=2, url='https://public.example/live.mp4'),
             ])
         yield
         await engine.dispose()
@@ -90,6 +91,28 @@ def test_album_is_owner_only_and_order_is_persisted_in_detail(album_api):
     assert media_ids(detail['media_list']) == [2, 1]
     locked = detail['media_list'][0]
     assert locked['is_vip'] and locked['url'] == locked['cover'] == ''
+
+
+def test_album_delete_is_owner_only_and_removes_media_from_details(album_api):
+    client, _, _ = album_api
+    album = '/api/user/album'
+    other_user = {'user-id': '20'}
+    assert client.put(f'{album}/order', json={'media_ids': [2, 1]}).status_code == 200
+    assert client.delete(f'{album}/2', headers=other_user).status_code == 404
+    for excluded_id in (3, 4, 5, 999):
+        assert client.delete(f'{album}/{excluded_id}').status_code == 404
+    assert media_ids(client.get(album).json()['data']) == [2, 1]
+
+    assert client.delete(f'{album}/2').json()['code'] == 200
+    assert client.delete(f'{album}/2').status_code == 404
+    assert media_ids(client.get(album).json()['data']) == [1]
+    assert media_ids(client.get(album, headers=other_user).json()['data']) == [4]
+    detail_url = '/api/user/getUserDetail?user_id=10'
+    for detail in (client.get(detail_url, headers=other_user),
+                   client.get(f'{detail_url}&preview=true')):
+        assert media_ids(detail.json()['data']['media_list']) == [1]
+    assert client.put(f'{album}/order', json={'media_ids': [2, 1]}).status_code == 409
+    assert client.put(f'{album}/order', json={'media_ids': [1]}).status_code == 200
 
 
 def test_upload_private_media_and_preview_visitor_permissions(album_api):
