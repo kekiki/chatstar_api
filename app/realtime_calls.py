@@ -191,7 +191,10 @@ class RealtimeCall:
     media_confirmed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     media_receipt_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     media_setup_resolved: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    dialed_at: dt.datetime = field(default_factory=lambda: now())
     ended_at: dt.datetime | None = None
+    ended_by: str | None = None
+    audit_reason: str = 'server_error'
     payment: MeterUpdate | None = None
     pushed_until: int = 0
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -400,15 +403,24 @@ class RealtimeCalls:
         self._publish(call)
         call.billing_task = self._spawn(self._bill(call, config))
 
-    def end(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
+    def end(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
+            *, end_reason: str | None = None) -> None:
         state = self.snapshot(call, user, device)['state']
+        if state not in ('accepted', 'ringing'):
+            return
+        is_caller = user == call.caller
+        ended_by = 'user' if user == call.payer else 'anchor'
+        audit_reason = f'{ended_by}_manual' if end_reason == 'manual' else (end_reason or 'client_end_unclassified')
         if state == 'accepted':
-            self.finish(call, 'ended', config, reason='caller_ended' if user == call.caller else 'callee_ended')
-        elif state == 'ringing':
-            self.finish(call, 'canceled' if user == call.caller else 'rejected', config)
+            self.finish(call, 'ended', config, reason='caller_ended' if is_caller else 'callee_ended',
+                        audit_reason=audit_reason, ended_by=ended_by)
+        else:
+            self.finish(call, 'canceled' if is_caller else 'rejected', config,
+                        audit_reason=audit_reason, ended_by=ended_by)
 
     def finish(self, call: RealtimeCall, state: str, config: LiveKitConfig,
-               *, reason: str | None = None) -> None:
+               *, reason: str | None = None, audit_reason: str | None = None,
+               ended_by: str | None = None) -> None:
         if call.state not in ('ringing', 'accepted'):
             return
         accepted = call.state == 'accepted'
@@ -418,6 +430,11 @@ class RealtimeCalls:
         call.state = state
         call.media_setup_resolved.set()
         call.ended_at = now()
+        call.ended_by = ended_by
+        call.audit_reason = audit_reason or (
+            'insufficient_balance' if state == 'payer_balance_insufficient'
+            else reason or ('server_error' if state == 'ended' else state)
+        )
         self.active.pop(call.caller, None)
         self.active.pop(call.callee, None)
         call.expires = asyncio.get_running_loop().time() + TERMINAL_SECONDS
@@ -772,7 +789,10 @@ class RealtimeCalls:
             if call is not None and call.billing_task is not None:
                 # Let an in-flight debit commit or roll back before settling the meter.
                 await asyncio.gather(call.billing_task, return_exceptions=True)
-            await self.meter.finish(call_id, ended_at)
+            if call is None:
+                await self.meter.finish(call_id, ended_at)
+            else:
+                await self.meter.finish(call_id, ended_at, reason=call.audit_reason, ended_by=call.ended_by)
 
         async def close_room():
             if delete:

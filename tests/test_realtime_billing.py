@@ -260,7 +260,7 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
             finally:
                 await rolled_back.wait()
 
-        async def finish(*_):
+        async def finish(*_, **__):
             settling.set()
             await settled.wait()
 
@@ -397,7 +397,7 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
 ])
 def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outcome):
     from app.database import Base
-    from app.models import Call, User, Transaction
+    from app.models import Call, CallAudit, User, Transaction
     from app.realtime_billing import RealtimeMeter
     from app import realtime_calls as service
 
@@ -504,7 +504,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
             async with asyncio.timeout(3):
                 if outcome == 'callee_ended_during_setup':
                     await sampled_missing_camera.wait()
-                    store.end(call, 2, 'b', config)
+                    store.end(call, 2, 'b', config, end_reason='manual')
                     config.open_media.assert_not_awaited()
                 elif outcome not in ('never_connected', 'room_service_timeout', 'grant_failed'):
                     while not call.verifying_media:
@@ -566,7 +566,7 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                         config.grant_subscription.assert_not_awaited()
                     if outcome in ('auto_subscribed', 'direct_receipts'):
                         config.subscribe_to_peer.assert_not_awaited()
-                    store.end(call, 1, 'a', config)
+                    store.end(call, 1, 'a', config, end_reason='manual')
                 elif outcome != 'callee_ended_during_setup':
                     assert call.billing_task is not None
                     await call.billing_task
@@ -587,6 +587,17 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                            'direct_stale_snapshot': [-1, 600]}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == success
+                audit = await db.scalar(select(CallAudit))
+                assert (audit.user_id, audit.anchor_id, audit.call_type, audit.dialed_by) == (1, 2, 'real', 'user')
+                assert audit.ended_at >= audit.dialed_at
+                assert (audit.call_id is not None) == success
+                if success:
+                    assert (audit.ended_by, audit.end_reason) == ('user', 'user_manual')
+                elif outcome == 'callee_ended_during_setup':
+                    assert (audit.ended_by, audit.end_reason, audit.duration_seconds) == ('anchor', 'anchor_manual', 0)
+                else:
+                    assert audit.ended_by is None and audit.duration_seconds == 0
+                    assert audit.end_reason not in (None, 'user_manual', 'anchor_manual')
             config.delete_room.assert_awaited_once_with(call.room)
         finally:
             await engine.dispose()
@@ -711,6 +722,13 @@ def test_hangup_after_commit_reverses_unpublished_segment(environment, tmp_path,
                 user, anchor = (await db.scalars(select(User).order_by(User.user_id))).all()
                 record = await db.scalar(select(Call))
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
+                from app.models import CallAudit, CallAuditTransaction
+                audit = await db.scalar(select(CallAudit))
+                assert audit.is_match is False and audit.tracks_assets is True
+                linked = (await db.scalars(select(Transaction).join(CallAuditTransaction)
+                                           .where(CallAuditTransaction.call_audit_id == audit.id)
+                                           .order_by(Transaction.id))).all()
+                assert [(r.user_id, r.amount) for r in linked] == [(r.user_id, r.amount) for r in rows if r.user_id == 1]
                 assert user.balance == 1000
                 if phase == 'first':
                     assert user.call_card_num == 1 and anchor.balance == 0 and record is None
@@ -739,6 +757,8 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
             db.execute(text('CREATE TABLE realtime_call_billing (session_id TEXT PRIMARY KEY)'))
             db.execute(text('CREATE TABLE simulated_call_billing (call_id INTEGER PRIMARY KEY)'))
             db.execute(text('CREATE TABLE app_calls (id INTEGER PRIMARY KEY)'))
+            db.execute(text('CREATE TABLE call_audits (id INTEGER PRIMARY KEY)'))
+            db.execute(text('INSERT INTO call_audits VALUES (1)'))
             db.execute(text("INSERT INTO realtime_call_billing VALUES ('existing')"))
             db.execute(text('INSERT INTO simulated_call_billing VALUES (1)'))
             db.execute(text('INSERT INTO app_calls VALUES (1)'))
@@ -751,6 +771,7 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
             assert db.execute(text('SELECT session_id, payer_id FROM realtime_call_billing')).one() == ('existing', None)
             assert db.execute(text('SELECT call_id, first_income_credited FROM simulated_call_billing')).one() == (1, False)
             assert db.execute(text('SELECT id, legacy_first_diamond_charge FROM app_calls')).one() == (1, None)
+            assert db.execute(text('SELECT id, is_match, tracks_assets FROM call_audits')).one() == (1, None, False)
     finally:
         engine.dispose()
 
@@ -759,7 +780,7 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
 def test_restart_reconciles_using_persisted_payment_acknowledgement(environment, tmp_path, monkeypatch, pending_phase):
     from app import realtime_billing as billing
     from app.database import Base
-    from app.models import Call, Transaction, User
+    from app.models import Call, CallAudit, Transaction, User
     from app.realtime_calls import RealtimeCalls
 
     clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
@@ -793,6 +814,9 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
             kept = {'first': 0, 'renewal': 600, 'none': 1200}[pending_phase]
             async with factory() as db:
                 assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - kept, kept]
+                audit = await db.scalar(select(CallAudit))
+                assert (audit.user_id, audit.anchor_id, audit.dialed_by) == (1, 2, 'anchor')
+                assert (audit.end_reason, audit.ended_at, audit.ended_by) == ('service_restart', None, None)
                 record = await db.scalar(select(Call))
                 assert (record is not None) == (pending_phase != 'first')
                 if pending_phase == 'renewal':

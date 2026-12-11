@@ -29,6 +29,8 @@ async def add_transaction(user: User, amount: int, asset_type: int, transaction_
               asset_type=asset_type, transaction_type=transaction_type)
     if notify:
         await send_userinfo_assets_notification(user)
+    return transaction
+
 
 def userinfo_assets_payload(user: User) -> dict:
     return {

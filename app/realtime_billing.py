@@ -11,7 +11,7 @@ from app.call_fees import (
     CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, CallDebit, anchor_income, apply_call_debit, call_wallets,
     change_anchor_income, initial_debit, refund_call_debit,
 )
-from app.models import Call, RealtimeBilling
+from app.models import Call, CallAudit, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
 from app.host_settlement import HOST_BLOCKED_STATES, discard_segment, host_status, is_paused, recognize_segment, record_earning
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
@@ -66,6 +66,12 @@ class RealtimeMeter:
                         await is_paused(db, caller) or await is_paused(db, callee)):
                     return False
             if await db.get(RealtimeBilling, call.id) is None:
+                user_id = call.payer_id
+                db.add(CallAudit(rtc_session_id=call.id, user_id=user_id,
+                                 anchor_id=call.callee if call.caller == user_id else call.caller,
+                                 call_type='real', is_match=call.is_match, tracks_assets=True,
+                                 dialed_by='user' if call.caller == user_id else 'anchor',
+                                 dialed_at=getattr(call, 'dialed_at', None) or now()))
                 db.add(RealtimeBilling(session_id=call.id, caller_id=call.caller, callee_id=call.callee,
                                        payer_id=call.payer_id, is_match=call.is_match, price=call.price,
                                        billing_period=0, applied_period=0))
@@ -99,12 +105,15 @@ class RealtimeMeter:
             db.add(call)
             await db.flush()
             row.call_id = call.id
+            audit = await db.scalar(select(CallAudit).where(CallAudit.rtc_session_id == session_id))
+            if audit is not None:
+                audit.call_id = call.id
             row.first_asset, row.first_amount, row.first_seconds = debit.asset, debit.amount, debit.seconds
             row.paid_until = started + dt.timedelta(seconds=debit.seconds)
             row.opened = True
             row.billing_period = 1
             row.applied_period = 0
-            await apply_call_debit(db, payer, debit, row.is_match, notify=False)
+            await apply_call_debit(db, payer, debit, row.is_match, notify=False, audit=audit)
             row.host_usd_managed = await host_status(db, anchor) == 'active'
             income = 0 if row.host_usd_managed else anchor_income(debit, row.price, is_match=row.is_match, first=True)
             await change_anchor_income(db, anchor, income, row.is_match)
@@ -136,12 +145,13 @@ class RealtimeMeter:
                 return None
             debit = CallDebit(ASSET_DIAMOND, row.price, 60)
             call = await db.get(Call, row.call_id)
+            audit = await db.scalar(select(CallAudit).where(CallAudit.rtc_session_id == session_id))
             row.previous_paid_until = row.paid_until
             row.billing_period += 1
             row.last_renewed_at = now()
             row.paid_until = row.last_renewed_at + dt.timedelta(seconds=60)
             call.is_paid = True
-            await apply_call_debit(db, payer, debit, row.is_match, notify=False)
+            await apply_call_debit(db, payer, debit, row.is_match, notify=False, audit=audit)
             if row.host_usd_managed:
                 await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:{row.billing_period}',
                                      diamonds=debit.amount, recognized=False, existing_call=True)
@@ -164,14 +174,19 @@ class RealtimeMeter:
             row.applied_period = period
             return True
 
-    async def finish(self, session_id: str, ended_at: dt.datetime):
+    async def finish(self, session_id: str, ended_at: dt.datetime, *,
+                     reason: str = 'service_restart', ended_by: str | None = None):
         wallets = []
         async with self.factory(expire_on_commit=False) as db, db.begin():
             row = await self._locked_meter(db, session_id)
             if row is None or row.finished:
                 return
             row.finished = True
+            audit = await db.scalar(select(CallAudit).where(CallAudit.rtc_session_id == session_id))
+            audit_end = ended_at if reason != 'service_restart' else None
             if row.call_id is None:
+                if audit is not None:
+                    audit.finish(reason=reason, ended_at=audit_end, ended_by=ended_by, duration_seconds=0)
                 return
             call = await db.get(Call, row.call_id)
             payer_id, anchor_id = self._parties(row)
@@ -184,26 +199,32 @@ class RealtimeMeter:
                     # This decision does not depend on process-local call state.
                     wallets = await self._reverse(db, row, payer_id, anchor_id,
                                                   CallDebit(ASSET_DIAMOND, row.price, 60),
-                                                  0 if row.host_usd_managed else row.price)
+                                                  0 if row.host_usd_managed else row.price, audit=audit)
                     row.paid_until = row.previous_paid_until
                     row.billing_period = row.applied_period
                     call.is_paid = row.applied_period > 1 or (not row.is_match and row.first_asset == ASSET_DIAMOND)
                 call.is_ended = True
                 call.updated_time = max(call.created_time, min(ended_at, row.paid_until))
+                duration = int((call.updated_time - call.created_time).total_seconds())
+                if audit is not None:
+                    audit.finish(reason=reason, ended_at=audit_end, ended_by=ended_by,
+                                 duration_seconds=duration if audit_end is not None else None)
                 if row.is_match:
                     if row.payer_id is not None:  # Older calls recorded this at open.
                         await add_task_progress(db, payer_id, TYPE_MATCH_TIMES)
                 elif row.caller_id == payer_id:
-                    await add_task_progress(db, payer_id, TYPE_ACTIVE_CALL,
-                                            int((call.updated_time - call.created_time).total_seconds()))
+                    await add_task_progress(db, payer_id, TYPE_ACTIVE_CALL, duration)
             else:
                 # A never-acknowledged first segment (or a pre-v2 pending debit)
                 # does not count as a call and must credit back both wallets.
                 debit = self._first_debit(row)
                 income = (anchor_income(debit, row.price, is_match=row.is_match, first=True)
                           if row.opened and not row.host_usd_managed else 0)
-                wallets = await self._reverse(db, row, payer_id, anchor_id, debit, income)
+                wallets = await self._reverse(db, row, payer_id, anchor_id, debit, income, audit=audit)
                 await db.delete(call)
+                if audit is not None:
+                    audit.call_id = None
+                    audit.finish(reason=reason, ended_at=audit_end, ended_by=ended_by, duration_seconds=0)
                 row.call_id = None
                 row.opened = False
         await self._notify(*wallets)
@@ -213,13 +234,13 @@ class RealtimeMeter:
         return CallDebit(row.first_asset, row.first_amount, row.first_seconds)
 
     @staticmethod
-    async def _reverse(db, row, payer_id, anchor_id, debit, income):
+    async def _reverse(db, row, payer_id, anchor_id, debit, income, *, audit):
         # Refund the wallets originally charged/credited even if roles changed meanwhile.
         wallets = {}
         for user_id in sorted({uid for uid, amount in ((payer_id, debit.amount), (anchor_id, income)) if amount}):
             wallets[user_id] = await locked_wallet(db, user_id)
         if (payer := wallets.get(payer_id)) is not None:
-            await refund_call_debit(db, payer, debit)
+            await refund_call_debit(db, payer, debit, audit=audit)
         if (anchor := wallets.get(anchor_id)) is not None:
             await change_anchor_income(db, anchor, -income, row.is_match)
         return [wallet for wallet in wallets.values() if wallet is not None]

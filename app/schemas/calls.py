@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -13,3 +13,7 @@ class RenewCallRequest(BaseModel):
 class HangupCallRequest(BaseModel):
     call_id: int # int 通话ID
     user_hangup: bool #是否用户主动挂断
+    end_reason: Literal[
+        'manual', 'playback_completed', 'playback_failed', 'insufficient_balance', 'renew_failed',
+        'client_error', 'client_abandoned', 'client_timeout',
+    ] | None = None

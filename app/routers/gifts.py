@@ -11,7 +11,7 @@ from app.chat_delivery import deliver_pending_chat_messages, gift_message_conten
 from app.logging_config import log_event
 from app.host_settlement import HOST_BLOCKED_STATES, host_status, record_earning
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
-from app.models import Gift, GiftRecord, User
+from app.models import Gift, GiftCharge, GiftRecord, User
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
 from app.schemas import SendGiftRequest
 from app.security import current_user, current_user_readonly
@@ -79,13 +79,16 @@ async def send_gift(
     if status in HOST_BLOCKED_STATES:
         raise HTTPException(409, "This host is not accepting gifts")
     managed = status == 'active'
+    if gift.gift_price is None or gift.gift_price < 0:
+        raise HTTPException(409, 'This gift is not available')
     total_cost = gift.gift_price * data.num
     if (user.balance or 0) < total_cost:
         log_event(logger, logging.INFO, "gift.rejected", user_id=user.user_id, reason="insufficient_balance")
         return {"code": 2001, "msg": "Insufficient balance"}
 
     user.balance = (user.balance or 0) - total_cost
-    await add_transaction(user, -total_cost, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_GIFT, db=db)
+    debit = await add_transaction(user, -total_cost, asset_type=ASSET_DIAMOND,
+                                  transaction_type=TRANSACTION_GIFT, db=db, notify=False)
     if receiver.is_anchor and not managed:
         receiver.balance = (receiver.balance or 0) + total_cost
         await add_transaction(receiver, total_cost, asset_type=ASSET_DIAMOND,
@@ -102,6 +105,8 @@ async def send_gift(
     should_auto_reply = receiver_is_ai and not user.is_review
     message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
+    db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.gift_name,
+                      quantity=data.num, unit_diamonds=gift.gift_price))
 
     if managed:
         await record_earning(db, receiver, kind="gift", source_key=f"gift:{record.id}",
@@ -110,6 +115,7 @@ async def send_gift(
     message_id = message.id
     message_data = message.to_dict()
     gift_sender_id = user.user_id
+    sender_assets = userinfo_assets_payload(user)
     anchor_id = receiver.user_id
     gift_id = gift.id
     receiver_is_anchor = bool(receiver.is_anchor) and not managed
@@ -119,6 +125,7 @@ async def send_gift(
     # AsyncSession expires ORM instances on commit by default. Keep the scalar
     # ID before committing so logging does not trigger an implicit lazy refresh.
     log_event(logger, logging.INFO, "gift.sent", user_id=gift_sender_id, amount=total_cost, gift_id=gift_id)
+    background_tasks.add_task(ws_manager.send_to_user, gift_sender_id, WS_EVENT_USER_ASSETS_CHANGED, sender_assets)
     if receiver_is_anchor:
         background_tasks.add_task(ws_manager.send_to_user, anchor_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 

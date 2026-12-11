@@ -1,7 +1,7 @@
 """Shared ChatStar call prices and wallet debits for simulated and RTC calls."""
 from dataclasses import dataclass
 
-from app.models import User
+from app.models import CallAuditTransaction, User
 from app.models.transaction import (
     ASSET_CALL_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_CALL, TRANSACTION_MATCH, TRANSACTION_REFUND,
 )
@@ -66,14 +66,20 @@ def initial_debit(user: User, price: int, is_match: bool) -> CallDebit | None:
     return CallDebit(ASSET_DIAMOND, price, 60) if (user.balance or 0) >= price else None
 
 
-async def apply_call_debit(db, user: User, debit: CallDebit, is_match: bool, *, notify: bool = True):
+def _link_audit(db, audit, transaction):
+    if audit is not None and audit.tracks_assets:
+        db.add(CallAuditTransaction(audit=audit, transaction=transaction))
+
+
+async def apply_call_debit(db, user: User, debit: CallDebit, is_match: bool, *, notify: bool = True, audit=None):
     if not debit.amount:
         return
     field = ASSET_FIELDS[debit.asset]
     setattr(user, field, (getattr(user, field) or 0) - debit.amount)
-    await add_transaction(user, -debit.amount, asset_type=debit.asset,
-                          transaction_type=TRANSACTION_MATCH if is_match else TRANSACTION_CALL,
-                          db=db, notify=notify)
+    transaction = await add_transaction(user, -debit.amount, asset_type=debit.asset,
+                                        transaction_type=TRANSACTION_MATCH if is_match else TRANSACTION_CALL,
+                                        db=db, notify=notify)
+    _link_audit(db, audit, transaction)
 
 
 def anchor_income(debit: CallDebit, price: int, *, is_match: bool, first: bool) -> int:
@@ -89,8 +95,9 @@ async def change_anchor_income(db, anchor: User, amount: int, is_match: bool):
         await add_transaction(anchor, amount, ASSET_DIAMOND, kind, db, notify=False)
 
 
-async def refund_call_debit(db, payer: User, debit: CallDebit):
+async def refund_call_debit(db, payer: User, debit: CallDebit, *, audit=None):
     if debit.amount:
         field = ASSET_FIELDS[debit.asset]
         setattr(payer, field, (getattr(payer, field) or 0) + debit.amount)
-        await add_transaction(payer, debit.amount, debit.asset, TRANSACTION_REFUND, db, notify=False)
+        transaction = await add_transaction(payer, debit.amount, debit.asset, TRANSACTION_REFUND, db, notify=False)
+        _link_audit(db, audit, transaction)

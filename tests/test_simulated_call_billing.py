@@ -22,7 +22,7 @@ def playback_api(tmp_path, monkeypatch):
     from app import database
     from app.models import Media, Task, User
     from app.models.task import CATEGORY_DAILY, TYPE_MATCH_TIMES
-    from app.routers import calls
+    from app.routers import calls, transactions
 
     path = tmp_path / "playback.sqlite"
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
@@ -64,6 +64,7 @@ def playback_api(tmp_path, monkeypatch):
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(calls.router)
+    app.include_router(transactions.router)
     app.dependency_overrides[calls.current_user] = current_user
     app.dependency_overrides[calls.current_user_readonly] = current_user_readonly
     with TestClient(app) as client:
@@ -100,6 +101,72 @@ def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api)
     assert api.post("start", call_id=call_id).status_code == 409
     assert api.records() == []
     assert api.ledger() == []
+
+
+@pytest.mark.parametrize(('reason', 'expected_reason', 'party'), [
+    ('manual', 'user_manual', 'user'),
+    ('playback_failed', 'playback_failed', None),
+    ('playback_completed', 'playback_completed', None),
+    (None, 'client_end_unclassified', None),
+])
+def test_audit_keeps_dial_time_and_end_reason_without_changing_billing(playback_api, reason, expected_reason, party):
+    api = playback_api
+    call_id = api.prepare()
+    api.advance(5)  # Dialing time is distinct from playback start.
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    api.advance(20)
+    assert api.post('end', call_id=call_id, user_hangup=True, end_reason=reason).json()['code'] == 200
+    assert api.post('end', call_id=call_id, user_hangup=True, end_reason='manual').json()['code'] == 200
+    assert api.query("""
+        SELECT user_id, anchor_id, call_type, dialed_by, ended_by, end_reason,
+               dialed_at, ended_at, duration_seconds FROM call_audits WHERE call_id = ?
+    """, call_id) == [(42, 43, 'ai', 'user', party, expected_reason,
+                       '2026-11-25 12:00:00.000000', '2026-11-25 12:00:25.000000', 20)]
+    assert api.records()[0]['duration_seconds'] == 20
+
+
+def test_playback_renewal_audit_records_balance_failure_before_late_client_end(playback_api):
+    api = playback_api
+    call_id = api.prepare()
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    api.query('UPDATE app_users SET balance = 0 WHERE user_id = 42')
+    api.advance(63)
+    assert api.post('renew', call_id=call_id, billing_period=1).json()['code'] == 2001
+    assert api.post('end', call_id=call_id, user_hangup=True, end_reason='manual').json()['code'] == 200
+    assert api.query('SELECT end_reason, ended_by, ended_at, duration_seconds FROM call_audits') == [
+        ('insufficient_balance', None, '2026-11-25 12:01:03.000000', 60),
+    ]
+
+
+@pytest.mark.parametrize(('call_type', 'asset', 'kind', 'first_seconds'), [(0, 2, 4, 60), (2, 3, 5, 20)])
+def test_payment_segments_link_only_payer_debits_to_call(playback_api, call_type, asset, kind, first_seconds):
+    api = playback_api
+    call_id = api.prepare(call_type)
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    api.advance(first_seconds)
+    assert api.post('renew', call_id=call_id, billing_period=1).json()['code'] == 200
+    assert api.post('end', call_id=call_id, user_hangup=True, end_reason='manual').json()['code'] == 200
+    assert api.query("""
+        SELECT a.is_match, t.user_id, t.amount, t.asset_type, t.transaction_type
+        FROM call_audits a JOIN call_audit_transactions l ON a.id = l.call_audit_id
+        JOIN app_transactions t ON l.transaction_id = t.id WHERE a.call_id = ? ORDER BY t.id
+    """, call_id) == [(int(call_type == 2), 42, -1, asset, kind), (int(call_type == 2), 42, -600, 0, kind)]
+
+
+def test_refund_ledger_is_visible_to_client_with_the_original_asset_type(playback_api):
+    api = playback_api
+    for asset, amount in ((3, 1), (2, 1), (0, 600)):
+        api.query("""
+            INSERT INTO app_transactions (user_id, amount, asset_type, transaction_type, created_time)
+            VALUES (42, ?, ?, 8, '2026-11-25 12:00:00.000000')
+        """, amount, asset)
+    response = api.client.get('/api/user/transactions')
+    assert response.status_code == 200
+    items = response.json()['data']['items']
+    assert [(row['amount'], row['asset_type'], row['transaction_type']) for row in items] == [
+        (600, 0, 8), (1, 2, 8), (1, 3, 8),
+    ]
+    assert api.client.get('/api/user/transactions', headers={'user-id': '43'}).json()['data']['items'] == []
 
 
 def test_expired_preparation_does_not_charge(playback_api):

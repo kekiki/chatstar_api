@@ -122,6 +122,7 @@ def _upgrade_call_billing(sync_conn):
                                   'applied_period': 'INTEGER',
                                   'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
+        'call_audits': {'is_match': 'BOOLEAN', 'tracks_assets': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
                       'legacy_paid_until': 'TIMESTAMP'},
     }.items():

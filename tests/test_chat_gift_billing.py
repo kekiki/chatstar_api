@@ -322,6 +322,11 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     assert sent["code"] == 200
     assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 0)]
     assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    api.query("UPDATE app_gifts SET gift_name='New name', gift_price=99 WHERE id=1")
+    assert api.query("""SELECT r.sender_id, r.receiver_id, c.gift_name, c.quantity, c.unit_diamonds,
+            t.user_id, t.amount, t.asset_type, t.transaction_type
+        FROM app_gift_records r JOIN app_gift_record_charges c ON c.gift_record_id = r.id
+        JOIN app_transactions t ON t.id = c.debit_transaction_id""") == [(10, 30, 'Rose', 2, 15, 10, -30, 0, 1)]
 
     with api.connect(30) as ws:
         ws.send_json({"action": "ping"})
@@ -341,6 +346,30 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
         assert ws.receive_json()["event"] == "error"  # Delivered messages are not replayed again.
     assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
     api.gift_reply.assert_not_awaited()
+
+
+def test_failed_gifts_do_not_create_a_charge_snapshot(billing_api):
+    api = billing_api
+    gift = {"user_id": 30, "gift_id": 1, "num": 2}
+    assert api.client.post("/api/user/sendGift", json=gift).json()["code"] == 2001
+    api.query("UPDATE app_gifts SET gift_price=-5 WHERE id=1")
+    assert api.client.post("/api/user/sendGift", json=gift).status_code == 409
+    for table in ("app_gift_records", "app_gift_record_charges", "app_transactions", "chat_messages"):
+        assert api.query(f"SELECT COUNT(*) FROM {table}") == [(0,)]
+    assert api.query("SELECT balance FROM app_users WHERE user_id=10") == [(20,)]
+
+
+def test_gift_charge_snapshot_is_part_of_the_gift_transaction(billing_api):
+    from sqlalchemy.exc import IntegrityError
+
+    api = billing_api
+    api.query("""CREATE TRIGGER reject_snapshot BEFORE INSERT ON app_gift_record_charges
+                 BEGIN SELECT RAISE(ABORT, 'reject snapshot'); END""")
+    with pytest.raises(IntegrityError):
+        api.client.post("/api/user/sendGift", json={"user_id": 30, "gift_id": 1, "num": 1})
+    for table in ("app_gift_records", "app_gift_record_charges", "app_transactions", "chat_messages"):
+        assert api.query(f"SELECT COUNT(*) FROM {table}") == [(0,)]
+    assert api.query("SELECT balance FROM app_users WHERE user_id IN (10, 30) ORDER BY user_id") == [(20,), (0,)]
 
 
 def test_one_reconnect_replays_all_offline_message_batches(billing_api):

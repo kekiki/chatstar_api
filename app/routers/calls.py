@@ -17,7 +17,7 @@ from app.media_playback import managed_object_key, protected_video_key
 from app.private_playback import sign_private_playback_url
 from app.presence import get_user_online_statuses
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
-from app.models import User, Call, Media, RealtimeBilling, SimulatedBilling
+from app.models import User, Call, CallAudit, Media, RealtimeBilling, SimulatedBilling
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE, TRANSACTION_REFUND
 from app.database import get_db, get_db_readonly
 from app.security import current_user, current_user_readonly
@@ -87,7 +87,26 @@ def _preauthorize_private_url(source):
 
 
 def _call_now():
-    return datetime.datetime.now()
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _record_simulated_dial(db, call, dialed_at):
+    audit = CallAudit(call_id=call.id, user_id=call.user_id, anchor_id=call.anchor_id,
+                      call_type='ai', is_match=call.call_type == CALL_TYPE_MATCH, tracks_assets=True,
+                      dialed_by='user', dialed_at=dialed_at)
+    db.add(audit)
+    return audit
+
+
+async def _simulated_audit(db, call):
+    if call.call_type in SIMULATED_CALL_TYPES:  # Live preview isn't a 1:1 call.
+        return await db.scalar(select(CallAudit).where(CallAudit.call_id == call.id))
+
+
+def _finish_simulated_audit(audit, reason, ended_at, duration):
+    if audit is not None:
+        audit.finish(reason=reason, ended_at=ended_at, duration_seconds=duration,
+                     ended_by='user' if reason == 'user_manual' else None)
 
 
 def _legacy_segment_seconds(call):
@@ -166,10 +185,13 @@ async def prepare_call(
     if initial_debit(user, price, is_match) is None:
         return {"code": 2001, "msg": "Insufficient balance"}
 
-    call = Call(user_id=user.user_id, anchor_id=media.user_id, call_type=data.call_type, **_playback_source(media))
+    dialed_at = _call_now()
+    call = Call(user_id=user.user_id, anchor_id=media.user_id, call_type=data.call_type,
+                created_time=dialed_at, updated_time=dialed_at, **_playback_source(media))
     db.add(call)
     await db.flush()
-    db.add(SimulatedBilling(call_id=call.id, call_price=price, start_expires_at=_call_now() + SIMULATED_START_WINDOW))
+    _record_simulated_dial(db, call, dialed_at)
+    db.add(SimulatedBilling(call_id=call.id, call_price=price, start_expires_at=dialed_at + SIMULATED_START_WINDOW))
     return {"code": 200, "data": _playback_data(call, response) | {"call_price": price, "billing_pending": True}}
 
 
@@ -218,8 +240,6 @@ async def createCall(
         source = _playback_source(media)
         signed_url = _preauthorize_private_url(source)
         await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
-        await apply_call_debit(db, user, debit, True, notify=False)
-        _notify_assets_after_commit(background, user)
         used_card = debit.used_card
         try:
             call_price = whole_price(anchor.call_price)
@@ -237,8 +257,11 @@ async def createCall(
             updated_time=_call_now(),
         )
         db.add(call)
-        await maybe_add_ai_reaction(db, background, user, anchor)
         await db.flush()
+        audit = _record_simulated_dial(db, call, call.created_time)
+        await apply_call_debit(db, user, debit, True, notify=False, audit=audit)
+        _notify_assets_after_commit(background, user)
+        await maybe_add_ai_reaction(db, background, user, anchor)
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
         return {
@@ -333,12 +356,6 @@ async def createCall(
         media = random.choice(medias)
         source = _playback_source(media)
         signed_url = _preauthorize_private_url(source)
-        await apply_call_debit(db, user, debit, False, notify=False)
-        income = anchor_income(debit, call_price, is_match=False, first=True)
-        await change_anchor_income(db, anchor, income, False)
-        _notify_assets_after_commit(background, user)
-        if income:
-            _notify_assets_after_commit(background, anchor)
         used_card = debit.used_card
         free_seconds = debit.initial_free_seconds
         is_paid = not used_card
@@ -355,8 +372,15 @@ async def createCall(
             updated_time=_call_now(),
         )
         db.add(call)
-        await maybe_add_ai_reaction(db, background, user, anchor)
         await db.flush()
+        audit = _record_simulated_dial(db, call, call.created_time)
+        await apply_call_debit(db, user, debit, False, notify=False, audit=audit)
+        income = anchor_income(debit, call_price, is_match=False, first=True)
+        await change_anchor_income(db, anchor, income, False)
+        _notify_assets_after_commit(background, user)
+        if income:
+            _notify_assets_after_commit(background, anchor)
+        await maybe_add_ai_reaction(db, background, user, anchor)
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
         return {
@@ -386,16 +410,18 @@ async def renewCall(
         wallet, anchor = await call_wallets(db, call.user_id, call.anchor_id)
         if wallet is None:
             raise HTTPException(status_code=409, detail="Invalid call participants")
+        audit = await _simulated_audit(db, call)
         if (wallet.balance or 0) < billing.call_price:
             call.is_ended = True
             call.updated_time = billing.paid_until
+            duration = int(_simulated_duration(billing, call.updated_time))
+            _finish_simulated_audit(audit, 'insufficient_balance', now, duration)
             if call.call_type == CALL_TYPE_CALL:
-                await add_task_progress(db, user.user_id, TYPE_ACTIVE_CALL,
-                                        int(_simulated_duration(billing, call.updated_time)))
+                await add_task_progress(db, user.user_id, TYPE_ACTIVE_CALL, duration)
             return {"code": 2001, "msg": "Insufficient balance"}
         debit = CallDebit(ASSET_DIAMOND, billing.call_price, 60)
         is_match = call.call_type == CALL_TYPE_MATCH
-        await apply_call_debit(db, wallet, debit, is_match, notify=False)
+        await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=audit)
         await change_anchor_income(db, anchor, debit.amount, is_match)
         now = _call_now()
         billing.billing_period += 1
@@ -446,7 +472,8 @@ async def renewCall(
             raise HTTPException(status_code=400, detail="Invalid call price") from exc
         if (user.balance or 0) >= price:
             is_match = call.call_type == CALL_TYPE_MATCH
-            await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match, notify=False)
+            await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match,
+                                   notify=False, audit=await _simulated_audit(db, call))
             await change_anchor_income(db, anchor, price, is_match)
             if price:
                 _notify_assets_after_commit(background, user)
@@ -495,7 +522,7 @@ async def startCall(
             return {"code": 2001, "msg": "Insufficient balance"}
         if is_match:
             await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
-        await apply_call_debit(db, wallet, debit, is_match, notify=False)
+        await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=await _simulated_audit(db, call))
         income = anchor_income(debit, billing.call_price, is_match=is_match, first=True)
         await change_anchor_income(db, anchor, income, is_match)
         billing.first_income_credited = income > 0
@@ -542,10 +569,13 @@ async def endCall(
             return {"code": 200, "data": {}}
         raise HTTPException(status_code=404, detail="Call did ended")
 
+    audit = await _simulated_audit(db, call)
     call.is_ended = True
     ended_at = _call_now()
     call.updated_time = ended_at
+    reason = 'user_manual' if data.end_reason == 'manual' else (data.end_reason or 'client_end_unclassified')
     if billing is not None and billing.billing_period == 0:
+        _finish_simulated_audit(audit, reason, ended_at, 0)
         return {"code": 200, "data": {}}
 
     if billing is not None:
@@ -553,6 +583,8 @@ async def endCall(
         duration = _simulated_duration(billing, call.updated_time)
     else:
         duration = (call.updated_time - call.created_time).total_seconds()
+
+    _finish_simulated_audit(audit, reason, ended_at, duration)
 
     if not data.user_hangup and call.is_paid and (ended_at - call.created_time).total_seconds() < 30:
         if billing is None and call.legacy_first_diamond_charge is None:
@@ -574,7 +606,7 @@ async def endCall(
                 ids = ()
             wallets = {uid: await locked_wallet(db, uid) for uid in sorted(ids)}
             if (wallet := wallets.get(call.user_id)) is not None:
-                await refund_call_debit(db, wallet, CallDebit(ASSET_DIAMOND, refund_price, 60))
+                await refund_call_debit(db, wallet, CallDebit(ASSET_DIAMOND, refund_price, 60), audit=audit)
                 _notify_assets_after_commit(background, wallet)
             if (anchor := wallets.get(call.anchor_id)) is not None:
                 await change_anchor_income(db, anchor, -refund_price, False)

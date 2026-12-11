@@ -72,6 +72,7 @@ class MediaReceiptBody(BaseModel):
 
 class Update(BaseModel):
     action: RealtimeCallAction
+    end_reason: Literal['manual', 'client_error', 'client_disconnected', 'client_abandoned'] | None = None
     media_receipts: bool = False
     media_receipt: MediaReceiptBody | None = None
     billing_period: int | None = Field(default=None, ge=1)
@@ -172,7 +173,7 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
     if data.action == 'accept':
         sessions.accept(call, user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
     elif data.action == 'end':
-        sessions.end(call, user_id, device.hex, settings)
+        sessions.end(call, user_id, device.hex, settings, end_reason=data.end_reason)
     else:
         sessions.heartbeat(call, user_id, device.hex, settings)
         if data.action == 'mediaReady':
