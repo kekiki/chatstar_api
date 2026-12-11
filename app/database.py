@@ -190,7 +190,7 @@ def _upgrade_media_playback(sync_conn):
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
     private_storage = 'BOOLEAN NOT NULL DEFAULT FALSE'
     for table, definitions in {
-        'app_medias': {'object_key': 'VARCHAR', 'private_storage': private_storage},
+        'app_medias': {'object_key': 'VARCHAR', 'private_storage': private_storage, 'album_position': 'INTEGER'},
         'app_calls': {'object_key': 'VARCHAR', 'media_id': 'INTEGER', 'private_storage': private_storage},
     }.items():
         columns = {column['name'] for column in inspector.get_columns(table)}

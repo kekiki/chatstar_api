@@ -2,10 +2,12 @@
 User information routes.
 """
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, func, select, delete, update
 from sqlalchemy.orm import load_only
+from pydantic import BaseModel, StrictInt
+from starlette.datastructures import UploadFile
 
 import logging
 import random
@@ -24,6 +26,10 @@ from app.ip_location.country_names import (
 from app.logging_config import log_event
 from app.online_status import LIVE, OFFLINE
 from app.presence import get_user_online_statuses
+from app.profile_album import (
+    ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
+    reorder_album, store_album_upload,
+)
 from app.profile_languages import PROFILE_LANGUAGES
 from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
@@ -95,6 +101,49 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
         **await identity_flags(db, user),
     }}
+
+class AlbumOrder(BaseModel):
+    media_ids: list[StrictInt]
+
+
+@router.get("/user/album")
+async def get_album(response: Response, user: User = Depends(current_user_readonly),
+                    db: AsyncSession = Depends(get_db_readonly, scope="function")):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {"code": 200, "data": [album_media_dict(item, can_view_vip=True)
+                                  for item in await album_items(db, user.user_id)]}
+
+
+@router.post("/user/album")
+async def upload_album(request: Request, response: Response, is_video: bool, is_vip: bool,
+                       user: User = Depends(current_user),
+                       db: AsyncSession = Depends(get_db, scope="function")):
+    # Authenticate and reject oversized bodies before parsing the file.
+    size = request.headers.get('content-length', '')
+    if not size.isascii() or not size.isdecimal() or len(size) > 10:
+        raise HTTPException(status_code=411, detail='Content-Length is required')
+    if int(size) > ALBUM_UPLOAD_LIMIT:
+        raise HTTPException(status_code=413, detail='Profile album upload is too large')
+    async with request.form(max_files=1, max_fields=0) as form:
+        file = form.get('file')
+        if not isinstance(file, UploadFile):
+            raise HTTPException(status_code=422, detail='An album file is required')
+        media = await store_album_upload(file, user_id=user.user_id, is_video=is_video, is_vip=is_vip)
+    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
+    db.add(media)
+    await db.flush()
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {"code": 200, "data": album_media_dict(media, can_view_vip=True)}
+
+
+@router.put("/user/album/order")
+async def save_album_order(data: AlbumOrder, response: Response,
+                           user: User = Depends(current_user),
+                           db: AsyncSession = Depends(get_db, scope="function")):
+    items = await reorder_album(db, user.user_id, data.media_ids)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {"code": 200, "data": [album_media_dict(item, can_view_vip=True) for item in items]}
+
 
 @router.get("/user/uploadUrl")
 async def get_upload_url(user: User = Depends(current_user_readonly), suffix: str = "png"):
@@ -210,6 +259,7 @@ async def translate(data: GoogleTranslateRequest, user: User = Depends(current_u
 
 @router.get("/user/getUsers")
 async def get_users(
+    response: Response,
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
     sort_by: Literal["like_count", "created_time", "follow_count", "fans_count"] = Query(
@@ -290,13 +340,15 @@ async def get_users(
     )
     liked_ids = set(liked_result.scalars().all())
 
+    response.headers['Cache-Control'] = 'private, no-store'
     media_result = await db.execute(
-        select(Media).where(Media.user_id.in_(anchor_user_ids))
+        select(Media).where(Media.user_id.in_(anchor_user_ids), album_filter()).order_by(*album_order())
     )
     media_map: dict[int, list] = {}
     for media in media_result.scalars().all():
         media_map.setdefault(media.user_id, []).append(media)
 
+    viewer_is_vip = user.is_vip
     items = []
     for anchor_id in anchor_user_ids:
         anchor = anchors_by_id.get(anchor_id)
@@ -306,11 +358,8 @@ async def get_users(
         anchor_dict["is_hot"] = anchor.fans_count > 100
         anchor_dict["is_new"] = anchor.created_time is not None and anchor.created_time > int((datetime.datetime.now() - datetime.timedelta(days=90)).timestamp())
 
-        media_list = []
-        for m in media_map.get(anchor.user_id, []):
-            if not (m.is_video and m.video_type != 0):
-                media_list.append(m.to_dict())
-        anchor_dict["media_list"] = media_list
+        anchor_dict["media_list"] = [album_media_dict(m, can_view_vip=viewer_is_vip)
+                                     for m in media_map.get(anchor.user_id, [])]
 
         anchor_dict["online_status"] = statuses[anchor.user_id]
 
@@ -332,25 +381,25 @@ async def get_users(
 @router.get("/user/getUserDetail")
 async def get_user_detail(
     user_id: int,
+    response: Response,
+    preview: bool = False,
     current_user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function")
 ):  
+    if preview and user_id != current_user.user_id:
+        raise HTTPException(status_code=403, detail="Only your own profile can be previewed")
+    response.headers['Cache-Control'] = 'private, no-store'
     result = await db.execute(select(User).where(User.user_id == user_id))
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    media_result = await db.execute(
-        select(Media).where(Media.user_id == user.user_id)
-    )
-
-    media_list = []
-    live_list = []
-    for m in media_result.scalars().all():
-        if m.is_video and m.video_type != 0:
-            live_list.append(m.to_dict())
-        else:
-            media_list.append(m.to_dict())
+    viewer_is_vip = not preview and current_user.is_vip
+    media_list = [album_media_dict(item, can_view_vip=viewer_is_vip)
+                  for item in await album_items(db, user.user_id)]
+    has_live_media = (await db.scalar(select(Media.id).where(
+        Media.user_id == user.user_id, Media.is_video.is_(True), Media.video_type != 0,
+    ).limit(1))) is not None
 
     gift_result = await db.execute(
         select(
@@ -407,7 +456,7 @@ async def get_user_detail(
     anchor_dict["is_followed"] = user.user_id in followed_ids
     anchor_dict["is_liked"] = user.user_id in liked_ids
 
-    statuses = await get_user_online_statuses(db, [user], live_media_user_ids={user.user_id} if live_list else set())
+    statuses = await get_user_online_statuses(db, [user], live_media_user_ids={user.user_id} if has_live_media else set())
     anchor_dict["online_status"] = statuses[user.user_id]
 
     return {"code": 200, "data": anchor_dict}

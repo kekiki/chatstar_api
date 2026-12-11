@@ -273,3 +273,11 @@ deactivate
 聊天消息提交后优先经 WebSocket 发送。WebSocket 未送达时，服务端通过 FCM 发送通知。消息保留为待同步，客户端重连后补收。实时通话的 FCM 回退适用于一对一呼叫，随机匹配沿用 WebSocket 在线筛选。来电点击后由信令服务确认状态。关闭功能时移除 `FCM_PROJECT_ID`。
 
 Android 聊天 FCM 通知会自动附带可用的预览，无需额外配置。FCM 数据可包含发送者昵称和最多 120 字符的消息摘要；图片、视频、礼物的预览正文只显示类型，不包含媒体地址或礼物明细。旧版 App 或未携带预览的通知仍显示通用提示。先发布对应的隐私政策，再部署服务端和支持预览的 Android 包。
+
+### 个人资料相册
+
+Flutter 的「编辑资料 → 相册」读写 `app_medias` 中的普通素材。`album_position` 由 API/后台在启动时自动补齐；尚未排序的历史素材按 ID 放在已排序内容之后。通话和直播素材不受相册排序影响。
+
+- 公开上传复用现有公共 R2 桶；新上传的 VIP 照片、视频存入 `PRIVATE_PLAYBACK_R2_BUCKET`，详情只向 VIP 签发限时读链接。本人可从编辑相册查看自己的内容；资料预览固定为非 VIP 访客视角。
+- 在 API 的部署环境中通过 secrets 设置 `PROFILE_ALBUM_R2_ACCESS_KEY` 和 `PROFILE_ALBUM_R2_SECRET_KEY`，使用仅授权给该私有桶的写入凭据。读签名仍使用现有只读的 `PRIVATE_PLAYBACK_R2_*` 配置。后台用于预览的 `PRIVATE_UPLOAD_R2_*` 应指向同一个桶。私有上传配置缺失时 VIP 上传失败，不会回退到公开桶。
+- API 接收 JPEG 照片（最多 10 MiB）和 MP4/MOV 视频（最多 50 MiB）；部署代理需要允许相应大小的 multipart 请求。新视频没有封面时显示视频占位卡。旧 VIP 素材若曾存在于公开桶，API 不再向非 VIP 返回链接或封面，但已公开的旧文件不会自动迁移或撤销访问。
