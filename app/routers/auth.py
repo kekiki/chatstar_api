@@ -30,7 +30,7 @@ from app.models.black_white import BlackWhiteStatus
 from app.profile_languages import PROFILE_LANGUAGES
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
-from app.security.android_restore import begin_auth_write, revoke_restore_key
+from app.security.android_restore import begin_auth_write, invalid_proof, revoke_restore_key
 from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
 from app.security.client_ip import ip_list_keys, login_client_ip
 from app.security.google_identity import (
@@ -168,7 +168,7 @@ async def _check_review_user(db: AsyncSession, user_id: int, device_id: str, age
     return is_review_user
 
 
-async def _create_user(request: Request, db: AsyncSession, source: LoginSource, google_user: Optional[GoogleIdentity] = None) -> tuple[User, dict]:
+async def _create_user(request: Request, db: AsyncSession, source: LoginSource, google_user: Optional[GoogleIdentity] = None) -> User:
     """Create a new user in the database."""
     device_id, package_name = source.device_id, source.package_name
     agent = request.headers.get("user-agent", "")
@@ -224,12 +224,7 @@ async def _create_user(request: Request, db: AsyncSession, source: LoginSource, 
     )
     db.add(user)
 
-    user_dict = user.to_dict()
-    user_dict["do_not_disturb_until"] = user.do_not_disturb_until or 0
-    counts = await _get_user_counts(db, user_id)
-    user_dict.update(counts)
-
-    return user, user_dict
+    return user
 
 
 async def _get_user_counts(db: AsyncSession, user_id: int) -> dict:
@@ -253,11 +248,8 @@ async def _get_user_counts(db: AsyncSession, user_id: int) -> dict:
     }
 
 
-async def _query_user(
-    request: Request, db: AsyncSession, source: LoginSource, user: User, *, check_blacklist: bool = True,
-) -> dict:
-    if check_blacklist:
-        await _check_login_user(db, user.user_id)
+async def _update_login_review(request: Request, db: AsyncSession, source: LoginSource, user: User) -> None:
+    await _check_login_user(db, user.user_id)
     agent = request.headers.get("user-agent", "")
     ip_info = await asyncio.to_thread(ip_location.get_ip_location, source.ip)
     is_review = await _check_review_user(db, user.user_id, source.device_id, agent, ip_info)
@@ -273,42 +265,55 @@ async def _query_user(
         is_review = result.scalar_one_or_none() is not None
 
     user.is_review = is_review
-    user_dict = user.to_dict()
-    user_dict["do_not_disturb_until"] = user.do_not_disturb_until
-    counts = await _get_user_counts(db, user.user_id)
-    user_dict.update(counts)
-
-    return user_dict
 
 
-async def _login_response(db: AsyncSession, user: User, user_dict: dict,
+async def _login_response(request: Request, db: AsyncSession, source: LoginSource, owner: User,
                           background_tasks: BackgroundTasks, method: str, *, registered: bool = False,
-                          keep_restore_key: bool = False):
-    user_id, is_anchor = user.user_id, user.is_anchor
+                          restored: bool = False):
     host = None
+    target = owner
     if not registered:
-        if user.is_anchor and await hosting_binding(db, user):
+        if owner.is_anchor and await hosting_binding(db, owner):
             raise HTTPException(401, 'Sign in with the original account')
-        reviewed = user.is_review
-        user, host, _ = await lock_login_pair(db, user)
-        if user is None:
+        owner, host, binding = await lock_login_pair(db, owner)
+        if owner is None:
             raise HTTPException(401, 'Login session is no longer active')
-        user.is_review = reviewed
-        if not keep_restore_key:
-            await revoke_restore_key(db, user.id)
-    revoked = clear_identity_sessions(user, host)
+        if restored:
+            # The restore key belongs to the original account, but an active
+            # session can live on either side of the pair.
+            if not owner.login_session_id and not (host and host.login_session_id):
+                raise invalid_proof()
+        else:
+            await revoke_restore_key(db, owner.id)
+
+        await _update_login_review(request, db, source, owner)
+        target = owner
+        if (host and binding.status in HOST_INCOME_STATES
+                and not (owner.is_anchor or owner.is_review or host.is_review)):
+            await _check_login_user(db, host.user_id)
+            target = host
+
+    revoked = clear_identity_sessions(owner, host)
     session_id = uuid4().hex
-    user.login_session_id = session_id
+    target.login_session_id = session_id
+    user_id, is_anchor = target.user_id, target.is_anchor
     token = create_token({"sub": str(user_id), "sid": session_id})
+    user_dict = target.to_dict()
+    user_dict["do_not_disturb_until"] = (target.do_not_disturb_until or 0
+                                         if registered else target.do_not_disturb_until)
+    user_dict.update(await _get_user_counts(db, user_id))
     user_dict.update({'alternate_identity': None, 'has_host_income': False}
-                     if registered else await identity_flags(db, user))
+                     if registered else await identity_flags(db, target))
+    session = {"accessToken": token, "user": user_dict}
+    if host:
+        session["alternateUserId"] = owner.user_id if target is host else host.user_id
     await db.commit()
     for uid, previous_session in revoked:
         await ws_manager.revoke_session(uid, previous_session)
     schedule_user_activity(background_tasks, user_id, is_anchor)
     log_event(logger, logging.INFO, "auth.register" if registered else "auth.login",
               login_method=method, user_id=user_id)
-    return {"code": 200, "data": {"accessToken": token, "user": user_dict}}
+    return {"code": 200, "data": session}
 
 
 @router.post("/auth/loginGoogle")
@@ -332,8 +337,7 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
     user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
     if user is not None:
         await begin_auth_write(db)
-        user_dict = await _query_user(request, db, source, user)
-        return await _login_response(db, user, user_dict, background_tasks, "google")
+        return await _login_response(request, db, source, user, background_tasks, "google")
 
     # Do not silently choose between duplicate legacy identities. Only an
     # unambiguous legacy account can be bound after a verified Google login.
@@ -343,11 +347,7 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
         raise HTTPException(409, "This Google account requires account recovery")
 
     registered = not legacy
-    if registered:
-        user, user_dict = await _create_user(request, db, source, identity)
-    else:
-        user = legacy[0]
-        user_dict = await _query_user(request, db, source, user)
+    user = await _create_user(request, db, source, identity) if registered else legacy[0]
     user.google_login_subject = identity.subject
     try:
         await db.flush()
@@ -360,9 +360,8 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
         if user is None:
             raise
         source = await _login_source(request, db)
-        user_dict = await _query_user(request, db, source, user)
         registered = False
-    return await _login_response(db, user, user_dict, background_tasks, "google", registered=registered)
+    return await _login_response(request, db, source, user, background_tasks, "google", registered=registered)
 
 
 @router.post("/auth/loginGuest")
@@ -387,11 +386,10 @@ async def login_guest(
         or_(User.google_login_subject.is_(None), User.google_login_subject == ""),
     ).order_by(User.id).limit(1).with_for_update())
     if user is not None:
-        user_dict = await _query_user(request, db, source, user)
-        return await _login_response(db, user, user_dict, background_tasks, "guest")
+        return await _login_response(request, db, source, user, background_tasks, "guest")
 
-    user, user_dict = await _create_user(request, db, source)
-    return await _login_response(db, user, user_dict, background_tasks, "guest", registered=True)
+    user = await _create_user(request, db, source)
+    return await _login_response(request, db, source, user, background_tasks, "guest", registered=True)
 
 
 @router.post("/auth/loginPassword")
@@ -411,8 +409,7 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
     if not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
 
-    user_dict = await _query_user(request, db, source, user)
-    return await _login_response(db, user, user_dict, background_tasks, "password")
+    return await _login_response(request, db, source, user, background_tasks, "password")
 
 
 class SwitchIdentity(BaseModel):

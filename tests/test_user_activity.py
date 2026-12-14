@@ -1613,6 +1613,94 @@ def test_presence_monitor_checks_every_five_seconds(presence_registry, monkeypat
     state.api.client.portal.call(check)
 
 
+@pytest.fixture
+def linked_login(activity_api):
+    from sqlalchemy import select
+
+    from app.models import HostApplication, User, UserFollow
+    from app.security import get_hash
+
+    api = activity_api
+    host_uid = 100000042
+    password = 'owner-password'
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            owner = await db.scalar(select(User).where(User.user_id == 42))
+            owner.device_id = 'bound-device'
+            owner.password = get_hash(password)
+            owner.balance = 9000
+            owner.firebase_token = 'owner-push'
+            db.add_all([
+                User(id=500, user_id=host_uid, is_anchor=True, balance=123, do_not_disturb_until=987,
+                     login_session_id='fixture', firebase_token='host-push'),
+                HostApplication(account_id=owner.id, user_id=42, host_account_id=500, host_user_id=host_uid,
+                                status='active', country='US', languages='English', updated_at=datetime.now(timezone.utc)),
+                UserFollow(user_id=host_uid, follow_user_id=43),
+            ])
+
+    api.client.portal.call(seed)
+    return api, host_uid, password
+
+
+@pytest.mark.parametrize('method', ['Guest', 'Password', 'Google', 'LegacyGoogle'])
+def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_google_identity, method):
+    api, host_uid, password = linked_login
+    payload = None
+    if method == 'Password':
+        payload = {'user_id': 42, 'password': password}
+    elif method in ('Google', 'LegacyGoogle'):
+        column = 'google_login_subject' if method == 'Google' else 'google_id'
+        api.query(f"UPDATE app_users SET {column}='google-42' WHERE user_id=42")
+        method, payload = 'Google', {'access_token': 'fixture'}
+
+    response = api.client.post(f'/api/auth/login{method}', headers=_login_headers('bound-device'), json=payload)
+    assert response.status_code == 200, response.text
+    session = response.json()['data']
+    profile = session['user']
+    assert profile['user_id'] == host_uid and profile['is_anchor'] is True
+    assert profile['balance'] == 123 and profile['follow_count'] == 1
+    assert profile['do_not_disturb_until'] == 987
+    assert profile['alternate_identity'] == 'user' and profile['has_password'] is True
+    assert session['alternateUserId'] == 42
+    assert api.rows() == []
+    assert api.query('SELECT balance, login_session_id, firebase_token FROM app_users WHERE user_id=42') == [(9000, None, None)]
+    assert api.query('SELECT firebase_token FROM app_users WHERE user_id=?', (host_uid,)) == [(None,)]
+
+    for token in (api.token(42), api.token(host_uid)):
+        assert api.client.get('/api/user/info', headers={'Authorization': token}).status_code == 401
+    active = {'Authorization': session['accessToken']}
+    assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
+    switched = api.client.post('/api/auth/switchIdentity', headers=active, json={'identity': 'user'})
+    assert switched.status_code == 200, switched.text
+    assert switched.json()['data']['user']['user_id'] == 42
+
+
+@pytest.mark.parametrize('unavailable', ['pending', 'closed', 'host_review', 'device_review', 'missing_host'])
+def test_unavailable_host_keeps_user_mode_at_login(linked_login, unavailable):
+    api, host_uid, _ = linked_login
+    if unavailable == 'host_review':
+        api.query('UPDATE app_users SET is_review=1 WHERE user_id=?', (host_uid,))
+    elif unavailable == 'device_review':
+        api.query("INSERT INTO app_black_white_device (device_id, status) VALUES ('bound-device', 0)")
+    elif unavailable == 'missing_host':
+        api.query('UPDATE host_applications SET host_user_id=NULL')
+    else:
+        api.query('UPDATE host_applications SET status=?', (unavailable,))
+
+    result = api.client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
+    assert result.status_code == 200, result.text
+    assert result.json()['data']['user']['user_id'] == 42
+
+
+@pytest.mark.parametrize('blocked_id', [42, 100000042])
+def test_linked_login_checks_both_identities_before_issuing_host_session(linked_login, blocked_id):
+    api, _, _ = linked_login
+    api.query('INSERT INTO app_black_white_user (user_id, status) VALUES (?, 1)', (blocked_id,))
+    result = api.client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
+    assert result.status_code == 403
+
+
 def test_linked_host_sessions_and_business_data_remain_separate(activity_api, monkeypatch):
     from sqlalchemy import select
     from app.models import Gift, HostApplication, HostPayout, HostSettlementConfig, User, UserFollow
@@ -1724,5 +1812,5 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     logged_in = client.post('/api/auth/loginPassword', headers=_login_headers('bound-device'),
                             json={'user_id': 42, 'password': 'owner-test-password'})
     assert logged_in.status_code == 200, logged_in.text
-    assert logged_in.json()['data']['user']['user_id'] == 42
+    assert logged_in.json()['data']['user']['user_id'] == host_uid
     assert client.get('/api/user/info', headers=switched).status_code == 401

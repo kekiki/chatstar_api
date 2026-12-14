@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 import cbor2
@@ -153,6 +154,44 @@ def test_guest_restore_returns_same_account_and_invalidates_old_session(app_clie
     assert client.post("/api/auth/logout", headers={"Authorization": restored_again}).status_code == 200
     assert client.get("/api/user/info", headers={"Authorization": restored_again}).status_code == 401
     assert client.post(PREFIX + "authenticate", json=key.assertion(_challenge(client))).status_code == 401
+
+
+def test_linked_host_restore_uses_owner_key_while_host_session_is_active(app_client):
+    from sqlalchemy import select
+
+    from app.models import HostApplication, User
+
+    client = app_client
+    original = client.post('/api/auth/loginGuest')
+    _token(original)
+    user_id = original.json()['data']['user']['user_id']
+    host_id = 100000042
+
+    async def provision_host():
+        async with client.app.state.test_sessions.begin() as db:
+            owner = await db.scalar(select(User).where(User.user_id == user_id))
+            host = User(user_id=host_id, is_anchor=True)
+            db.add(host)
+            await db.flush()
+            db.add(HostApplication(account_id=owner.id, user_id=user_id, host_account_id=host.id,
+                                   host_user_id=host_id, status='active', country='US', languages='English',
+                                   updated_at=datetime.now(timezone.utc)))
+
+    client.portal.call(provision_host)
+    signed_in = client.post('/api/auth/loginGuest')
+    previous = _token(signed_in)
+    assert signed_in.json()['data']['user']['user_id'] == host_id
+    key, _ = _enroll(client, previous)
+
+    for _ in range(2):
+        result = client.post(PREFIX + 'authenticate', json=key.assertion(_challenge(client)))
+        token = _token(result)
+        assert result.json()['data']['user']['user_id'] == host_id
+        assert result.json()['data']['alternateUserId'] == user_id
+        assert client.get('/api/user/info', headers={'Authorization': previous}).status_code == 401
+        previous = token
+    assert client.post('/api/auth/logout', headers={'Authorization': previous}).status_code == 200
+    assert client.post(PREFIX + 'authenticate', json=key.assertion(_challenge(client))).status_code == 401
 
 
 def test_restore_fails_closed_when_public_user_id_is_ambiguous(app_client):

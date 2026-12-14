@@ -20,7 +20,7 @@ from app.database import get_db
 from app.logging_config import log_event
 from app.models import AndroidRestoreChallengeUse, AndroidRestoreCredential, User
 from app.security.identity_session import lock_identity_session
-from app.routers.auth import _login_response, _login_source, _query_user
+from app.routers.auth import _login_response, _login_source
 from app.security.android_restore import (
     CHALLENGE_TTL_SECONDS, RP_ID, begin_auth_write, challenge_digest, challenge_expiry,
     enrollment_binding, invalid_proof, locked_user, new_challenge,
@@ -142,7 +142,7 @@ async def authenticate(
         raise invalid_proof()
     user_id = owner.user_id
     user = await locked_user(db, user_id)
-    if user is None or user.id != owner.id or not user.login_session_id:
+    if user is None or user.id != owner.id:
         raise invalid_proof()
     key = await db.get(AndroidRestoreCredential, user.id)
     if key is None or key.credential_id != credential_id:
@@ -171,6 +171,5 @@ async def authenticate(
         await db.flush()
     except IntegrityError as exc:
         raise invalid_proof() from exc
-    profile = await _query_user(request, db, source, user)
     response.headers["Cache-Control"] = "no-store"
-    return await _login_response(db, user, profile, background_tasks, "android_restore", keep_restore_key=True)
+    return await _login_response(request, db, source, user, background_tasks, "android_restore", restored=True)
