@@ -26,3 +26,22 @@ def test_login_credential_migration_preserves_legacy_duplicates_and_enforces_new
         with pytest.raises(IntegrityError), db.begin_nested():
             db.execute(text("UPDATE app_users SET google_login_subject='unique-value' WHERE user_id=2"))
     engine.dispose()
+
+
+def test_client_version_migration_does_not_backfill_or_replace_registration_data(monkeypatch):
+    monkeypatch.setenv('ENV_MODE', 'develop')
+    monkeypatch.setenv('DATABASE_URL', 'sqlite://')
+    monkeypatch.setenv('SECRET_KEY', 'test')
+    for key in ('ACCESS_KEY', 'SECRET_KEY', 'ACCOUNT_ID', 'BUCKET_NAME', 'ENDPOINT', 'PUBLIC_DOMAIN'):
+        monkeypatch.setenv(f'R2_{key}', 'test')
+    from app.database import _upgrade_user_app_version
+
+    engine = create_engine('sqlite://')
+    with engine.begin() as db:
+        db.execute(text('CREATE TABLE app_users (id INTEGER PRIMARY KEY, agent VARCHAR(255))'))
+        db.execute(text("INSERT INTO app_users VALUES (1, 'ChatStar,1.2.3,123')"))
+        _upgrade_user_app_version(db)
+        _upgrade_user_app_version(db)
+        assert db.execute(text('SELECT agent, last_app_version, last_app_build_number, '
+                               'last_app_version_reported_at FROM app_users')).one() == ('ChatStar,1.2.3,123', None, None, None)
+    engine.dispose()

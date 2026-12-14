@@ -19,6 +19,7 @@ from faker import Faker
 from pydantic import BaseModel, ConfigDict
 
 from app.activity import schedule_user_activity
+from app.client_app_version import record_client_app_version
 from app.database import get_db
 from app.host_identity import hosting_binding, identity_flags
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call
@@ -293,6 +294,8 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
             await _check_login_user(db, host.user_id)
             target = host
 
+    # Store with the login account even if the session opens as the linked host.
+    record_client_app_version(owner, request.headers.get("user-agent", ""))
     revoked = clear_identity_sessions(owner, host)
     session_id = uuid4().hex
     target.login_session_id = session_id

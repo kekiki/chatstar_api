@@ -111,6 +111,20 @@ def _upgrade_app_users(sync_conn) -> None:
     ))
 
 
+def _upgrade_user_app_version(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('app_users')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for name, definition in {
+        'last_app_version': 'VARCHAR(64)',
+        'last_app_build_number': 'VARCHAR(64)',
+        'last_app_version_reported_at': 'BIGINT',
+    }.items():
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} {name} {definition}'))
+
+
 def _upgrade_call_billing(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -277,6 +291,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_user_presence)
         await conn.run_sync(_upgrade_user_login_session)
         await conn.run_sync(_upgrade_user_login_credentials)
+        await conn.run_sync(_upgrade_user_app_version)
         await conn.run_sync(_upgrade_chat_message_replay)
         await conn.run_sync(_upgrade_call_billing)
         await conn.run_sync(_upgrade_media_playback)

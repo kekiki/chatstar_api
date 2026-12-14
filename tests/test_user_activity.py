@@ -76,6 +76,49 @@ def activity_api(tmp_path, monkeypatch, request):
                               token=token, headers={"Authorization": f"Bearer {token(42)}"})
 
 
+def test_login_and_saved_session_report_version_without_rewriting_registration(activity_api, monkeypatch):
+    api = activity_api
+    timestamp = 1700000000
+    monkeypatch.setattr('app.client_app_version.time', lambda: timestamp)
+    registration_agent = 'ChatStar,1.0.0,100,Phone,15,Brand,Brand'
+    login_headers = {'device-id': 'test-device', 'package-name': 'com.example.activity'}
+    registered = api.client.post('/api/auth/loginGuest', headers={**login_headers, 'user-agent': registration_agent})
+    assert registered.status_code == 200, registered.text
+    original = registered.json()['data']
+    user_id = original['user']['user_id']
+    assert api.client.post('/api/user/updateInfo', json={'country_code': 'CA', 'language_code': 'vi'},
+                           headers={'Authorization': original['accessToken']}).status_code == 200
+
+    def saved_version():
+        return api.query('SELECT last_app_version, last_app_build_number, last_app_version_reported_at '
+                         'FROM app_users WHERE user_id = ?', (user_id,))[0]
+
+    assert saved_version() == ('1.0.0', '100', timestamp)
+    timestamp += 1
+    login = api.client.post('/api/auth/loginGuest', headers={**login_headers,
+                            'user-agent': 'ChatStar,1.1.0,110,Phone,15,Brand,Brand', 'user-languageCode': 'en'})
+    assert login.status_code == 200, login.text
+    assert login.json()['data']['user']['user_id'] == user_id
+    assert saved_version() == ('1.1.0', '110', timestamp)
+
+    timestamp += 1
+    startup = {'Authorization': login.json()['data']['accessToken'], 'user-agent': 'ChatStar,1.2.0,120'}
+    assert api.client.get('/api/user/info', headers=startup).status_code == 200
+    assert saved_version() == ('1.1.0', '110', timestamp - 1)
+    assert api.client.post('/api/user/reportAppVersion', headers=startup).status_code == 200
+    assert saved_version() == ('1.2.0', '120', timestamp)
+
+    timestamp += 1
+    for invalid_agent in ('', 'Mozilla/5.0', f'ChatStar,{"x" * 65},999', 'ChatStar,9.0,invalid build'):
+        assert api.client.post('/api/user/reportAppVersion', headers={**startup, 'user-agent': invalid_agent}).status_code == 200
+    assert api.client.post('/api/user/reportAppVersion', headers={**startup, 'Authorization': original['accessToken'],
+                           'user-agent': 'ChatStar,9.0,999'}).status_code == 401
+    assert api.client.post('/api/user/reportAppVersion').status_code == 401
+    assert saved_version() == ('1.2.0', '120', timestamp - 1)
+    assert api.query('SELECT agent, ip, country, language_code, device_id, package_name FROM app_users WHERE user_id = ?',
+                     (user_id,)) == [(registration_agent, '2001:db8::42', 'Canada', 'vi', 'test-device', 'com.example.activity')]
+
+
 def test_user_country_filter_matches_english_legacy_and_country_code(activity_api):
     from app.models import User
 

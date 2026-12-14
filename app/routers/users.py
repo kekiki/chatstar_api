@@ -17,6 +17,7 @@ from time import time
 from typing import Literal, Optional
 
 from app.activity import schedule_user_activity
+from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import identity_flags, paired_user_filter
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, utcnow
@@ -65,6 +66,16 @@ async def get_profile_countries(
         "current_code": profile_country_code(user.country or ""),
         "countries": profile_country_choices(locale if locale in _INTERFACE_LOCALES else "en"),
     }}
+
+
+@router.post("/user/reportAppVersion")
+async def report_app_version(request: Request, authorization: str | None = Header(None),
+                             db: AsyncSession = Depends(get_db, scope="function")):
+    """Accept a version report from an app opening with a saved session."""
+    owner, _, _, _ = await lock_identity_session(db, authorization)
+    record_client_app_version(owner, request.headers.get("user-agent", ""))
+    return {"code": 200}
+
 
 @router.post("/user/updateInfo")
 async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(current_user),

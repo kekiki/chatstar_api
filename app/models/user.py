@@ -1,7 +1,7 @@
 """
 User database model.
 """
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, false
+from sqlalchemy import BigInteger, Column, Integer, String, Boolean, ForeignKey, false
 from app.database import Base
 import datetime
 from app.media_playback import public_asset_url
@@ -29,6 +29,9 @@ class User(Base):
     language_code = Column(String(16), default="en")
     is_review = Column(Boolean, default=False)
     agent = Column(String(255), default="")
+    last_app_version = Column(String(64))
+    last_app_build_number = Column(String(64))
+    last_app_version_reported_at = Column(BigInteger)
     birthday = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp() - 86400 * 365 * 25))
     password = Column(String(255))
     login_session_id = Column(String(32))

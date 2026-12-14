@@ -184,12 +184,23 @@ def test_linked_host_restore_uses_owner_key_while_host_session_is_active(app_cli
     key, _ = _enroll(client, previous)
 
     for _ in range(2):
-        result = client.post(PREFIX + 'authenticate', json=key.assertion(_challenge(client)))
+        result = client.post(PREFIX + 'authenticate', json=key.assertion(_challenge(client)),
+                             headers={'user-agent': 'ChatStar,3.2.1,321'})
         token = _token(result)
         assert result.json()['data']['user']['user_id'] == host_id
         assert result.json()['data']['alternateUserId'] == user_id
         assert client.get('/api/user/info', headers={'Authorization': previous}).status_code == 401
         previous = token
+
+    async def versions():
+        async with client.app.state.test_sessions() as db:
+            return (await db.execute(select(User.user_id, User.last_app_version, User.last_app_build_number)
+                                     .where(User.user_id.in_([user_id, host_id])).order_by(User.user_id))).all()
+
+    assert client.portal.call(versions) == [(user_id, '3.2.1', '321'), (host_id, None, None)]
+    assert client.post('/api/user/reportAppVersion', headers={'Authorization': previous,
+                       'user-agent': 'ChatStar,3.2.2,322'}).status_code == 200
+    assert client.portal.call(versions) == [(user_id, '3.2.2', '322'), (host_id, None, None)]
     assert client.post('/api/auth/logout', headers={'Authorization': previous}).status_code == 200
     assert client.post(PREFIX + 'authenticate', json=key.assertion(_challenge(client))).status_code == 401
 
