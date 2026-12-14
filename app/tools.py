@@ -3,8 +3,9 @@ import logging
 import httpx
 import uuid
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.chat_delivery import SYSTEM_USER_ID
+from app.chat_delivery import SYSTEM_USER_ID, chat_message_event_data
 from app.logging_config import log_event
 from app.models import User, ChatMessage
 from app.ws_manager import ws_manager, WS_EVENT_USER_ASSETS_CHANGED, WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_NEW_USER_REWARD
@@ -70,7 +71,12 @@ async def send_chat_message(
     )
     db.add(message)
     await db.flush()
-    delivered = await ws_manager.send_to_user(receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {'user_id': sender_id})
+    sender_nickname = None
+    if sender_id != SYSTEM_USER_ID:
+        sender_nickname = await db.scalar(select(User.nickname).where(User.user_id == sender_id))
+    delivered = await ws_manager.send_to_user(
+        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, chat_message_event_data(message, sender_nickname),
+    )
     if delivered:
         message.is_delivered = True
     return message

@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["users"])
 
 # The country picker is localized to the interface language, not the profile language.
-_INTERFACE_LOCALES = {"en", "id", "ar", "th", "vi", "hi", "fil", "es", "pt", "tr"}
+_INTERFACE_LOCALES = {"en", "id", "ar", "th", "vi", "hi", "fil", "es", "pt", "tr", "zh"}
 
 @router.get("/user/info")
 async def get_user_info(user: User = Depends(current_user_readonly),

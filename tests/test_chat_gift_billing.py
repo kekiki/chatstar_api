@@ -254,12 +254,16 @@ def test_real_anchor_reply_is_delivered_to_ordinary_user_without_ai_reply(billin
     with api.connect(10) as ws:
         ws.send_json({"action": "ping"})
         ws.receive_json()
-        response = api.client.post("/api/chat/send", headers={"user-id": "30"},
-                                   json={"receiver_id": 10, "content": "real reply"}).json()
-        assert response["code"] == 200
-        assert ws.receive_json() == {
-            "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 30},
-        }
+        for i, nickname in enumerate(("Old anchor name", "New anchor name")):
+            api.query("UPDATE app_users SET nickname = ? WHERE user_id = 30", (nickname,))
+            response = api.client.post("/api/chat/send", headers={"user-id": "30"},
+                                       json={"receiver_id": 10, "content": f"real reply {i}"}).json()
+            assert response["code"] == 200
+            assert "sender_nickname" not in response["data"]
+            assert ws.receive_json() == {
+                "event": "ws_event_send_chat_message",
+                "data": response["data"] | {"user_id": 30, "sender_nickname": nickname},
+            }
     assert api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
     api.chat_reply.assert_not_awaited()
 
@@ -291,8 +295,11 @@ def test_fcm_fallback_does_not_mark_message_delivered_before_reconnect(billing_a
     assert api.client.get(lookup_path, headers={'user-id': '10'}).status_code == 404
     assert api.client.get('/api/chat/incoming/invalid', headers={'user-id': '30'}).status_code == 404
     assert api.query('SELECT is_delivered FROM chat_messages') == [(0,)]
+    api.query("UPDATE app_users SET nickname = 'New Sky' WHERE user_id = 10")
     with api.connect(30) as ws:
-        assert ws.receive_json()['data']['content'] == 'Private text'
+        replayed = ws.receive_json()['data']
+        assert replayed['content'] == 'Private text'
+        assert replayed['sender_nickname'] == 'New Sky'
         ws.send_json({'action': 'ping'})
         assert ws.receive_json()['event'] == 'error'
     assert api.query('SELECT is_delivered FROM chat_messages') == [(1,)]

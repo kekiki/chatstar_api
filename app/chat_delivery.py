@@ -39,6 +39,14 @@ def store_chat_message(db: AsyncSession, sender_id: int, receiver_id: int, msg_t
     return message
 
 
+def chat_message_event_data(message: ChatMessage, sender_nickname: str | None) -> dict:
+    data = message.to_dict() | {"user_id": message.sender_id}
+    if message.sender_id != SYSTEM_USER_ID and sender_nickname:
+        # Delivery metadata, not a snapshot persisted in chat history.
+        data["sender_nickname"] = sender_nickname
+    return data
+
+
 async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | None = None) -> None:
     """Push a just-committed message or replay offline messages on reconnect."""
     if not ws_manager.is_online(receiver_id) and (message_id is None or not android_push.project_id()):
@@ -48,7 +56,9 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
     lock = _delivery_locks.setdefault(receiver_id, asyncio.Lock())
     async with lock:
         try:
-            query = select(ChatMessage).where(
+            query = select(ChatMessage, User.nickname).outerjoin(
+                User, User.user_id == ChatMessage.sender_id,
+            ).where(
                 ChatMessage.receiver_id == receiver_id, ChatMessage.is_delivered.is_(False),
             )
             if message_id is not None:
@@ -56,7 +66,7 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
             else:
                 # Replay human chat and explicitly queued messages, excluding
                 # unsolicited AI openers and legacy system messages.
-                query = query.outerjoin(User, User.user_id == ChatMessage.sender_id).where(or_(
+                query = query.where(or_(
                     ChatMessage.replay_on_reconnect.is_(True),
                     and_(User.user_id.is_not(None), ChatMessage.sender_id != SYSTEM_USER_ID,
                          or_(User.is_anchor.is_not(True), User.is_real.is_(True))),
@@ -75,14 +85,14 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
             query = query.order_by(ChatMessage.id.asc()).limit(batch_size)
             while True:
                 async with database.AsyncSessionLocal() as db:
-                    messages = (await db.scalars(query)).all()
+                    messages = (await db.execute(query)).all()
 
                 delivered_ids = []
-                for message in messages:
+                for message, sender_nickname in messages:
                     if message.refresh_assets_on_delivery and not await _deliver_assets(receiver_id):
                         break
                     delivered = await ws_manager.send_to_user(
-                        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, message.to_dict() | {"user_id": message.sender_id},
+                        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, chat_message_event_data(message, sender_nickname),
                     )
                     if not delivered:
                         if message_id is not None and not message.refresh_assets_on_delivery:

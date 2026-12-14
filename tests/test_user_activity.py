@@ -368,20 +368,18 @@ def test_update_profile_rejects_invalid_gender(activity_api, invalid):
     assert api.query("SELECT gender FROM app_users WHERE user_id = ?", (42,)) == [(0,)]
 
 
-def test_profile_country_catalog_uses_locale_and_current_country(activity_api):
+@pytest.mark.parametrize(("locale", "label"), [("es", "Estados Unidos"), ("zh", "美国"), ("unknown", "United States")])
+def test_profile_country_catalog_uses_locale_and_current_country(activity_api, locale, label):
     api = activity_api
     endpoint = "/api/user/profileCountries"
-    response = api.client.get(endpoint, headers=api.headers, params={"locale": "es"})
+    response = api.client.get(endpoint, headers=api.headers, params={"locale": locale})
     assert response.status_code == 200, response.text
     data = response.json()["data"]
     assert data["current_code"] == "US"  # Existing profiles can store a code.
     countries = {entry["code"]: entry for entry in data["countries"]}
     assert len(countries) >= 240
-    assert countries["US"] == {"code": "US", "name": "United States", "label": "Estados Unidos"}
+    assert countries["US"] == {"code": "US", "name": "United States", "label": label}
     assert {"EU", "ZZ", "XA", "XB"}.isdisjoint(countries)
-    response = api.client.get(endpoint, headers=api.headers, params={"locale": "unknown"})
-    assert response.status_code == 200, response.text
-    assert next(c for c in response.json()["data"]["countries"] if c["code"] == "US")["label"] == "United States"
 
 
 def test_update_profile_country_and_language_independently(activity_api):
