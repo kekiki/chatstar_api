@@ -1314,12 +1314,25 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
     assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [(None, None)]
     digest = api.client.portal.call(publish, 'v2')
     assert submit(data).status_code == 409
-    assert submit(data | {'agreement': consent | {'version': 'v2', 'sha256': digest}}).json()['data']['status'] == 'pending'
+    current_data = data | {'agreement': consent | {'version': 'v2', 'sha256': digest}}
+    assert submit(current_data).json()['data']['status'] == 'pending'
     assert api.query('SELECT paypal_agreement_version FROM host_applications') == [('v2',)]
+
+    api.query("UPDATE host_applications SET status = 'rejected', rejection_reason = ? WHERE user_id = 42",
+              ('Please verify your payout email.',))
+    rejected = client.get('/api/host', headers=headers).json()['data']
+    assert (rejected['status'], rejected['rejection_reason']) == ('rejected', 'Please verify your payout email.')
+    other = client.get('/api/host', headers={'Authorization': api.token(43)}).json()['data']
+    assert other['status'] is None and other['rejection_reason'] is None
+    assert submit(current_data).json()['data']['status'] == 'pending'
+    assert api.query('SELECT status, rejection_reason FROM host_applications') == [('pending', None)]
+    assert client.get('/api/host', headers=headers).json()['data']['rejection_reason'] is None
 
 
 @pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
-def test_admin_host_approval_pushes_only_system_chat(activity_api, online):
+@pytest.mark.parametrize('content', ['Your host profile is active.', 'Your host application was not approved.\n\nReason: Update your details.'],
+                         ids=['approval', 'rejection'])
+def test_admin_host_review_pushes_only_system_chat(activity_api, online, content):
     from app.chat_delivery import deliver_online_system_messages
     from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE
 
@@ -1328,13 +1341,13 @@ def test_admin_host_approval_pushes_only_system_chat(activity_api, online):
 
     def commit_admin_message():
         api.query("INSERT INTO chat_messages (msg_no, sender_id, receiver_id, msg_type, content, created_time, "
-                  "is_delivered, is_read, replay_on_reconnect) VALUES ('host-active', 999999, 42, 'text', "
-                  "'Your host profile is active.', 1700000000, FALSE, FALSE, TRUE)")
+                  "is_delivered, is_read, replay_on_reconnect) VALUES ('host-review', 999999, 42, 'text', "
+                  "?, 1700000000, FALSE, FALSE, TRUE)", (content,))
 
     if not online:
         commit_admin_message()
         api.client.portal.call(deliver_online_system_messages)
-        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-active'") == [(0,)]
+        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-review'") == [(0,)]
     with api.client.websocket_connect(endpoint) as ws:
         if online:
             ws.send_json({'action': 'ping'})
@@ -1343,10 +1356,11 @@ def test_admin_host_approval_pushes_only_system_chat(activity_api, online):
             api.client.portal.call(deliver_online_system_messages)
         event = ws.receive_json()
         assert event['event'] == WS_EVENT_SEND_CHAT_MESSAGE
-        assert event['data']['id'] == 'host-active'
+        assert event['data']['id'] == 'host-review'
+        assert event['data']['content'] == content
         ws.send_json({'action': 'ping'})
         assert ws.receive_json()['event'] != WS_EVENT_SEND_CHAT_MESSAGE
-        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-active'") == [(1,)]
+        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-review'") == [(1,)]
 
 
 @pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])

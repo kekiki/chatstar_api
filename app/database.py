@@ -280,6 +280,14 @@ def _upgrade_host_identity(sync_conn):
                                f'ON host_applications ({name})'))
 
 
+def _upgrade_host_rejection(sync_conn):
+    from sqlalchemy import inspect, text
+
+    if 'rejection_reason' not in {column['name'] for column in inspect(sync_conn).get_columns('host_applications')}:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} rejection_reason VARCHAR(500)'))
+
+
 def _upgrade_host_shares(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -307,6 +315,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_exit)
         await conn.run_sync(_upgrade_host_agreement)
         await conn.run_sync(_upgrade_host_identity)
+        await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)

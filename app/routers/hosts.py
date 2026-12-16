@@ -88,8 +88,11 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
             accepted = await matching_acceptance(db, signer, agreement)
     has_paypal = bool(app and app.paypal_email and (app.status != 'approved' or
                       (accepted and app.paypal_agreement_version == accepted.version)))
+    rejection_reason = (app.rejection_reason if app and app.status == 'rejected' and
+                        app.account_id == user.id and app.user_id == user.user_id else None)
     return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
                'status': app.status if app else None,
+               'rejection_reason': rejection_reason,
                'alternate_identity': ('user' if on_host else 'host') if linked and not user.is_review else None,
                'agreement': agreement_data(agreement) if agreement else None,
                'agreement_acceptance': acceptance_data(accepted),
@@ -183,6 +186,7 @@ async def apply(data: Apply, user: User = Depends(current_user),
     app.country, app.languages, app.contact_email = data.country, data.languages, contact_email
     app.paypal_email, app.paypal_agreement_version = paypal_email, agreement.version
     app.status, app.updated_at, app.reviewed_by = 'pending', utcnow(), None
+    app.rejection_reason = None
     return ok({'status': app.status})
 
 

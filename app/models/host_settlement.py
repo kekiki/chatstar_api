@@ -36,6 +36,7 @@ class HostApplication(Base):
     paypal_email = Column(String(254))
     paypal_agreement_version = Column(String(9))
     status = Column(String(16), nullable=False, index=True)
+    rejection_reason = Column(String(500))
     updated_at = Column(DateTime, nullable=False)
     reviewed_by = Column(String(128))
     exit_requested_at = Column(DateTime)

@@ -210,6 +210,17 @@ def test_host_agreement_schema_upgrade_does_not_backfill_signatures():
         assert db.execute(text('SELECT COUNT(*) FROM host_agreement_acceptances')).scalar_one() == 0
 
 
+def test_host_rejection_schema_upgrade_preserves_old_application_status():
+    from app.database import _upgrade_host_rejection
+
+    with create_engine('sqlite://').begin() as db:
+        db.execute(text('CREATE TABLE host_applications (account_id INT PRIMARY KEY, status TEXT)'))
+        db.execute(text("INSERT INTO host_applications VALUES (1, 'rejected')"))
+        _upgrade_host_rejection(db)
+        _upgrade_host_rejection(db)
+        assert db.execute(text('SELECT status, rejection_reason FROM host_applications')).one() == ('rejected', None)
+
+
 def test_host_share_schema_upgrade_preserves_existing_config_and_earnings():
     from app.database import _upgrade_host_shares
 
