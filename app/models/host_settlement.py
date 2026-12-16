@@ -1,5 +1,6 @@
 """Private host recruitment and USD settlement. The API owns these shared tables."""
-from sqlalchemy import BigInteger, Boolean, Column, DateTime, Index, Integer, String, Text, UniqueConstraint, false, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, DateTime, Index, Integer, String, Text, UniqueConstraint, false, text
+from sqlalchemy.orm import deferred
 
 from app.database import Base
 
@@ -10,8 +11,13 @@ class HostSettlementConfig(Base):
     id = Column(Integer, primary_key=True)
     recruiting = Column(Boolean, nullable=False, server_default=false())
     diamonds_per_usd = Column(Integer)
+    call_share_bps = Column(Integer, CheckConstraint('call_share_bps BETWEEN 0 AND 10000'),
+                            nullable=False, server_default='5000')
+    gift_share_bps = Column(Integer, CheckConstraint('gift_share_bps BETWEEN 0 AND 10000'),
+                            nullable=False, server_default='5000')
     last_closed_month = Column(String(7))
     agreement_version = Column(String(9))
+    agreement_draft = deferred(Column(Text))
 
 
 class HostApplication(Base):
@@ -65,6 +71,8 @@ class HostEarning(Base):
     gift_quantity = Column(Integer)
     gift_unit_diamonds = Column(Integer)
     diamonds_per_usd = Column(Integer, nullable=False)
+    share_bps = Column(Integer, CheckConstraint('share_bps BETWEEN 0 AND 10000'),
+                       nullable=False, server_default='5000')
     usd_micros = Column(BigInteger, nullable=False)
     # An RTC segment only becomes an earning after payer acknowledgement.
     recognized_at = Column(DateTime, index=True)

@@ -261,10 +261,11 @@ def _upgrade_host_agreement(sync_conn):
 
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
     inspector = inspect(sync_conn)
-    for table, name in (('host_settlement_config', 'agreement_version'),
-                        ('host_applications', 'paypal_agreement_version')):
+    for table, name, definition in (('host_settlement_config', 'agreement_version', 'VARCHAR(9)'),
+                                    ('host_settlement_config', 'agreement_draft', 'TEXT'),
+                                    ('host_applications', 'paypal_agreement_version', 'VARCHAR(9)')):
         if name not in {column['name'] for column in inspector.get_columns(table)}:
-            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} VARCHAR(9)'))
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
 
 
 def _upgrade_host_identity(sync_conn):
@@ -279,6 +280,21 @@ def _upgrade_host_identity(sync_conn):
                                f'ON host_applications ({name})'))
 
 
+def _upgrade_host_shares(sync_conn):
+    from sqlalchemy import inspect, text
+
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    inspector = inspect(sync_conn)
+    for table, names in (('host_settlement_config', ('call_share_bps', 'gift_share_bps')),
+                         ('host_earnings', ('share_bps',))):
+        columns = {column['name'] for column in inspector.get_columns(table)}
+        for name in names:
+            if name not in columns:
+                # Existing config and earnings (including adjustments) used 50%.
+                sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} '
+                                       f'INTEGER NOT NULL DEFAULT 5000 CHECK ({name} BETWEEN 0 AND 10000)'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -291,6 +307,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_exit)
         await conn.run_sync(_upgrade_host_agreement)
         await conn.run_sync(_upgrade_host_identity)
+        await conn.run_sync(_upgrade_host_shares)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_user_presence)

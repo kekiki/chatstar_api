@@ -1,5 +1,6 @@
 import asyncio
 import datetime as dt
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,7 @@ def environment(monkeypatch):
 @pytest.mark.parametrize('linked', [False, True])
 def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
     from app.database import Base
-    from app.host_settlement import close_month, half_share_micros
+    from app.host_settlement import close_month
     from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig
 
     async def run():
@@ -28,8 +29,6 @@ def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
             factory = async_sessionmaker(engine)
-            assert half_share_micros(321, 1000) == 160_500
-            assert half_share_micros(1, 3) == 166_667
             now = lambda month, day, hour: dt.datetime(2026, month, day, hour, tzinfo=dt.timezone.utc)
             earnings_id = 52 if linked else 12
             async with factory.begin() as db:
@@ -63,6 +62,16 @@ def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('diamonds,rate,bps,expected', [
+    (321, 1000, 5000, 160_500), (1, 3, 5000, 166_667), (1, 200, 3333, 1667),
+    (1, 3, 0, 0), (1, 3, 10_000, 333_333),
+])
+def test_share_micros_rounds_half_up(diamonds, rate, bps, expected):
+    from app.host_settlement import share_micros
+
+    assert share_micros(diamonds, rate, bps) == expected
+
+
 @pytest.mark.parametrize('is_match,with_card,first_eligible', [(False, False, True), (False, True, False), (True, False, False), (True, True, False)])
 def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(monkeypatch, is_match, with_card, first_eligible):
     from app import realtime_billing as billing
@@ -82,7 +91,7 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
             async with factory.begin() as db:
                 db.add_all([User(id=11, user_id=101, balance=20_000, match_card_num=int(with_card), call_card_num=int(with_card)),
                             User(id=12, user_id=102, balance=0, is_anchor=True, is_real=True),
-                            HostSettlementConfig(id=1, diamonds_per_usd=1000),
+                            HostSettlementConfig(id=1, diamonds_per_usd=1000, gift_share_bps=2000),
                             HostApplication(account_id=12, user_id=102, country='Laos', languages='English',
                                             status='active', paypal_email='host@example.org', updated_at=started)])
             meter = billing.RealtimeMeter(factory)
@@ -94,11 +103,15 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
                 events = list(await db.scalars(select(HostEarning)))
                 assert len(events) == first_eligible
                 assert all(event.recognized_at is None for event in events)
-                (await db.get(HostSettlementConfig, 1)).diamonds_per_usd = 2000
+                cfg = await db.get(HostSettlementConfig, 1)
+                cfg.diamonds_per_usd, cfg.call_share_bps = 2000, 3500
             assert await meter.acknowledge(call.id, 1)
             assert await meter.acknowledge(call.id, 1)
             monkeypatch.setattr(billing, 'now', lambda: first.paid_until)
             assert (await meter.debit(call.id)).period == 2
+            async with factory() as db:
+                second = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'call:test:2'))
+                assert (second.share_bps, second.usd_micros, second.recognized_at) == (3500, 175_000, None)
             await meter.finish(call.id, first.paid_until)  # The second debit never received an acknowledgement.
             async with factory() as db:
                 events = list(await db.scalars(select(HostEarning)))
@@ -106,6 +119,7 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
                 if events:
                     assert events[0].recognized_at and events[0].usd_micros == 500_000
                     assert events[0].diamonds_per_usd == 1000
+                    assert events[0].share_bps == 5000
                 assert (await db.get(User, 12)).balance == 0
         finally:
             await engine.dispose()
@@ -190,18 +204,39 @@ def test_host_agreement_schema_upgrade_does_not_backfill_signatures():
         for _ in range(2):
             _upgrade_host_agreement(db)
         assert db.execute(text('SELECT agreement_version FROM host_settlement_config')).scalar_one() is None
+        assert db.execute(text('SELECT agreement_draft FROM host_settlement_config')).scalar_one() is None
         assert db.execute(text('SELECT paypal_email, paypal_agreement_version FROM host_applications')).one() == (
             'old@example.org', None)
         assert db.execute(text('SELECT COUNT(*) FROM host_agreement_acceptances')).scalar_one() == 0
 
 
+def test_host_share_schema_upgrade_preserves_existing_config_and_earnings():
+    from app.database import _upgrade_host_shares
+
+    with create_engine('sqlite://').begin() as db:
+        db.execute(text('CREATE TABLE host_settlement_config (id INT PRIMARY KEY, diamonds_per_usd INT)'))
+        db.execute(text('CREATE TABLE host_earnings (id INT PRIMARY KEY, usd_micros BIGINT)'))
+        db.execute(text('INSERT INTO host_settlement_config VALUES (1, 750)'))
+        db.execute(text('INSERT INTO host_earnings VALUES (1, 12345), (2, -12345)'))
+        _upgrade_host_shares(db)
+        assert db.execute(text('SELECT diamonds_per_usd, call_share_bps, gift_share_bps '
+                               'FROM host_settlement_config')).one() == (750, 5000, 5000)
+        db.execute(text('UPDATE host_settlement_config SET call_share_bps = 2500'))
+        _upgrade_host_shares(db)
+        assert db.execute(text('SELECT call_share_bps FROM host_settlement_config')).scalar_one() == 2500
+        assert db.execute(text('SELECT usd_micros, share_bps FROM host_earnings ORDER BY id')).all() == [
+            (12345, 5000), (-12345, 5000),
+        ]
+        with pytest.raises(IntegrityError):
+            db.execute(text('UPDATE host_settlement_config SET gift_share_bps = 10001'))
+
+
 def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(monkeypatch, tmp_path):
     from fastapi import Depends, FastAPI, Header
     from fastapi.testclient import TestClient
-    from sqlalchemy import update
+    from sqlalchemy import delete, update
     from app import database
-    from app.host_agreement import publish_agreement
-    from app.models import HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
+    from app.models import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
     from app.routers import hosts
 
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "recruitment.db"}')
@@ -216,8 +251,15 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
                         HostSettlementConfig(id=1, recruiting=True)])
 
     async def publish(version, body):
+        # Represent the Admin's committed publication in the shared database.
+        digest = sha256(body.encode()).hexdigest()
         async with factory.begin() as db:
-            return await publish_agreement(db, version, body)
+            await db.execute(delete(HostAgreementAcceptance))
+            await db.execute(delete(HostAgreement))
+            config = await db.get(HostSettlementConfig, 1)
+            config.agreement_version = version
+            db.add(HostAgreement(version=version, body=body, sha256=digest, published_at=dt.datetime(2026, 4, 1)))
+        return digest
 
     async def seed_legacy_application():
         async with factory.begin() as db:
@@ -240,15 +282,19 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
     asyncio.run(build())
     app = FastAPI()
     app.include_router(hosts.router)
+    app.include_router(hosts.public_router)
     app.dependency_overrides[hosts.current_user] = identity
     app.dependency_overrides[hosts.current_user_readonly] = identity
     try:
         with TestClient(app) as client:
             assert client.get('/api/host').json()['data']['recruiting'] is False
-            digest = asyncio.run(publish('v1', b'Host agreement v1'))
+            empty = client.get('/host-agreement/')
+            assert empty.status_code == 404 and empty.headers['Cache-Control'] == 'no-store'
+            digest = asyncio.run(publish('v1', 'Host agreement v1'))
             consent = {'version': 'v1', 'sha256': digest, 'accepted': True}
             response = client.get('/api/host/agreement/v1')
             assert response.json()['data']['body'] == 'Host agreement v1'
+            assert response.json()['data']['public_url'] == 'https://chatstarapp.xyz/host-agreement/'
             assert response.headers['Cache-Control'] == 'no-store'
             assert client.get('/api/host/income').status_code == 403
             other = client.get('/api/host', headers={'account': '12'})
@@ -264,11 +310,16 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
             assert first.status_code == 200
             assert client.post('/api/host/agreement/accept', json=consent).json() == first.json()
             assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 200
-            with pytest.raises(ValueError, match='immutable'):
-                asyncio.run(publish('v1', b'changed in place'))
-            newer_digest = asyncio.run(publish('v2', b'Host agreement v2'))
-            assert client.get('/api/host/agreement/v1').json()['data']['body'] == 'Host agreement v1'
+            new_body = 'Host agreement v2\nThis is plain text: <script>alert(1)</script>'
+            newer_digest = asyncio.run(publish('v2', new_body))
+            assert client.get('/api/host/agreement/v1').status_code == 404
             assert client.get('/api/host/agreement/v1', headers={'account': '12'}).status_code == 404
+            assert client.get('/api/host/agreement/v2').json()['data']['body'] == new_body
+            public = client.get('/host-agreement/')
+            assert public.status_code == 200 and public.headers['Cache-Control'] == 'no-store'
+            assert 'Host agreement v2' in public.text and 'Host agreement v1' not in public.text
+            assert '<script>' not in public.text and '&lt;script&gt;alert(1)&lt;/script&gt;' in public.text
+            assert client.get('/api/host').json()['data']['agreement_acceptance'] is None
             assert client.get('/api/host', headers={'account': '12'}).json()['data']['agreement_acceptance'] is None
             assert client.get('/api/host').json()['data']['paypal_on_file'] is False
             assert client.post('/api/host/agreement/accept', json=consent).status_code == 409
@@ -280,8 +331,7 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
                 async with factory() as db:
                     records = (await db.scalars(select(HostAgreementAcceptance).order_by(HostAgreementAcceptance.version))).all()
                     assert [(r.account_id, r.user_id, r.version, r.sha256) for r in records] == [
-                        (11, 101, 'v1', digest), (11, 101, 'v2', newer_digest)]
-                    assert records[0].accepted_at.replace(tzinfo=dt.timezone.utc).isoformat() == first.json()['data']['agreement_acceptance']['accepted_at']
+                        (11, 101, 'v2', newer_digest)]
 
             asyncio.run(check_acceptances())
             overview = client.get('/api/host').json()['data']

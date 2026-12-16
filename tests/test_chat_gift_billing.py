@@ -568,17 +568,24 @@ def test_completed_gift_updates_task_progress(billing_api):
 
 
 def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
-    billing_api.query("INSERT INTO host_settlement_config (id, diamonds_per_usd) VALUES (1, 1000)")
+    billing_api.query('UPDATE app_users SET balance = 45 WHERE user_id = 10')
+    billing_api.query("INSERT INTO host_settlement_config (id, diamonds_per_usd, call_share_bps) VALUES (1, 1000, 6000)")
     billing_api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
         SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id=30""")
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 1})
     assert response.status_code == 200 and response.json()['code'] == 200
-    assert billing_api.query('SELECT diamonds, usd_micros, kind FROM host_earnings') == [(15, 7500, 'gift')]
+    billing_api.query('UPDATE host_settlement_config SET gift_share_bps = 3333 WHERE id = 1')
+    response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 2})
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert billing_api.query('SELECT diamonds, share_bps, usd_micros, kind FROM host_earnings ORDER BY id') == [
+        (15, 5000, 7500, 'gift'), (30, 3333, 9999, 'gift'),
+    ]
     assert billing_api.query('SELECT balance FROM app_users WHERE user_id=30') == [(0,)]
+    assert billing_api.query('SELECT balance FROM app_users WHERE user_id=10') == [(0,)]
     billing_api.query("UPDATE host_applications SET status='paused'")
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30})
     assert response.status_code == 409
-    assert billing_api.query('SELECT COUNT(*) FROM host_earnings') == [(1,)]
+    assert billing_api.query('SELECT COUNT(*) FROM host_earnings') == [(2,)]
 
 
 def test_history_pages_include_sent_received_and_system_messages_without_cross_account_leaks(billing_api):

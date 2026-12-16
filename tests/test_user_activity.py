@@ -1261,18 +1261,28 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
 
 
 def test_one_step_host_application_records_current_consent_and_payout_email(activity_api):
-    from app.host_agreement import publish_agreement
-    from app.models import HostSettlementConfig
+    from datetime import datetime, timezone
+    from hashlib import sha256
+    from sqlalchemy import delete
+    from app.models import HostAgreement, HostAgreementAcceptance, HostSettlementConfig
 
     api = activity_api
     client, headers = api.client, api.headers
 
     async def publish(version):
+        body = f'Agreement {version}'
+        digest = sha256(body.encode()).hexdigest()
         async with api.sessions.begin() as db:
-            if version == 'v1':
-                db.add(HostSettlementConfig(id=1, recruiting=True, diamonds_per_usd=1000))
-                await db.flush()
-            return await publish_agreement(db, version, f'Agreement {version}'.encode())
+            await db.execute(delete(HostAgreementAcceptance))
+            await db.execute(delete(HostAgreement))
+            config = await db.get(HostSettlementConfig, 1)
+            if config is None:
+                config = HostSettlementConfig(id=1, recruiting=True, diamonds_per_usd=1000)
+                db.add(config)
+            config.agreement_version = version
+            db.add(HostAgreement(version=version, body=body, sha256=digest,
+                                 published_at=datetime.now(timezone.utc).replace(tzinfo=None)))
+        return digest
 
     def submit(data):
         return client.post('/api/host/apply', headers=headers, json=data)

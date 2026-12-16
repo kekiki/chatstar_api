@@ -23,9 +23,9 @@ def utcnow():
     return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
 
-def half_share_micros(diamonds: int, diamonds_per_usd: int) -> int:
-    # 50%, rounded half up to a millionth of USD per consumption event.
-    return (diamonds * 1_000_000 + diamonds_per_usd) // (2 * diamonds_per_usd)
+def share_micros(diamonds: int, diamonds_per_usd: int, share_bps: int) -> int:
+    # One basis point is 100 millionths; round half up to a millionth of USD.
+    return (diamonds * share_bps * 100 + diamonds_per_usd // 2) // diamonds_per_usd
 
 
 def month_window(now: dt.datetime):
@@ -82,12 +82,14 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     status = await host_status(db, anchor)
     if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
-    rate = await db.scalar(select(HostSettlementConfig.diamonds_per_usd)
-                           .where(HostSettlementConfig.id == 1).with_for_update(read=True))
-    if not rate or rate <= 0:
+    share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
+    config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share)
+                               .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
+    if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
         raise RuntimeError('An active host has no settlement conversion rate')
+    rate, share_bps = config
     db.add(HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
-                       diamonds_per_usd=rate, usd_micros=half_share_micros(diamonds, rate),
+                       diamonds_per_usd=rate, share_bps=share_bps, usd_micros=share_micros(diamonds, rate, share_bps),
                        gift_quantity=gift_quantity, gift_unit_diamonds=gift_unit_diamonds,
                        recognized_at=utcnow() if recognized else None))
 

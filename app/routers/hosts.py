@@ -1,23 +1,25 @@
 """Recruitment, agreement acceptance and private settlement data for the signed-in host."""
 import datetime as dt
+from html import escape
 from typing import Annotated
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
-from app.host_agreement import (VERSION_PATTERN, acceptance_data, current_agreement, latest_acceptance,
-                                matching_acceptance, public_url)
+from app.host_agreement import PUBLIC_URL, VERSION_PATTERN, acceptance_data, current_agreement, matching_acceptance
 from app.host_identity import hosting_binding
 from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, utcnow
-from app.models import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
+from app.models import HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
 from app.security import current_user, current_user_readonly
 from app.wallet import locked_wallet
 
 router = APIRouter(prefix='/api/host', tags=['hosts'])
+public_router = APIRouter(include_in_schema=False)
 Email = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=254)]
 Version = Annotated[str, StringConstraints(pattern=VERSION_PATTERN)]
 
@@ -76,15 +78,14 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
     response.headers['Cache-Control'] = 'no-store'
     config = await db.get(HostSettlementConfig, 1)
     app = await owned_application(db, user)
-    agreement = await current_agreement(db, config)
+    agreement = await current_agreement(db)
     accepted = None
     linked = app is not None and app.host_account_id is not None
     on_host = linked and app.host_account_id == user.id
     if app and (not linked or on_host):
         signer = await db.get(User, app.account_id) if on_host else user
         if signer and signer.user_id == app.user_id:
-            accepted = (await matching_acceptance(db, signer, agreement) if app.status == 'approved'
-                        else await latest_acceptance(db, signer))
+            accepted = await matching_acceptance(db, signer, agreement)
     has_paypal = bool(app and app.paypal_email and (app.status != 'approved' or
                       (accepted and app.paypal_agreement_version == accepted.version)))
     return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
@@ -96,19 +97,33 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
 
 
 def agreement_data(agreement):
-    return {'version': agreement.version, 'sha256': agreement.sha256, 'public_url': public_url(agreement.version)}
+    return {'version': agreement.version, 'sha256': agreement.sha256, 'public_url': PUBLIC_URL}
+
+
+@public_router.get('/host-agreement/', response_class=HTMLResponse)
+async def public_agreement(db: AsyncSession = Depends(get_db_readonly, scope='function')):
+    agreement = await current_agreement(db)
+    content = (f'<p>Current version: {escape(agreement.version)}</p>'
+               f'<div class="agreement">{escape(agreement.body)}</div>' if agreement else
+               '<p>No host agreement has been published yet.</p>')
+    return HTMLResponse(f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatStar Host Cooperation Agreement</title>
+<style>
+body {{ font: 1rem/1.6 system-ui, sans-serif; color: #212529; background: #fff; margin: 0; }}
+main {{ max-width: 48rem; margin: 0 auto; padding: 2rem 1rem; }}
+.agreement {{ white-space: pre-wrap; overflow-wrap: anywhere; }}
+</style></head><body><main><h1>ChatStar Host Cooperation Agreement</h1>
+{content}<p><a href="https://chatstarapp.xyz/privacy_policy.html">Privacy Policy</a></p></main></body></html>''',
+                        status_code=200 if agreement else 404, headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/agreement/{version}')
 async def read_agreement(version: Version, response: Response, user: User = Depends(current_user_readonly),
                          db: AsyncSession = Depends(get_db_readonly, scope='function')):
     response.headers['Cache-Control'] = 'no-store'
-    config = await db.get(HostSettlementConfig, 1)
-    agreement = await db.get(HostAgreement, version)
-    binding = await hosting_binding(db, user) if user.is_anchor else None
-    signer = await db.get(User, binding.account_id) if binding else user
-    if not agreement or not config or (config.agreement_version != version and
-                                      (not signer or not await matching_acceptance(db, signer, agreement))):
+    agreement = await current_agreement(db)
+    if not agreement or agreement.version != version:
         raise HTTPException(404, 'Agreement not found')
     return ok({**agreement_data(agreement), 'body': agreement.body})
 
@@ -131,7 +146,8 @@ async def accept_agreement(data: AcceptAgreement, user: User = Depends(current_u
         raise HTTPException(409, 'Only initially approved applicants may accept the agreement')
     if not data.accepted:
         raise HTTPException(422, 'Active acceptance is required')
-    agreement = await current_agreement(db, await lock_host_close(db))
+    await lock_host_close(db)
+    agreement = await current_agreement(db)
     if agreement is None or (data.version, data.sha256) != (agreement.version, agreement.sha256):
         raise HTTPException(409, 'The agreement has changed. Read the current version and try again')
     record = await record_acceptance(db, user, agreement)
@@ -154,7 +170,7 @@ async def apply(data: Apply, user: User = Depends(current_user),
     if app and app.status not in ('withdrawn', 'rejected'):
         raise HTTPException(409, 'This account already has a host application')
     config = await lock_host_close(db)
-    agreement = await current_agreement(db, config)
+    agreement = await current_agreement(db)
     if not config or not config.recruiting or agreement is None:
         raise HTTPException(409, 'Recruitment is currently closed')
     if (data.agreement.version, data.agreement.sha256) != (agreement.version, agreement.sha256):
@@ -188,7 +204,8 @@ async def save_paypal(data: PayPal, user: User = Depends(current_user),
     app = await owned_application(db, user)
     if not app or app.status != 'approved':
         raise HTTPException(409, 'PayPal details may only be entered after approval and before activation')
-    agreement = await current_agreement(db, await lock_host_close(db))
+    await lock_host_close(db)
+    agreement = await current_agreement(db)
     if not await matching_acceptance(db, user, agreement):
         raise HTTPException(409, 'Accept the current agreement before saving PayPal details')
     app.paypal_agreement_version = agreement.version
