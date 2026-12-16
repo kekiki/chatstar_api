@@ -219,9 +219,10 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
         async with factory.begin() as db:
             return await publish_agreement(db, version, body)
 
-    async def approve():
+    async def seed_legacy_application():
         async with factory.begin() as db:
-            await db.execute(update(HostApplication).where(HostApplication.account_id == 11).values(status='approved'))
+            db.add(HostApplication(account_id=11, user_id=101, country='Peru', languages='Spanish',
+                                   contact_email='a@example.org', status='approved', updated_at=dt.datetime(2026, 4, 1)))
 
     async def activate():
         async with factory.begin() as db:
@@ -241,25 +242,19 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
     app.include_router(hosts.router)
     app.dependency_overrides[hosts.current_user] = identity
     app.dependency_overrides[hosts.current_user_readonly] = identity
-    application = {'country': 'Peru', 'languages': 'Spanish', 'contact_email': 'a@example.org', 'adult': True}
     try:
         with TestClient(app) as client:
             assert client.get('/api/host').json()['data']['recruiting'] is False
-            assert client.post('/api/host/apply', json=application).status_code == 409
             digest = asyncio.run(publish('v1', b'Host agreement v1'))
             consent = {'version': 'v1', 'sha256': digest, 'accepted': True}
             response = client.get('/api/host/agreement/v1')
             assert response.json()['data']['body'] == 'Host agreement v1'
             assert response.headers['Cache-Control'] == 'no-store'
-            assert client.post('/api/host/apply', json=application | {'adult': False}).status_code == 422
-            assert client.post('/api/host/apply', json=application).json()['data']['status'] == 'pending'
-            assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 409
-            assert client.post('/api/host/agreement/accept', json=consent).status_code == 409
             assert client.get('/api/host/income').status_code == 403
             other = client.get('/api/host', headers={'account': '12'})
             assert other.json()['data']['status'] is None
             assert other.headers['Cache-Control'] == 'no-store'
-            asyncio.run(approve())
+            asyncio.run(seed_legacy_application())
             assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 409
             assert client.post('/api/host/agreement/accept', headers={'account': '12'}, json=consent).status_code == 409
             assert client.post('/api/host/agreement/accept', json=consent | {'account_id': 12}).status_code == 422

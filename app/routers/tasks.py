@@ -24,6 +24,17 @@ router = APIRouter(prefix="/api", tags=["tasks"])
 SIGNIN_CYCLE_DAYS = 7
 
 
+def _signin_streak_day(latest: TaskRecord | None, today: datetime.date) -> int:
+    """Count completed days in the active cycle, keeping day seven until tomorrow."""
+    if latest is None:
+        return 0
+    if latest.task_date == today:
+        return latest.progress or 0
+    if latest.task_date == today - datetime.timedelta(days=1):
+        return (latest.progress or 0) % SIGNIN_CYCLE_DAYS
+    return 0
+
+
 def _reward_dict(task: Task) -> dict:
     return {
         "reward_diamonds": task.reward_diamonds or 0,
@@ -125,10 +136,7 @@ async def get_tasks(user: User = Depends(current_user_readonly), db: AsyncSessio
     latest_signin = max(signin_records, key=lambda r: (r.task_date, r.id), default=None)
 
     signed_today = latest_signin is not None and latest_signin.task_date == today
-    if latest_signin is None or latest_signin.task_date < today - datetime.timedelta(days=1):
-        streak_day = 0
-    else:
-        streak_day = latest_signin.progress or 0
+    streak_day = _signin_streak_day(latest_signin, today)
 
     record_map = {}
     for r in records:
@@ -186,10 +194,7 @@ async def signin(user: User = Depends(current_user), db: AsyncSession = Depends(
     if latest and latest.task_date == today:
         return {"code": 400, "msg": "今天已经签到过了"}
 
-    if latest and latest.task_date == today - datetime.timedelta(days=1):
-        day = (latest.progress or 0) % SIGNIN_CYCLE_DAYS + 1
-    else:
-        day = 1
+    day = _signin_streak_day(latest, today) + 1
 
     task_result = await db.execute(
         select(Task).where(Task.category == CATEGORY_SIGNIN, Task.num == day, Task.status == 1)

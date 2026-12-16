@@ -1,5 +1,5 @@
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -520,6 +520,41 @@ def test_task_report_accepts_one_review_prompt(billing_api):
     response = api.client.post("/api/user/task/report", json={"type": "rate_app", "num": 1})
     assert response.json()["code"] == 200
     assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
+
+
+def test_signin_list_starts_a_new_cycle_the_day_after_day_seven(billing_api, monkeypatch):
+    from app.models.task import STATUS_CLAIMABLE, STATUS_CLAIMED, STATUS_DOING
+    from app.routers import tasks
+
+    api = billing_api
+    today = date(2026, 1, 1)
+    monkeypatch.setattr(tasks, "datetime", SimpleNamespace(
+        date=SimpleNamespace(today=lambda: today), timedelta=timedelta,
+    ))
+    for day in range(1, 8):
+        api.query("INSERT INTO app_tasks (id, category, num, sort, status, reward_diamonds) "
+                  "VALUES (?, 0, ?, ?, 1, ?)", (day, day, day, day))
+
+    def assert_signin_list(signed_today, streak, statuses):
+        response = api.client.get("/api/user/tasks")
+        assert response.status_code == 200, response.text
+        signin = response.json()["data"]["signin"]
+        assert signin["signed_today"] is signed_today
+        assert signin["streak_day"] == streak
+        assert [(item["num"], item["status"]) for item in signin["items"]] == list(enumerate(statuses, 1))
+
+    for day in range(1, 8):
+        assert_signin_list(False, day - 1, [STATUS_CLAIMED] * (day - 1)
+                           + [STATUS_CLAIMABLE] + [STATUS_DOING] * (7 - day))
+        assert api.client.post("/api/user/signin").json()["data"]["reward_diamonds"] == day
+        assert_signin_list(True, day, [STATUS_CLAIMED] * day + [STATUS_DOING] * (7 - day))
+        today += timedelta(days=1)
+
+    assert_signin_list(False, 0, [STATUS_CLAIMABLE] + [STATUS_DOING] * 6)
+    assert api.client.post("/api/user/signin").json()["data"]["reward_diamonds"] == 1
+    assert_signin_list(True, 1, [STATUS_CLAIMED] + [STATUS_DOING] * 6)
+    assert api.client.post("/api/user/signin").json()["code"] == 400
+    assert api.query("SELECT progress FROM app_task_records ORDER BY id") == [(day,) for day in range(1, 8)] + [(1,)]
 
 
 def test_completed_gift_updates_task_progress(billing_api):

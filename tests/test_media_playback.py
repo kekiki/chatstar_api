@@ -16,6 +16,8 @@ def playback(monkeypatch):
     monkeypatch.setattr(config, 'MEDIA_PLAYBACK_BASE_URL', 'https://new.example.test/videos/')
     monkeypatch.setattr(config, 'R2_PUBLIC_DOMAIN', 'https://uploads.example.test')
     monkeypatch.setattr(config, 'MEDIA_LEGACY_BASE_URLS', ('https://old.example.test/r2',))
+    # Tests that exercise the private backfill supply their own object keys.
+    monkeypatch.setattr(config, 'PRIVATE_PLAYBACK_OBJECT_KEYS', frozenset())
     return media_playback
 
 

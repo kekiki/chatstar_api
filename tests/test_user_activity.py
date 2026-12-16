@@ -25,7 +25,7 @@ def activity_api(tmp_path, monkeypatch, request):
 
     from app import activity, database
     from app.models import AppList, User
-    from app.routers import auth, calls, chat, social, tasks, users
+    from app.routers import auth, calls, chat, hosts, social, tasks, users
     from app.security import create_token
 
     path = tmp_path / "activity.sqlite"
@@ -69,7 +69,7 @@ def activity_api(tmp_path, monkeypatch, request):
         return create_token({"sub": str(user_id), "sid": "fixture"})
 
     app = FastAPI(lifespan=lifespan)
-    for router in (auth, calls, chat, social, tasks, users):
+    for router in (auth, calls, chat, hosts, social, tasks, users):
         app.include_router(router.router)
     with TestClient(app, client=("2001:db8::42", 12345)) as client:
         yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
@@ -1260,12 +1260,91 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
         ]
 
 
+def test_one_step_host_application_records_current_consent_and_payout_email(activity_api):
+    from app.host_agreement import publish_agreement
+    from app.models import HostSettlementConfig
+
+    api = activity_api
+    client, headers = api.client, api.headers
+
+    async def publish(version):
+        async with api.sessions.begin() as db:
+            if version == 'v1':
+                db.add(HostSettlementConfig(id=1, recruiting=True, diamonds_per_usd=1000))
+                await db.flush()
+            return await publish_agreement(db, version, f'Agreement {version}'.encode())
+
+    def submit(data):
+        return client.post('/api/host/apply', headers=headers, json=data)
+
+    consent = {'version': 'v1', 'sha256': api.client.portal.call(publish, 'v1'), 'accepted': True}
+    base = {'country': 'Peru', 'languages': 'Spanish', 'contact_email': 'a@example.org',
+            'adult': True, 'paypal_email': 'usd@example.org'}
+    data = base | {'agreement': consent}
+    assert submit(base).status_code == 422
+    assert submit(data | {'adult': False}).status_code == 422
+    assert submit(data | {'paypal_email': 'bad'}).status_code == 422
+    assert submit(data | {'agreement': consent | {'accepted': False}}).status_code == 422
+    assert submit(data | {'agreement': consent | {'sha256': '0' * 64}}).status_code == 409
+    assert api.query('SELECT status FROM host_applications') == []
+    assert api.query('SELECT version FROM host_agreement_acceptances') == []
+
+    assert submit(data).json()['data']['status'] == 'pending'
+    assert submit(data | {'paypal_email': 'other@example.org'}).json()['data']['status'] == 'pending'
+    assert api.query('SELECT user_id, version, sha256 FROM host_agreement_acceptances') == [(42, 'v1', consent['sha256'])]
+    assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [('usd@example.org', 'v1')]
+    overview = client.get('/api/host', headers=headers).json()['data']
+    assert overview['agreement_acceptance']['version'] == 'v1'
+    assert overview['paypal_on_file'] is True and overview['already_host'] is False
+    assert 'usd@example.org' not in str(overview)
+    assert client.post('/api/host/agreement/accept', headers=headers, json=consent).status_code == 409
+    assert client.post('/api/host/paypal', headers=headers, json={'email': 'usd@example.org'}).status_code == 409
+
+    assert client.post('/api/host/withdraw', headers=headers).json()['data']['status'] == 'withdrawn'
+    assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [(None, None)]
+    digest = api.client.portal.call(publish, 'v2')
+    assert submit(data).status_code == 409
+    assert submit(data | {'agreement': consent | {'version': 'v2', 'sha256': digest}}).json()['data']['status'] == 'pending'
+    assert api.query('SELECT paypal_agreement_version FROM host_applications') == [('v2',)]
+
+
+@pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
+def test_admin_host_approval_pushes_only_system_chat(activity_api, online):
+    from app.chat_delivery import deliver_online_system_messages
+    from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE
+
+    api = activity_api
+    endpoint = f'/api/ws/connect?token={api.token(42)}'
+
+    def commit_admin_message():
+        api.query("INSERT INTO chat_messages (msg_no, sender_id, receiver_id, msg_type, content, created_time, "
+                  "is_delivered, is_read, replay_on_reconnect) VALUES ('host-active', 999999, 42, 'text', "
+                  "'Your host profile is active.', 1700000000, FALSE, FALSE, TRUE)")
+
+    if not online:
+        commit_admin_message()
+        api.client.portal.call(deliver_online_system_messages)
+        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-active'") == [(0,)]
+    with api.client.websocket_connect(endpoint) as ws:
+        if online:
+            ws.send_json({'action': 'ping'})
+            ws.receive_json()
+            commit_admin_message()
+            api.client.portal.call(deliver_online_system_messages)
+        event = ws.receive_json()
+        assert event['event'] == WS_EVENT_SEND_CHAT_MESSAGE
+        assert event['data']['id'] == 'host-active'
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] != WS_EVENT_SEND_CHAT_MESSAGE
+        assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='host-active'") == [(1,)]
+
+
 @pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
 def test_admin_recharge_pushes_committed_wallet_and_system_chat(activity_api, monkeypatch, online):
     from sqlalchemy import text
 
     from app import android_push
-    from app.chat_delivery import deliver_online_asset_messages
+    from app.chat_delivery import deliver_online_system_messages
     from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 
     api = activity_api
@@ -1289,7 +1368,7 @@ def test_admin_recharge_pushes_committed_wallet_and_system_chat(activity_api, mo
     endpoint = f"/api/ws/connect?token={api.token(42)}"
     if not online:
         api.client.portal.call(commit_admin_payment)
-        api.client.portal.call(deliver_online_asset_messages)
+        api.client.portal.call(deliver_online_system_messages)
         assert api.query(delivery_status) == [(0,)]
 
     with api.client.websocket_connect(endpoint) as ws:
@@ -1301,11 +1380,11 @@ def test_admin_recharge_pushes_committed_wallet_and_system_chat(activity_api, mo
             with monkeypatch.context() as failure:
                 failed_send = AsyncMock(return_value=0)
                 failure.setattr(ws_manager, 'send_to_user', failed_send)
-                api.client.portal.call(deliver_online_asset_messages)
+                api.client.portal.call(deliver_online_system_messages)
                 failed_send.assert_awaited_once()
                 assert failed_send.await_args.args[1] == WS_EVENT_USER_ASSETS_CHANGED
                 assert api.query(delivery_status) == [(0,)]
-            api.client.portal.call(deliver_online_asset_messages)
+            api.client.portal.call(deliver_online_system_messages)
 
         assets = ws.receive_json()
         assert assets['event'] == WS_EVENT_USER_ASSETS_CHANGED
@@ -1322,7 +1401,7 @@ def test_admin_recharge_pushes_committed_wallet_and_system_chat(activity_api, mo
         with monkeypatch.context() as duplicate:
             unexpected_send = AsyncMock()
             duplicate.setattr(ws_manager, 'send_to_user', unexpected_send)
-            api.client.portal.call(deliver_online_asset_messages)
+            api.client.portal.call(deliver_online_system_messages)
             unexpected_send.assert_not_awaited()
         assert api.query(delivery_status) == [(1,)]
     push.assert_not_awaited()

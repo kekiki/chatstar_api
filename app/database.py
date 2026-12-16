@@ -195,6 +195,11 @@ def _upgrade_chat_message_replay(sync_conn):
         'ON chat_messages (receiver_id, id) '
         f'WHERE refresh_assets_on_delivery IS {true_literal} AND is_delivered IS {false_literal}'
     ))
+    sync_conn.execute(text(
+        'CREATE INDEX IF NOT EXISTS ix_chat_messages_pending_replay '
+        'ON chat_messages (receiver_id, sender_id, id) '
+        f'WHERE replay_on_reconnect IS {true_literal} AND is_delivered IS {false_literal}'
+    ))
 
 
 def _upgrade_media_playback(sync_conn):

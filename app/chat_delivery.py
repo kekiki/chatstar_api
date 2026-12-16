@@ -15,7 +15,7 @@ from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHAN
 
 logger = logging.getLogger(__name__)
 REPLAY_BATCH_SIZE = 500
-ASSET_DELIVERY_POLL_SECONDS = 2
+SYSTEM_DELIVERY_POLL_SECONDS = 2
 SYSTEM_USER_ID = 999999
 _delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
@@ -126,7 +126,7 @@ async def _deliver_assets(receiver_id: int) -> int:
     return await ws_manager.send_to_user(receiver_id, WS_EVENT_USER_ASSETS_CHANGED, assets)
 
 
-async def deliver_online_asset_messages() -> None:
+async def deliver_online_system_messages() -> None:
     """Bridge committed admin messages to the API worker that owns the socket."""
     online_ids = list(ws_manager.online_user_ids())
     for start in range(0, len(online_ids), REPLAY_BATCH_SIZE):
@@ -135,7 +135,8 @@ async def deliver_online_asset_messages() -> None:
                 select(ChatMessage.id, ChatMessage.receiver_id).where(
                     ChatMessage.receiver_id.in_(online_ids[start:start + REPLAY_BATCH_SIZE]),
                     ChatMessage.is_delivered.is_(False),
-                    ChatMessage.refresh_assets_on_delivery.is_(True),
+                    ChatMessage.sender_id == SYSTEM_USER_ID,
+                    ChatMessage.replay_on_reconnect.is_(True),
                 ).order_by(ChatMessage.id).limit(REPLAY_BATCH_SIZE)
             )).all()
         for message_id, receiver_id in pending:
@@ -143,10 +144,10 @@ async def deliver_online_asset_messages() -> None:
                 await deliver_pending_chat_messages(receiver_id, message_id=message_id)
 
 
-async def monitor_online_asset_messages() -> None:
+async def monitor_online_system_messages() -> None:
     while True:
         try:
-            await deliver_online_asset_messages()
+            await deliver_online_system_messages()
         except Exception:
-            log_event(logger, logging.ERROR, "chat.asset_delivery_poll_failed", exc_info=True)
-        await asyncio.sleep(ASSET_DELIVERY_POLL_SECONDS)
+            log_event(logger, logging.ERROR, "chat.system_delivery_poll_failed", exc_info=True)
+        await asyncio.sleep(SYSTEM_DELIVERY_POLL_SECONDS)

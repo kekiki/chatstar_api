@@ -22,19 +22,23 @@ Email = Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, ma
 Version = Annotated[str, StringConstraints(pattern=VERSION_PATTERN)]
 
 
-class Apply(BaseModel):
-    country: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80)]
-    languages: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
-    contact_email: Email
-    adult: bool
-
-
 class AcceptAgreement(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     version: Version
     sha256: Annotated[str, StringConstraints(pattern=r'^[a-f0-9]{64}$')]
     accepted: StrictBool
+
+
+class Apply(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    country: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=80)]
+    languages: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
+    contact_email: Email
+    paypal_email: Email
+    adult: StrictBool
+    agreement: AcceptAgreement
 
 
 class PayPal(BaseModel):
@@ -109,6 +113,15 @@ async def read_agreement(version: Version, response: Response, user: User = Depe
     return ok({**agreement_data(agreement), 'body': agreement.body})
 
 
+async def record_acceptance(db, user, agreement):
+    record = await matching_acceptance(db, user, agreement)
+    if record is None:
+        record = HostAgreementAcceptance(account_id=user.id, user_id=user.user_id,
+                                         version=agreement.version, sha256=agreement.sha256, accepted_at=utcnow())
+        db.add(record)
+    return record
+
+
 @router.post('/agreement/accept')
 async def accept_agreement(data: AcceptAgreement, user: User = Depends(current_user),
                            db: AsyncSession = Depends(get_db, scope='function')):
@@ -121,11 +134,7 @@ async def accept_agreement(data: AcceptAgreement, user: User = Depends(current_u
     agreement = await current_agreement(db, await lock_host_close(db))
     if agreement is None or (data.version, data.sha256) != (agreement.version, agreement.sha256):
         raise HTTPException(409, 'The agreement has changed. Read the current version and try again')
-    record = await matching_acceptance(db, user, agreement)
-    if record is None:
-        record = HostAgreementAcceptance(account_id=user.id, user_id=user.user_id,
-                                         version=agreement.version, sha256=agreement.sha256, accepted_at=utcnow())
-        db.add(record)
+    record = await record_acceptance(db, user, agreement)
     return ok({'agreement_acceptance': acceptance_data(record)})
 
 
@@ -133,21 +142,30 @@ async def accept_agreement(data: AcceptAgreement, user: User = Depends(current_u
 async def apply(data: Apply, user: User = Depends(current_user),
                 db: AsyncSession = Depends(get_db, scope='function')):
     user = await lock_account(db, user)
-    app = await owned_application(db, user)
-    if app and app.status == 'pending':
-        return ok({'status': 'pending'})
-    config = await lock_host_close(db)
-    if not config or not config.recruiting or not await current_agreement(db, config):
-        raise HTTPException(409, 'Recruitment is currently closed')
-    if user.is_anchor or (app and app.status not in ('withdrawn', 'rejected')):
-        raise HTTPException(409, 'This account already has a host application')
     if not data.adult:
         raise HTTPException(422, 'You must be 18 or older to apply')
+    if not data.agreement.accepted:
+        raise HTTPException(422, 'Active acceptance is required')
+    app = await owned_application(db, user)
+    if user.is_anchor or user.is_review:
+        raise HTTPException(409, 'This account cannot apply for hosting')
+    if app and app.status == 'pending':
+        return ok({'status': 'pending'})
+    if app and app.status not in ('withdrawn', 'rejected'):
+        raise HTTPException(409, 'This account already has a host application')
+    config = await lock_host_close(db)
+    agreement = await current_agreement(db, config)
+    if not config or not config.recruiting or agreement is None:
+        raise HTTPException(409, 'Recruitment is currently closed')
+    if (data.agreement.version, data.agreement.sha256) != (agreement.version, agreement.sha256):
+        raise HTTPException(409, 'The agreement has changed. Read the current version and try again')
+    contact_email, paypal_email = email_value(data.contact_email), email_value(data.paypal_email)
+    await record_acceptance(db, user, agreement)
     if app is None:
         app = HostApplication(account_id=user.id, user_id=user.user_id)
         db.add(app)
-    app.country, app.languages, app.contact_email = data.country, data.languages, email_value(data.contact_email)
-    app.paypal_email = app.paypal_agreement_version = None
+    app.country, app.languages, app.contact_email = data.country, data.languages, contact_email
+    app.paypal_email, app.paypal_agreement_version = paypal_email, agreement.version
     app.status, app.updated_at, app.reviewed_by = 'pending', utcnow(), None
     return ok({'status': app.status})
 
@@ -159,6 +177,7 @@ async def withdraw(user: User = Depends(current_user), db: AsyncSession = Depend
     if not app or app.status != 'pending':
         raise HTTPException(409, 'Only pending applications may be withdrawn')
     app.status, app.updated_at, app.contact_email = 'withdrawn', utcnow(), None
+    app.paypal_email = app.paypal_agreement_version = None
     return ok({'status': app.status})
 
 
