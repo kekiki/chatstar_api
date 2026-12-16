@@ -17,9 +17,9 @@ from app.wallet import locked_wallet
 
 _REWARD_ASSETS = (
     ("balance", 100, ASSET_DIAMOND),
-    ("call_card_num", 3, ASSET_CALL_CARD),
+    ("call_card_num", 1, ASSET_CALL_CARD),
     ("match_card_num", 3, ASSET_MATCH_CARD),
-    ("chat_card_num", 5, ASSET_CHAT_CARD),
+    ("chat_card_num", 3, ASSET_CHAT_CARD),
 )
 
 
