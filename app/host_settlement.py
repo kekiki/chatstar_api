@@ -23,9 +23,10 @@ def utcnow():
     return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
 
-def share_micros(diamonds: int, diamonds_per_usd: int, share_bps: int) -> int:
-    # One basis point is 100 millionths; round half up to a millionth of USD.
-    return (diamonds * share_bps * 100 + diamonds_per_usd // 2) // diamonds_per_usd
+def share_micros(diamonds: int, diamonds_per_usd: int, share_bps: int, net_revenue_bps: int = 10_000) -> int:
+    # Apply both basis-point factors before rounding half up to a millionth of USD.
+    divisor = diamonds_per_usd * 100  # 10_000 ** 2 / 1_000_000
+    return (diamonds * share_bps * net_revenue_bps + divisor // 2) // divisor
 
 
 def month_window(now: dt.datetime):
@@ -83,13 +84,14 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
     share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
-    config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share)
+    config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
                                .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
     if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
         raise RuntimeError('An active host has no settlement conversion rate')
-    rate, share_bps = config
+    rate, share_bps, net_revenue_bps = config
     db.add(HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
-                       diamonds_per_usd=rate, share_bps=share_bps, usd_micros=share_micros(diamonds, rate, share_bps),
+                       diamonds_per_usd=rate, share_bps=share_bps, net_revenue_bps=net_revenue_bps,
+                       usd_micros=share_micros(diamonds, rate, share_bps, net_revenue_bps),
                        gift_quantity=gift_quantity, gift_unit_diamonds=gift_unit_diamonds,
                        recognized_at=utcnow() if recognized else None))
 

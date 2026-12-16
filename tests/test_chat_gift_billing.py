@@ -574,11 +574,11 @@ def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
         SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id=30""")
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 1})
     assert response.status_code == 200 and response.json()['code'] == 200
-    billing_api.query('UPDATE host_settlement_config SET gift_share_bps = 3333 WHERE id = 1')
+    billing_api.query('UPDATE host_settlement_config SET gift_share_bps = 3333, net_revenue_bps = 7000 WHERE id = 1')
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 2})
     assert response.status_code == 200 and response.json()['code'] == 200
-    assert billing_api.query('SELECT diamonds, share_bps, usd_micros, kind FROM host_earnings ORDER BY id') == [
-        (15, 5000, 7500, 'gift'), (30, 3333, 9999, 'gift'),
+    assert billing_api.query('SELECT diamonds, share_bps, net_revenue_bps, usd_micros, kind FROM host_earnings ORDER BY id') == [
+        (15, 5000, 10_000, 7500, 'gift'), (30, 3333, 7000, 6999, 'gift'),
     ]
     assert billing_api.query('SELECT balance FROM app_users WHERE user_id=30') == [(0,)]
     assert billing_api.query('SELECT balance FROM app_users WHERE user_id=10') == [(0,)]

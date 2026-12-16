@@ -15,6 +15,8 @@ class HostSettlementConfig(Base):
                             nullable=False, server_default='5000')
     gift_share_bps = Column(Integer, CheckConstraint('gift_share_bps BETWEEN 0 AND 10000'),
                             nullable=False, server_default='5000')
+    net_revenue_bps = Column(Integer, CheckConstraint('net_revenue_bps BETWEEN 0 AND 10000'),
+                             nullable=False, server_default='10000')
     last_closed_month = Column(String(7))
     agreement_version = Column(String(9))
     agreement_draft = deferred(Column(Text))
@@ -74,6 +76,8 @@ class HostEarning(Base):
     diamonds_per_usd = Column(Integer, nullable=False)
     share_bps = Column(Integer, CheckConstraint('share_bps BETWEEN 0 AND 10000'),
                        nullable=False, server_default='5000')
+    net_revenue_bps = Column(Integer, CheckConstraint('net_revenue_bps BETWEEN 0 AND 10000'),
+                             nullable=False, server_default='10000')
     usd_micros = Column(BigInteger, nullable=False)
     # An RTC segment only becomes an earning after payer acknowledgement.
     recognized_at = Column(DateTime, index=True)

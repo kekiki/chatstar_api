@@ -72,6 +72,19 @@ def test_share_micros_rounds_half_up(diamonds, rate, bps, expected):
     assert share_micros(diamonds, rate, bps) == expected
 
 
+@pytest.mark.parametrize('diamonds,rate,share_bps,net_bps,expected', [
+    (10_000, 1000, 5000, 8500, 4_250_000),
+    (10_000, 1000, 5000, 7000, 3_500_000),
+    (10_000, 1000, 5000, 0, 0),
+    (1, 1_400_000, 10_000, 7000, 1),  # Exactly half a microdollar.
+    (1, 1_000_000, 6000, 7000, 0),  # Rounding before applying the factor would give 1.
+])
+def test_share_micros_applies_net_revenue_before_rounding(diamonds, rate, share_bps, net_bps, expected):
+    from app.host_settlement import share_micros
+
+    assert share_micros(diamonds, rate, share_bps, net_bps) == expected
+
+
 @pytest.mark.parametrize('is_match,with_card,first_eligible', [(False, False, True), (False, True, False), (True, False, False), (True, True, False)])
 def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(monkeypatch, is_match, with_card, first_eligible):
     from app import realtime_billing as billing
@@ -104,14 +117,16 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
                 assert len(events) == first_eligible
                 assert all(event.recognized_at is None for event in events)
                 cfg = await db.get(HostSettlementConfig, 1)
-                cfg.diamonds_per_usd, cfg.call_share_bps = 2000, 3500
+                cfg.diamonds_per_usd, cfg.call_share_bps, cfg.net_revenue_bps = 2000, 3500, 8500
             assert await meter.acknowledge(call.id, 1)
             assert await meter.acknowledge(call.id, 1)
             monkeypatch.setattr(billing, 'now', lambda: first.paid_until)
             assert (await meter.debit(call.id)).period == 2
             async with factory() as db:
                 second = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'call:test:2'))
-                assert (second.share_bps, second.usd_micros, second.recognized_at) == (3500, 175_000, None)
+                assert (second.share_bps, second.net_revenue_bps, second.usd_micros, second.recognized_at) == (
+                    3500, 8500, 148_750, None,
+                )
             await meter.finish(call.id, first.paid_until)  # The second debit never received an acknowledgement.
             async with factory() as db:
                 events = list(await db.scalars(select(HostEarning)))
@@ -120,6 +135,7 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
                     assert events[0].recognized_at and events[0].usd_micros == 500_000
                     assert events[0].diamonds_per_usd == 1000
                     assert events[0].share_bps == 5000
+                    assert events[0].net_revenue_bps == 10_000
                 assert (await db.get(User, 12)).balance == 0
         finally:
             await engine.dispose()
@@ -230,16 +246,20 @@ def test_host_share_schema_upgrade_preserves_existing_config_and_earnings():
         db.execute(text('INSERT INTO host_settlement_config VALUES (1, 750)'))
         db.execute(text('INSERT INTO host_earnings VALUES (1, 12345), (2, -12345)'))
         _upgrade_host_shares(db)
-        assert db.execute(text('SELECT diamonds_per_usd, call_share_bps, gift_share_bps '
-                               'FROM host_settlement_config')).one() == (750, 5000, 5000)
-        db.execute(text('UPDATE host_settlement_config SET call_share_bps = 2500'))
+        assert db.execute(text('SELECT diamonds_per_usd, call_share_bps, gift_share_bps, net_revenue_bps '
+                               'FROM host_settlement_config')).one() == (750, 5000, 5000, 10_000)
+        db.execute(text('UPDATE host_settlement_config SET call_share_bps = 2500, net_revenue_bps = 8500'))
         _upgrade_host_shares(db)
-        assert db.execute(text('SELECT call_share_bps FROM host_settlement_config')).scalar_one() == 2500
-        assert db.execute(text('SELECT usd_micros, share_bps FROM host_earnings ORDER BY id')).all() == [
-            (12345, 5000), (-12345, 5000),
+        assert db.execute(text('SELECT call_share_bps, net_revenue_bps FROM host_settlement_config')).one() == (2500, 8500)
+        assert db.execute(text('SELECT usd_micros, share_bps, net_revenue_bps FROM host_earnings ORDER BY id')).all() == [
+            (12345, 5000, 10_000), (-12345, 5000, 10_000),
         ]
         with pytest.raises(IntegrityError):
             db.execute(text('UPDATE host_settlement_config SET gift_share_bps = 10001'))
+        with pytest.raises(IntegrityError):
+            db.execute(text('UPDATE host_settlement_config SET net_revenue_bps = 10001'))
+        with pytest.raises(IntegrityError):
+            db.execute(text('UPDATE host_earnings SET net_revenue_bps = -1'))
 
 
 def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(monkeypatch, tmp_path):

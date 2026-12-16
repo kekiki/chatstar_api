@@ -293,14 +293,16 @@ def _upgrade_host_shares(sync_conn):
 
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
     inspector = inspect(sync_conn)
-    for table, names in (('host_settlement_config', ('call_share_bps', 'gift_share_bps')),
-                         ('host_earnings', ('share_bps',))):
+    # Old earnings used no net-revenue adjustment, so backfill only the factor (100%).
+    for table, defaults in (
+        ('host_settlement_config', {'call_share_bps': 5000, 'gift_share_bps': 5000, 'net_revenue_bps': 10000}),
+        ('host_earnings', {'share_bps': 5000, 'net_revenue_bps': 10000}),
+    ):
         columns = {column['name'] for column in inspector.get_columns(table)}
-        for name in names:
+        for name, default in defaults.items():
             if name not in columns:
-                # Existing config and earnings (including adjustments) used 50%.
                 sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} '
-                                       f'INTEGER NOT NULL DEFAULT 5000 CHECK ({name} BETWEEN 0 AND 10000)'))
+                                       f'INTEGER NOT NULL DEFAULT {default} CHECK ({name} BETWEEN 0 AND 10000)'))
 
 
 async def init_db_tables():
