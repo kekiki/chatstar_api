@@ -6,8 +6,6 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 
-from app.config import IS_DEBUG
-
 API_ORIGIN = 'https://api-m.sandbox.paypal.com'
 
 
@@ -21,7 +19,7 @@ class Settings:
 
 
 def settings() -> Settings | None:
-    if not IS_DEBUG or os.getenv('PAYPAL_SANDBOX_ENABLED') != '1':
+    if os.getenv('PAYPAL_SANDBOX_ENABLED') != '1':
         return None
     values = [os.getenv(f'PAYPAL_{name}', '').strip() for name in (
         'CLIENT_ID', 'CLIENT_SECRET', 'MERCHANT_ID', 'WEBHOOK_ID', 'RETURN_ORIGIN',
@@ -31,8 +29,7 @@ def settings() -> Settings | None:
     try:
         origin = urlsplit(values[-1])
         if (origin.scheme != 'https' or not origin.hostname or origin.username is not None
-                or origin.path not in ('', '/') or origin.query or origin.fragment
-                or origin.hostname in {'api.chatstarapp.xyz', 'chatstarapp.xyz'}):
+                or origin.path not in ('', '/') or origin.query or origin.fragment):
             return None
     except ValueError:
         return None

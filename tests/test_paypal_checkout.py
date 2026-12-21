@@ -17,6 +17,35 @@ with patch.dict(os.environ, {
     from app.routers import orders, paypal_checkout as checkout
 
 
+class PayPalSettingsTest(unittest.TestCase):
+    environment = {
+        'ENV_MODE': 'production',
+        'PAYPAL_SANDBOX_ENABLED': '1',
+        'PAYPAL_CLIENT_ID': 'client',
+        'PAYPAL_CLIENT_SECRET': 'secret',
+        'PAYPAL_MERCHANT_ID': 'MERCHANT',
+        'PAYPAL_WEBHOOK_ID': 'webhook',
+        'PAYPAL_RETURN_ORIGIN': 'https://api.chatstarapp.xyz/',
+    }
+
+    def test_sandbox_can_use_production_api_origin(self):
+        with patch.dict(os.environ, self.environment, clear=True):
+            config = checkout.paypal.settings()
+        self.assertIsNotNone(config)
+        self.assertEqual(config.return_origin, 'https://api.chatstarapp.xyz')
+        self.assertEqual(checkout.paypal.API_ORIGIN, 'https://api-m.sandbox.paypal.com')
+
+    def test_sandbox_requires_explicit_opt_in_and_a_valid_https_origin(self):
+        for overrides in (
+            {'PAYPAL_SANDBOX_ENABLED': '0'},
+            {'PAYPAL_WEBHOOK_ID': ''},
+            {'PAYPAL_RETURN_ORIGIN': 'http://api.chatstarapp.xyz'},
+            {'PAYPAL_RETURN_ORIGIN': 'https://api.chatstarapp.xyz/api/order/paypal/return'},
+        ):
+            with self.subTest(overrides=overrides), patch.dict(os.environ, self.environment | overrides, clear=True):
+                self.assertIsNone(checkout.paypal.settings())
+
+
 class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -53,7 +82,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         })
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url='http://testserver')
         self.addAsyncCleanup(self.client.aclose)
-        self.config = checkout.paypal.Settings('client', 'secret', 'MERCHANT', 'webhook', 'https://stage.example.test')
+        self.config = checkout.paypal.Settings('client', 'secret', 'MERCHANT', 'webhook', 'https://api.chatstarapp.xyz')
         self.enterContext(patch.object(checkout.paypal, 'settings', return_value=self.config))
         self.call = self.enterContext(patch.object(checkout.paypal.Client, 'call'))
         self.notify = self.enterContext(patch.object(checkout, 'send_userinfo_assets_notification'))
@@ -72,9 +101,12 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
                                           json={'sku': 'normal', 'amount': '0.01', 'user_id': 999})
         self.assertEqual(response.status_code, 200, response.text)
         self.reference = response.json()['data']['order_no']
-        request = self.call.await_args.kwargs['body']['purchase_units'][0]
+        body = self.call.await_args.kwargs['body']
+        request = body['purchase_units'][0]
         self.assertEqual(request['amount'], {'currency_code': 'USD', 'value': '3.49'})
         self.assertEqual(request['payee']['merchant_id'], 'MERCHANT')
+        self.assertEqual(body['payment_source']['paypal']['experience_context']['return_url'],
+                         'https://api.chatstarapp.xyz/api/order/paypal/return')
         async with self.sessions.begin() as db:
             product = await db.scalar(select(Product))
             product.currency_price = 9.99
