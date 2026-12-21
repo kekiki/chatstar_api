@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -28,3 +28,6 @@ class PayPalCheckout(Base):
     environment: Mapped[str] = mapped_column(String(8), server_default='sandbox')
     amount_cents: Mapped[int] = mapped_column(Integer)
     diamonds: Mapped[int] = mapped_column(Integer)
+    benefits: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
+    vip_granted_until: Mapped[int | None] = mapped_column(Integer)
+    first_capture_started: Mapped[bool] = mapped_column(Boolean, server_default=false())

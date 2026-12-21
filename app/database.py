@@ -333,9 +333,15 @@ def _upgrade_paypal_checkouts(sync_conn):
     from sqlalchemy import inspect, text
 
     columns = {column['name'] for column in inspect(sync_conn).get_columns('paypal_checkouts')}
-    if 'environment' not in columns:
-        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
-        sync_conn.execute(text(f"ALTER TABLE paypal_checkouts ADD COLUMN{guard} environment VARCHAR(8) NOT NULL DEFAULT 'sandbox'"))
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for name, definition in {
+        'environment': "VARCHAR(8) NOT NULL DEFAULT 'sandbox'",
+        'benefits': 'JSON',
+        'vip_granted_until': 'INTEGER',
+        'first_capture_started': 'BOOLEAN NOT NULL DEFAULT FALSE',
+    }.items():
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE paypal_checkouts ADD COLUMN{guard} {name} {definition}'))
 
 
 async def init_db_tables():

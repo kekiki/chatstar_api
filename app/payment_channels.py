@@ -27,10 +27,10 @@ def enabled_channels(row: PackagePaymentChannels | None, *, paypal_ready: bool) 
 
 
 def external_channel_reward(product: Product, channel: str) -> int:
-    if channel == GOOGLE_PLAY or product.type != 0 or not isinstance(product.channel_rewards, dict):
+    if channel == GOOGLE_PLAY or not isinstance(product.channel_rewards, dict):
         return 0
     reward = product.channel_rewards.get(channel)
-    return reward if type(reward) is int and 0 <= reward <= 1_000_000 else 0
+    return reward if type(reward) is int and reward >= 0 else 0
 
 
 async def channel_descriptors(db: AsyncSession, row: PackagePaymentChannels | None, *, paypal_ready: bool):

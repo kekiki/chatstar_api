@@ -4,7 +4,7 @@ from typing import Optional
 
 class CreateOrderRequest(BaseModel):
     sku: str
-    type: int
+    type: int = Field(ge=0, le=2)
     path: Optional[str] = None
     anchor_id: Optional[int] = None
 

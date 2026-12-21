@@ -15,6 +15,7 @@ from app import google_play
 from app.google_play import GooglePlayError
 from app.logging_config import log_event
 from app.database import get_db, get_db_readonly
+from app.first_recharge import first_recharge_available
 from app.models import Order, User, Product
 from app.models.order import ORDER_STATUS_PAID, ORDER_STATUS_FAILED, ORDER_STATUS_REFUNDED, PAYPAL_PROVIDER_ID
 from app.models.payment import PayPalCheckout
@@ -65,8 +66,12 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
     package_name = request.headers.get("package-name")
     if not package_name:
         raise HTTPException(status_code=400, detail="Missing package_name header")
-    if data.type == 0 and GOOGLE_PLAY not in await package_channels(db, package_name):
+    if GOOGLE_PLAY not in await package_channels(db, package_name):
         raise HTTPException(403, "Google Play is not enabled for this package")
+    if data.type == 1:
+        account = await locked_wallet(db, user.user_id)
+        if not account or not await first_recharge_available(db, account):
+            raise HTTPException(409, 'First recharge is no longer available')
     
     now = datetime.now()
     order_no = f"{now.strftime('%Y%m%d%H%M%S')}{now.microsecond}"
@@ -104,12 +109,13 @@ async def get_user_orders(
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
     result = await db.execute(
-        base_query.add_columns(PayPalCheckout.amount_cents, PayPalCheckout.diamonds)
+        base_query.add_columns(PayPalCheckout.amount_cents, PayPalCheckout.diamonds, PayPalCheckout.benefits)
         .outerjoin(PayPalCheckout, PayPalCheckout.order_id == Order.id)
         .order_by(Order.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
     )
-    items = [dict(order.to_dict(), currency_price=cents / 100, order_diamonds=diamonds)
-             if cents is not None else order.to_dict() for order, cents, diamonds in result.all()]
+    items = [dict(order.to_dict(), currency_price=cents / 100, order_diamonds=diamonds,
+                  order_vip_days=(benefits or {}).get('vip_days', 0))
+             if cents is not None else order.to_dict() for order, cents, diamonds, benefits in result.all()]
     return {
         "code": 200,
         "data": {

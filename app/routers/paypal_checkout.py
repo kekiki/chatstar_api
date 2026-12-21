@@ -4,7 +4,7 @@ import uuid
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
@@ -12,17 +12,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import paypal
 from app.database import get_db, get_db_readonly
+from app.first_recharge import first_recharge_available
 from app.models import Order, User
 from app.models.order import ORDER_STATUS_FAILED, ORDER_STATUS_PAID, ORDER_STATUS_PENDING, ORDER_STATUS_REFUNDED, PAYPAL_PROVIDER_ID
 from app.models.payment import PackagePaymentChannels, PayPalCheckout
-from app.models.transaction import ASSET_DIAMOND, TRANSACTION_PURCHASE, TRANSACTION_REFUND
+from app.models.task import TYPE_FIRST_RECHARGE, TYPE_RECHARGE_TIMES, TYPE_UNLOCK_VIP
+from app.models.transaction import (
+    ASSET_CALL_CARD, ASSET_CHAT_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, ASSET_VIP,
+    TRANSACTION_PURCHASE, TRANSACTION_REFUND,
+)
 from app.payment_channels import PAYPAL, channel_descriptors, enabled_channels, external_channel_reward
+from app.payment_return_page import payment_page
 from app.product_selection import get_product_for_order
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction, send_userinfo_assets_notification
 from app.wallet import locked_wallet
 
 router = APIRouter(prefix='/api/order', tags=['payments'])
+SECONDS_PER_DAY = 86400
+CARD_ASSETS = {
+    'call_card_num': ASSET_CALL_CARD,
+    'match_card_num': ASSET_MATCH_CARD,
+    'chat_card_num': ASSET_CHAT_CARD,
+}
 
 
 def _payment_environment(request: Request) -> paypal.Environment:
@@ -37,6 +49,7 @@ def _payment_environment(request: Request) -> paypal.Environment:
 class CheckoutRequest(BaseModel):
     channel: str = Field(default=PAYPAL, min_length=1, max_length=64)
     sku: str = Field(min_length=1, max_length=250)
+    type: int = Field(default=0, ge=0, le=2)
     path: str | None = Field(default=None, max_length=250)
 
 
@@ -62,19 +75,47 @@ def approval_url(payload: dict, paypal_order_id: str, config: paypal.Settings) -
     raise HTTPException(502, f'{config.label} did not return a valid checkout link')
 
 
+def checkout_terms(product) -> tuple[int, int, dict[str, int]]:
+    if not product or product.currency_code != 'USD':
+        raise ValueError('External checkout requires a USD product')
+    benefits = {name: getattr(product, name) or 0 for name in ('vip_days', *CARD_ASSETS)}
+    base_diamonds = product.diamonds or 0
+    if min(base_diamonds, *benefits.values()) < 0 or (product.type == 2 and not benefits['vip_days']):
+        raise ValueError('Invalid product benefits')
+    diamonds = base_diamonds + external_channel_reward(product, PAYPAL)
+    if not diamonds and not any(benefits.values()):
+        raise ValueError('Product has no payable benefits')
+    return paypal.usd_cents(product.currency_price), diamonds, benefits
+
+
 @router.get('/channels')
 async def get_channels(
     request: Request,
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope='function'),
+    sku: str | None = Query(None, min_length=1, max_length=250),
+    type: int = Query(0, ge=0, le=2),
 ):
+    data = {'channels': []}
+    if sku is not None:
+        data['product_type'] = type
     if user.is_review:
-        return {'code': 200, 'data': {'channels': []}}
+        return {'code': 200, 'data': data}
     package_name = request.headers.get('package-name', '')
     environment = _payment_environment(request)
     row = await db.get(PackagePaymentChannels, package_name)
-    channels = await channel_descriptors(db, row, paypal_ready=paypal.settings(environment) is not None)
-    return {'code': 200, 'data': {'channels': channels}}
+    paypal_ready = paypal.settings(environment) is not None
+    if sku is not None:
+        product = await get_product_for_order(db, Order(package_name=package_name, sku=sku, type=type))
+        if not product or (type == 1 and not await first_recharge_available(db, user)):
+            return {'code': 200, 'data': data}
+        if paypal_ready:
+            try:
+                checkout_terms(product)
+            except ValueError:
+                paypal_ready = False
+    data['channels'] = await channel_descriptors(db, row, paypal_ready=paypal_ready)
+    return {'code': 200, 'data': data}
 
 
 @router.post('/external/create')
@@ -95,24 +136,23 @@ async def create_checkout(
 
     reference = uuid.uuid4().hex
     now = int(time.time())
-    order = Order(package_name=package_name, user_id=user.user_id, sku=data.sku, type=0,
+    order = Order(package_name=package_name, user_id=user.user_id, sku=data.sku, type=data.type,
                   order_no=reference, transaction_no=reference, path=data.path, currency_code='USD',
                   pp_id=PAYPAL_PROVIDER_ID, pp_type=config.label, order_status=ORDER_STATUS_PENDING,
                   created_time=now, updated_time=now, agent=request.headers.get('user-agent', ''))
     product = await get_product_for_order(db, order)
-    if (not product or product.currency_code != 'USD' or not product.diamonds or product.diamonds <= 0
-            or any((product.vip_days, product.call_card_num, product.match_card_num, product.chat_card_num))):
-        raise HTTPException(400, 'Only ordinary USD diamond packages are supported by PayPal')
     try:
-        amount_cents = paypal.usd_cents(product.currency_price)
-    except ValueError:
-        raise HTTPException(409, 'Invalid diamond package price') from None
-    diamonds = product.diamonds + external_channel_reward(product, PAYPAL)
+        amount_cents, diamonds, benefits = checkout_terms(product)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    if data.type == 1 and not await first_recharge_available(db, user):
+        raise HTTPException(409, 'First recharge is no longer available')
+    product_title = ('diamonds', 'first recharge', 'VIP')[data.type]
     callback_origin = f'{config.return_origin}{config.callback_prefix}'
     body = {
         'intent': 'CAPTURE',
         'purchase_units': [{
-            'reference_id': reference, 'custom_id': reference, 'description': f'ChatStar diamonds ({config.label})',
+            'reference_id': reference, 'custom_id': reference, 'description': f'ChatStar {product_title} ({config.label})',
             'payee': {'merchant_id': config.merchant_id},
             'amount': {'currency_code': 'USD', 'value': paypal.usd(amount_cents)},
         }],
@@ -131,7 +171,7 @@ async def create_checkout(
     db.add(order)
     await db.flush()
     db.add(PayPalCheckout(order_id=order.id, paypal_order_id=paypal_order_id, environment=config.environment,
-                          amount_cents=amount_cents, diamonds=diamonds))
+                          amount_cents=amount_cents, diamonds=diamonds, benefits=benefits))
     return {'code': 200, 'data': {'order_no': reference, 'checkout_url': checkout_url}}
 
 
@@ -145,14 +185,33 @@ async def checkout_for(db: AsyncSession, environment: paypal.Environment, *,
                              .where(condition, PayPalCheckout.environment == environment))).one_or_none()
 
 
-async def apply_capture(db: AsyncSession, order_id: int, payload: dict, config: paypal.Settings):
+async def lock_checkout(db: AsyncSession, order_id: int):
     if db.get_bind().dialect.name == 'sqlite':
         await db.execute(update(PayPalCheckout).where(PayPalCheckout.order_id == order_id)
                          .values(amount_cents=PayPalCheckout.amount_cents).execution_options(synchronize_session=False))
-    checkout, order = (await db.execute(
+    return (await db.execute(
         select(PayPalCheckout, Order).join(Order, PayPalCheckout.order_id == Order.id)
         .where(PayPalCheckout.order_id == order_id).with_for_update().execution_options(populate_existing=True)
     )).one()
+
+
+async def reserve_first_capture(db: AsyncSession, order_id: int) -> bool:
+    checkout, order = await lock_checkout(db, order_id)
+    if order.order_status != ORDER_STATUS_PENDING:
+        return False
+    if not checkout.first_capture_started:
+        account = await locked_wallet(db, order.user_id)
+        if not account or not await first_recharge_available(db, account, order_id=order_id):
+            order.order_status = ORDER_STATUS_FAILED
+            order.updated_time = int(time.time())
+            return False
+        checkout.first_capture_started = True
+    await db.commit()
+    return True
+
+
+async def apply_capture(db: AsyncSession, order_id: int, payload: dict, config: paypal.Settings):
+    checkout, order = await lock_checkout(db, order_id)
     if order.order_status == ORDER_STATUS_REFUNDED:
         return None
 
@@ -190,16 +249,32 @@ async def apply_capture(db: AsyncSession, order_id: int, payload: dict, config: 
     user = await locked_wallet(db, order.user_id)
     if user is None:
         raise HTTPException(404, 'Checkout account not found')
+    from app.routers.tasks import add_task_progress
+
+    await add_task_progress(db, user.user_id, TYPE_UNLOCK_VIP if order.isVip() else TYPE_RECHARGE_TIMES)
+    if order.type == 1 or (checkout.diamonds and not user.total):
+        await add_task_progress(db, user.user_id, TYPE_FIRST_RECHARGE)
     order.order_status = ORDER_STATUS_PAID
     order.updated_time = int(time.time())
-    user.balance = (user.balance or 0) + checkout.diamonds
-    user.total = (user.total or 0) + checkout.diamonds
-    await add_transaction(user, checkout.diamonds, ASSET_DIAMOND, TRANSACTION_PURCHASE, db, notify=False)
+    benefits = checkout.benefits or {}
+    if checkout.diamonds:
+        user.balance = (user.balance or 0) + checkout.diamonds
+        user.total = (user.total or 0) + checkout.diamonds
+        await add_transaction(user, checkout.diamonds, ASSET_DIAMOND, TRANSACTION_PURCHASE, db, notify=False)
+    if days := benefits.get('vip_days', 0):
+        user.vip_expire_time = max(user.vip_expire_time or 0, order.updated_time) + days * SECONDS_PER_DAY
+        checkout.vip_granted_until = user.vip_expire_time
+        await add_transaction(user, days, ASSET_VIP, TRANSACTION_PURCHASE, db, notify=False)
+    for name, asset in CARD_ASSETS.items():
+        if amount := benefits.get(name, 0):
+            setattr(user, name, (getattr(user, name) or 0) + amount)
+            await add_transaction(user, amount, asset, TRANSACTION_PURCHASE, db, notify=False)
     return user
 
 
 async def refund_checkout(db: AsyncSession, checkout: PayPalCheckout, order: Order):
     user = None
+    now = int(time.time())
     if order.order_status == ORDER_STATUS_PAID:
         user = await locked_wallet(db, order.user_id)
         if user is not None:
@@ -207,8 +282,23 @@ async def refund_checkout(db: AsyncSession, checkout: PayPalCheckout, order: Ord
             if revoked:
                 user.balance -= revoked
                 await add_transaction(user, -revoked, ASSET_DIAMOND, TRANSACTION_REFUND, db, notify=False)
+            benefits = checkout.benefits or {}
+            vip_seconds = min(
+                benefits.get('vip_days', 0) * SECONDS_PER_DAY,
+                max(0, (checkout.vip_granted_until or 0) - now),
+                max(0, (user.vip_expire_time or 0) - now),
+            )
+            if vip_seconds:
+                user.vip_expire_time -= vip_seconds
+                days_revoked = (vip_seconds + SECONDS_PER_DAY - 1) // SECONDS_PER_DAY
+                await add_transaction(user, -days_revoked, ASSET_VIP, TRANSACTION_REFUND, db, notify=False)
+            for name, asset in CARD_ASSETS.items():
+                amount = min(max(0, getattr(user, name) or 0), benefits.get(name, 0))
+                if amount:
+                    setattr(user, name, getattr(user, name) - amount)
+                    await add_transaction(user, -amount, asset, TRANSACTION_REFUND, db, notify=False)
     order.order_status = ORDER_STATUS_REFUNDED
-    order.updated_time = int(time.time())
+    order.updated_time = now
     return user
 
 
@@ -264,18 +354,21 @@ async def process_webhook(request: Request, background: BackgroundTasks, db: Asy
         checkout, order = match
         if order.order_status == ORDER_STATUS_REFUNDED:
             return {'received': True}
+        order_id, order_no = order.id, order.order_no
         path = f'/v2/checkout/orders/{checkout.paypal_order_id}'
         payload = await client.call('GET', path)
         if event_type == 'CHECKOUT.ORDER.APPROVED' and payload.get('status') == 'APPROVED':
+            if order.type == 1 and not await reserve_first_capture(db, order_id):
+                return {'received': True}
             try:
-                await client.call('POST', f'{path}/capture', request_id=f'{order.order_no}-cap', body={})
+                await client.call('POST', f'{path}/capture', request_id=f'{order_no}-cap', body={})
             except HTTPException:
                 payload = await client.call('GET', path)
                 if payload.get('status') != 'COMPLETED':
                     raise
             else:
                 payload = await client.call('GET', path)
-        user = await apply_capture(db, order.id, payload, config)
+        user = await apply_capture(db, order_id, payload, config)
         if user is not None:
             await db.commit()
             await db.refresh(user)
@@ -285,30 +378,19 @@ async def process_webhook(request: Request, background: BackgroundTasks, db: Asy
 
 @router.get('/paypal/return', response_class=HTMLResponse, include_in_schema=False)
 async def return_page():
-    return payment_page('Payment submitted. Return to ChatStar and check your balance or order history.')
+    return payment_page()
 
 
 @router.get('/paypal/cancel', response_class=HTMLResponse, include_in_schema=False)
 async def cancel_page():
-    return payment_page('Checkout was closed. Return to ChatStar to check your order or try again.')
+    return payment_page(cancelled=True)
 
 
 @router.get('/paypal/live/return', response_class=HTMLResponse, include_in_schema=False)
 async def live_return_page():
-    return payment_page('Payment submitted. Return to ChatStar and check your balance or order history.', live=True)
+    return payment_page(live=True)
 
 
 @router.get('/paypal/live/cancel', response_class=HTMLResponse, include_in_schema=False)
 async def live_cancel_page():
-    return payment_page('Checkout was closed. Return to ChatStar to check your order or try again.', live=True)
-
-
-def payment_page(message: str, *, live: bool = False) -> HTMLResponse:
-    title = 'ChatStar · PayPal' if live else 'ChatStar · PayPal Sandbox'
-    return HTMLResponse(
-        '<!doctype html><html lang="en"><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f'<title>{title}</title><main><h1>{title}</h1><p>{message}</p></main></html>',
-        headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
-                 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"},
-    )
+    return payment_page(live=True, cancelled=True)

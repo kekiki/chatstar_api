@@ -72,12 +72,12 @@ OPENAI_MODEL=gpt-4o-mini
 
 经验证的 Google `sub` 会写入唯一字段 `google_login_subject`，并发注册会复用已创建的账号。历史 `google_id` 重复时保留原记录且拒绝自动绑定，需人工核实归属后处理，不自动合并余额或资料。
 
-## 普通钻石支付渠道与 PayPal
+## 商品支付渠道与 PayPal
 
-- Admin → 支付渠道：按包名勾选渠道并调整显示顺序，不读取版本号。未配置沿用 Google Play；清空勾选后保存会暂停普通钻石充值。配置了渠道但当前不可用时不自动切换。首充、VIP 和已创建的 Google 订单验单不变。升级后重启 API 和 Admin，旧模式会自动迁移为列表。
-- 在「支付渠道」保存各渠道共用的 HTTPS Logo URL；留空则使用默认图标。`/api/order/channels` 返回渠道对象列表（`id`、`title`、可选 `icon_url`）；客户端不用内置第三方品牌。
-- Admin → 商品配置 → 新增／编辑普通钻石商品：为每个 SKU 分别填写各第三方渠道的奖励，`/api/order/products` 以 `channel_rewards` 返回。未填为 0，不叠加 Google Play 的 `reward_diamonds`。旧包级奖励不再使用，需按商品重新配置。外部订单创建时锁定总钻石数，之后修改配置不影响已有订单或退款。
-- 外部支付渠道按包名生效，`com.example.abtest` 和 `com.chatstar.kekiki` 都可以配置。为目标包准备纯钻石 USD 商品并勾选对应渠道；不要让 Sandbox 长期开在正式数据库上：模拟付款同样会发钻。
+- Admin → 支付渠道：按包名配置普通钻石、首充和 VIP 的渠道和展示顺序，不读取版本号。未配置沿用 Google Play；清空后暂停新订单，无碍已有订单验单和退款。依次更新 API（自动加列）、后台和 App。
+- 在「支付渠道」从 R2 `defaults/channels/` 选择渠道 Logo。`/api/order/channels` 带 `sku`、`type` 时按具体商品返回可用渠道及 `product_type`，第三方只展示有效 USD 商品。VIP 须配置有效天数，为一次性购买，不是自动续订。
+- Admin → 商品配置：每个 SKU、商品类型可分别设第三方奖励；未填为 0，不叠加 Google Play 奖励。外部订单锁定价格、钻石、VIP 天数和卡券；确认后发放，全额退款仅回收剩余权益。首充下单和外部扣款前检查资格；已验证扣款的历史订单继续履行。
+- `com.example.abtest` 和 `com.chatstar.kekiki` 都可配置。不要让 Sandbox 长期开在正式数据库上：模拟付款也会发放权益。
 - **Sandbox：** 在 Sandbox 应用下注册 `https://<API域名>/api/order/paypal/webhook`。API 配置 `PAYPAL_SANDBOX_ENABLED=1`、`PAYPAL_CLIENT_ID`、`PAYPAL_CLIENT_SECRET`、`PAYPAL_MERCHANT_ID`、`PAYPAL_WEBHOOK_ID`、`PAYPAL_RETURN_ORIGIN=https://<API域名>`。使用 Sandbox Personal 买家。
 - **Live：** 用已具备正式收款资格的 Business 账户和 Live REST 应用，单独注册 `https://<API域名>/api/order/paypal/live/webhook`。只在后端配置 `PAYPAL_LIVE_CLIENT_ID`、`PAYPAL_LIVE_CLIENT_SECRET`、`PAYPAL_LIVE_MERCHANT_ID`（正式商家的 Merchant ID，不是账号邮箱或 Webhook ID）、`PAYPAL_LIVE_WEBHOOK_ID`、`PAYPAL_LIVE_RETURN_ORIGIN=https://<API域名>`。检查完再设置 `PAYPAL_LIVE_ENABLED=1`；之后可以关掉这个开关暂停新下单，保留 Live 凭证和 Webhook 继续处理已创建订单及退款。不需要修改 `ENV_MODE`，不要把密钥提交到 Git。
 - 两个 Webhook 分别订阅 `CHECKOUT.ORDER.APPROVED`、`PAYMENT.CAPTURE.COMPLETED`、`PAYMENT.CAPTURE.PENDING`、`PAYMENT.CAPTURE.DECLINED`、`PAYMENT.CAPTURE.REFUNDED` 和 `PAYMENT.CAPTURE.REVERSED`。客户端通过通用请求头 `X-ChatStar-Payment-Environment: live` 选择正式环境；不带请求头默认 Sandbox，不会回退到另一环境。旧订单迁移为 Sandbox，Live 与 Sandbox 的验签和订单查询互不混用。
