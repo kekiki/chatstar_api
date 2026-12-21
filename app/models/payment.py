@@ -10,6 +10,14 @@ class PackagePaymentChannels(Base):
     package_name: Mapped[str] = mapped_column(String(100), primary_key=True)
     mode: Mapped[str] = mapped_column(String(16))
     channels: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True))
+    channel_rewards: Mapped[dict[str, int] | None] = mapped_column(JSON(none_as_null=True))
+
+
+class PaymentChannelLogo(Base):
+    __tablename__ = 'payment_channel_logos'
+
+    channel: Mapped[str] = mapped_column(String(64), primary_key=True)
+    icon_url: Mapped[str] = mapped_column(String(2048))
 
 
 class PayPalCheckout(Base):

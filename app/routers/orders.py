@@ -104,12 +104,12 @@ async def get_user_orders(
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
     result = await db.execute(
-        base_query.add_columns(PayPalCheckout.amount_cents)
+        base_query.add_columns(PayPalCheckout.amount_cents, PayPalCheckout.diamonds)
         .outerjoin(PayPalCheckout, PayPalCheckout.order_id == Order.id)
         .order_by(Order.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
     )
-    items = [dict(order.to_dict(), currency_price=cents / 100) if cents is not None else order.to_dict()
-             for order, cents in result.all()]
+    items = [dict(order.to_dict(), currency_price=cents / 100, order_diamonds=diamonds)
+             if cents is not None else order.to_dict() for order, cents, diamonds in result.all()]
     return {
         "code": 200,
         "data": {

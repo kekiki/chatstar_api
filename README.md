@@ -75,7 +75,8 @@ OPENAI_MODEL=gpt-4o-mini
 ## 普通钻石支付渠道与 PayPal
 
 - Admin → 应用配置 → 钻石充值渠道：按包名勾选渠道并调整显示顺序，不读取版本号。未配置沿用 Google Play；清空勾选后保存会暂停普通钻石充值。配置了渠道但当前不可用时不自动切换。首充、VIP 和已创建的 Google 订单验单不变。升级后重启 API 和 Admin，旧模式会自动迁移为列表。
-- `/api/order/channels` 返回渠道对象列表（`id`、`title`，可选 `icon_url`）；客户端只按对象和外部支付链接处理，不在包内写死第三方支付名称或 Logo。
+- 在同一区块保存各渠道共用的 HTTPS Logo URL；留空则使用默认图标。`/api/order/channels` 返回渠道对象列表（`id`、`title`、可选 `icon_url`，外部渠道另有 `reward_diamonds`）；客户端不用内置第三方品牌。
+- 商品的 `reward_diamonds` 仅用于 Google Play。外部渠道的普通充值奖励按包名、渠道配置为每笔固定数量，未填为 0；下单时锁定总钻石数，之后修改配置不影响已有订单或退款。
 - 外部支付渠道按包名生效，`com.example.abtest` 和 `com.chatstar.kekiki` 都可以配置。为目标包准备纯钻石 USD 商品并勾选对应渠道；不要让 Sandbox 长期开在正式数据库上：模拟付款同样会发钻。
 - **Sandbox：** 在 Sandbox 应用下注册 `https://<API域名>/api/order/paypal/webhook`。API 配置 `PAYPAL_SANDBOX_ENABLED=1`、`PAYPAL_CLIENT_ID`、`PAYPAL_CLIENT_SECRET`、`PAYPAL_MERCHANT_ID`、`PAYPAL_WEBHOOK_ID`、`PAYPAL_RETURN_ORIGIN=https://<API域名>`。使用 Sandbox Personal 买家。
 - **Live：** 用已具备正式收款资格的 Business 账户和 Live REST 应用，单独注册 `https://<API域名>/api/order/paypal/live/webhook`。只在后端配置 `PAYPAL_LIVE_CLIENT_ID`、`PAYPAL_LIVE_CLIENT_SECRET`、`PAYPAL_LIVE_MERCHANT_ID`（正式商家的 Merchant ID，不是账号邮箱或 Webhook ID）、`PAYPAL_LIVE_WEBHOOK_ID`、`PAYPAL_LIVE_RETURN_ORIGIN=https://<API域名>`。检查完再设置 `PAYPAL_LIVE_ENABLED=1`；之后可以关掉这个开关暂停新下单，保留 Live 凭证和 Webhook 继续处理已创建订单及退款。不需要修改 `ENV_MODE`，不要把密钥提交到 Git。

@@ -309,9 +309,10 @@ def _upgrade_package_payment_channels(sync_conn):
     from sqlalchemy import JSON, bindparam, inspect, text
 
     columns = {column['name'] for column in inspect(sync_conn).get_columns('package_payment_channels')}
-    if 'channels' not in columns:
-        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
-        sync_conn.execute(text(f'ALTER TABLE package_payment_channels ADD COLUMN{guard} channels JSON'))
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for column in ('channels', 'channel_rewards'):
+        if column not in columns:
+            sync_conn.execute(text(f'ALTER TABLE package_payment_channels ADD COLUMN{guard} {column} JSON'))
     update = text('''UPDATE package_payment_channels SET channels = :channels
                      WHERE channels IS NULL AND mode = :mode''').bindparams(bindparam('channels', type_=JSON))
     for mode, channels in {'google_play': ['google_play'], 'paypal': ['paypal'], 'both': ['google_play', 'paypal']}.items():

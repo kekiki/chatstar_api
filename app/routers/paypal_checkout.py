@@ -14,9 +14,9 @@ from app import paypal
 from app.database import get_db, get_db_readonly
 from app.models import Order, User
 from app.models.order import ORDER_STATUS_FAILED, ORDER_STATUS_PAID, ORDER_STATUS_PENDING, ORDER_STATUS_REFUNDED, PAYPAL_PROVIDER_ID
-from app.models.payment import PayPalCheckout
+from app.models.payment import PackagePaymentChannels, PayPalCheckout
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_PURCHASE, TRANSACTION_REFUND
-from app.payment_channels import PAYPAL, channel_descriptors, package_channels
+from app.payment_channels import PAYPAL, channel_descriptors, enabled_channels, external_channel_reward
 from app.product_selection import get_product_for_order
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction, send_userinfo_assets_notification
@@ -72,8 +72,9 @@ async def get_channels(
         return {'code': 200, 'data': {'channels': []}}
     package_name = request.headers.get('package-name', '')
     environment = _payment_environment(request)
-    channels = await package_channels(db, package_name, paypal_ready=paypal.settings(environment) is not None)
-    return {'code': 200, 'data': {'channels': channel_descriptors(channels)}}
+    row = await db.get(PackagePaymentChannels, package_name)
+    channels = await channel_descriptors(db, row, paypal_ready=paypal.settings(environment) is not None)
+    return {'code': 200, 'data': {'channels': channels}}
 
 
 @router.post('/external/create')
@@ -87,8 +88,9 @@ async def create_checkout(
     environment = _payment_environment(request)
     config = require_settings(environment)
     package_name = request.headers.get('package-name')
+    row = await db.get(PackagePaymentChannels, package_name) if package_name else None
     if (data.channel != PAYPAL or user.is_anchor
-            or PAYPAL not in await package_channels(db, package_name, paypal_ready=True)):
+            or PAYPAL not in enabled_channels(row, paypal_ready=True)):
         raise HTTPException(403, 'Payment channel is not available for this package')
 
     reference = uuid.uuid4().hex
@@ -105,7 +107,7 @@ async def create_checkout(
         amount_cents = paypal.usd_cents(product.currency_price)
     except ValueError:
         raise HTTPException(409, 'Invalid diamond package price') from None
-    diamonds = product.diamonds + max(product.reward_diamonds or 0, 0)
+    diamonds = product.diamonds + external_channel_reward(row, PAYPAL)
     callback_origin = f'{config.return_origin}{config.callback_prefix}'
     body = {
         'intent': 'CAPTURE',

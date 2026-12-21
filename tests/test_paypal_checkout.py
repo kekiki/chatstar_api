@@ -14,7 +14,7 @@ with patch.dict(os.environ, {
 }), patch('dotenv.load_dotenv'):
     from app.database import Base, _upgrade_package_payment_channels, _upgrade_paypal_checkouts, get_db, get_db_readonly
     from app.models import Order, Product, Transaction, User
-    from app.models.payment import PackagePaymentChannels, PayPalCheckout
+    from app.models.payment import PackagePaymentChannels, PayPalCheckout, PaymentChannelLogo
     from app.routers import orders, paypal_checkout as checkout
 
 
@@ -110,18 +110,18 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         self.call = self.enterContext(patch.object(checkout.paypal.Client, 'call'))
         self.notify = self.enterContext(patch.object(checkout, 'send_userinfo_assets_notification'))
 
-    async def configure(self, channels, package_name=None):
+    async def configure(self, channels, package_name=None, rewards=None):
         async with self.sessions.begin() as db:
             await db.merge(PackagePaymentChannels(package_name=package_name or self.pkg,
-                                                  mode='disabled', channels=channels))
+                                                  mode='disabled', channels=channels, channel_rewards=rewards))
 
-    async def create_checkout(self):
-        await self.configure(['paypal'])
+    async def create_checkout(self, rewards=None):
+        await self.configure(['paypal'], rewards=rewards)
         self.call.return_value = {'id': 'PAYPALORDER', 'links': [
             {'rel': 'payer-action', 'href': 'https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER'},
         ]}
         response = await self.client.post('/api/order/paypal/create', headers=self.headers,
-                                          json={'sku': 'normal', 'amount': '0.01', 'user_id': 999})
+                                          json={'sku': 'normal', 'amount': '0.01', 'user_id': 999, 'reward_diamonds': 999})
         self.assertEqual(response.status_code, 200, response.text)
         self.reference = response.json()['data']['order_no']
         body = self.call.await_args.kwargs['body']
@@ -198,6 +198,23 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
                                                 json={'sku': 'normal', 'channel': 'paypal'})
         self.assertEqual(external_order.status_code, 200, external_order.text)
 
+    async def test_channel_logos_are_shared_and_rewards_are_per_package(self):
+        async with self.sessions.begin() as db:
+            db.add(PaymentChannelLogo(channel='paypal', icon_url='https://example.test/images/payment.png'))
+        await self.configure(['paypal', 'google_play'], rewards={'paypal': 27, 'google_play': 100})
+        await self.configure(['paypal'], 'com.chatstar.kekiki')
+
+        response = await self.client.get('/api/order/channels', headers=self.headers)
+        logo = 'https://example.test/images/payment.png'
+        self.assertEqual(response.json()['data']['channels'], [
+            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo, 'reward_diamonds': 27},
+            {'id': 'google_play', 'title': 'Google Play'},
+        ])
+        response = await self.client.get('/api/order/channels', headers={'package-name': 'com.chatstar.kekiki'})
+        self.assertEqual(response.json()['data']['channels'], [
+            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo, 'reward_diamonds': 0},
+        ])
+
     async def test_live_order_rejects_sandbox_approval_links_and_webhooks(self):
         await self.configure(['paypal'])
         headers = self.headers | {'X-ChatStar-PayPal-Environment': 'live'}
@@ -242,7 +259,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.call.await_args_list[0].kwargs['body']['webhook_id'], 'live-hook')
         self.call.assert_any_await('POST', '/v2/checkout/orders/LIVEORDER/capture', request_id=f'{order_no}-cap', body={})
-        await self.assert_wallet(120, [110])
+        await self.assert_wallet(110, [100])
 
     async def test_legacy_paypal_orders_keep_sandbox_environment_on_upgrade(self):
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -271,11 +288,14 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
             rows = {row.package_name: row for row in await db.scalars(select(PackagePaymentChannels))}
             self.assertEqual({package: row.channels for package, row in rows.items()}, legacy)
             rows['both'].channels = ['paypal', 'google_play']
+            rows['both'].channel_rewards = {'paypal': 27}
         async with engine.begin() as conn:
             await conn.run_sync(_upgrade_package_payment_channels)
             await conn.run_sync(_upgrade_package_payment_channels)
         async with async_sessionmaker(engine)() as db:
-            self.assertEqual((await db.get(PackagePaymentChannels, 'both')).channels, ['paypal', 'google_play'])
+            row = await db.get(PackagePaymentChannels, 'both')
+            self.assertEqual(row.channels, ['paypal', 'google_play'])
+            self.assertEqual(row.channel_rewards, {'paypal': 27})
 
     async def test_return_page_and_invalid_signature_do_not_credit(self):
         await self.create_checkout()
@@ -292,16 +312,18 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_wallet(10, [])
 
     async def test_duplicate_capture_and_full_refund_are_idempotent(self):
-        await self.create_checkout()
+        await self.create_checkout(rewards={'paypal': 27})
+        await self.configure(['paypal'], rewards={'paypal': 999})
         self.assertEqual((await self.provider_event()).status_code, 200)
         self.assertEqual((await self.provider_event()).status_code, 200)
-        await self.assert_wallet(120, [110])
+        await self.assert_wallet(137, [127])
         self.notify.assert_awaited_once()
         order_history = await self.client.get('/api/user/orders', headers=self.headers)
         self.assertEqual(order_history.json()['data']['items'][0]['currency_price'], 3.49)
+        self.assertEqual(order_history.json()['data']['items'][0]['order_diamonds'], 127)
         for _attempt in range(2):
             self.assertEqual((await self.provider_event('REFUNDED', event_type='PAYMENT.CAPTURE.REFUNDED')).status_code, 200)
-        await self.assert_wallet(10, [110, -110])
+        await self.assert_wallet(10, [127, -127])
         async with self.sessions() as db:
             self.assertEqual(await db.scalar(select(Order.order_status)), 3)
             self.assertEqual(await db.scalar(select(PayPalCheckout.capture_id)), 'CAPTURE')
@@ -322,7 +344,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.call.assert_any_await('POST', '/v2/checkout/orders/PAYPALORDER/capture',
                                    request_id=f'{self.reference}-cap', body={})
-        await self.assert_wallet(120, [110])
+        await self.assert_wallet(110, [100])
 
     async def test_paypal_order_cannot_use_google_verify(self):
         await self.create_checkout()
