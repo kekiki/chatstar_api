@@ -1,5 +1,6 @@
 import os
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import httpx
@@ -11,7 +12,7 @@ with patch.dict(os.environ, {
     'ENV_MODE': 'develop', 'DATABASE_URL': 'postgresql://test:test@localhost/test', 'SECRET_KEY': 'test-key',
     **{f'R2_{name}': 'test' for name in ('ACCESS_KEY', 'SECRET_KEY', 'ACCOUNT_ID', 'BUCKET_NAME', 'ENDPOINT', 'PUBLIC_DOMAIN')},
 }), patch('dotenv.load_dotenv'):
-    from app.database import Base, _upgrade_package_payment_channels, get_db, get_db_readonly
+    from app.database import Base, _upgrade_package_payment_channels, _upgrade_paypal_checkouts, get_db, get_db_readonly
     from app.models import Order, Product, Transaction, User
     from app.models.payment import PackagePaymentChannels, PayPalCheckout
     from app.routers import orders, paypal_checkout as checkout
@@ -45,6 +46,24 @@ class PayPalSettingsTest(unittest.TestCase):
             with self.subTest(overrides=overrides), patch.dict(os.environ, self.environment | overrides, clear=True):
                 self.assertIsNone(checkout.paypal.settings())
 
+    def test_live_uses_distinct_settings_and_can_keep_processing_webhooks_while_sales_are_paused(self):
+        with patch.dict(os.environ, self.environment, clear=True):
+            self.assertIsNone(checkout.paypal.settings('live', for_webhook=True))
+            os.environ.update({
+                'PAYPAL_LIVE_CLIENT_ID': 'live-client',
+                'PAYPAL_LIVE_CLIENT_SECRET': 'live-secret',
+                'PAYPAL_LIVE_MERCHANT_ID': 'LIVE-MERCHANT',
+                'PAYPAL_LIVE_WEBHOOK_ID': 'live-hook',
+                'PAYPAL_LIVE_RETURN_ORIGIN': 'https://api.chatstarapp.xyz',
+            })
+            self.assertIsNone(checkout.paypal.settings('live'))
+            self.assertEqual(checkout.paypal.settings('live', for_webhook=True).webhook_id, 'live-hook')
+            os.environ['PAYPAL_LIVE_ENABLED'] = '1'
+            live = checkout.paypal.settings('live')
+            self.assertEqual(live.api_origin, 'https://api-m.paypal.com')
+            self.assertEqual(live.client_id, 'live-client')
+            self.assertEqual(checkout.paypal.settings().client_id, 'client')
+
 
 class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -53,7 +72,8 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         self.sessions = async_sessionmaker(engine)
-        self.pkg = checkout.PAYPAL_TEST_PACKAGE
+        self.pkg = 'com.example.abtest'
+        self.review_user = False
         self.headers = {'package-name': self.pkg}
         self.signature_headers = {f'paypal-{name}': 'test' for name in (
             'auth-algo', 'cert-url', 'transmission-id', 'transmission-sig', 'transmission-time',
@@ -71,7 +91,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
                 await db.commit()
 
         async def user_override():
-            return User(user_id=42, package_name=self.pkg, is_anchor=False)
+            return User(user_id=42, package_name=self.pkg, is_anchor=False, is_review=self.review_user)
 
         api = FastAPI()
         api.include_router(checkout.router)
@@ -83,7 +103,10 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url='http://testserver')
         self.addAsyncCleanup(self.client.aclose)
         self.config = checkout.paypal.Settings('client', 'secret', 'MERCHANT', 'webhook', 'https://api.chatstarapp.xyz')
-        self.enterContext(patch.object(checkout.paypal, 'settings', return_value=self.config))
+        self.live_config = replace(self.config, environment='live', webhook_id='live-hook', merchant_id='LIVEMERCHANT')
+        self.settings = self.enterContext(patch.object(checkout.paypal, 'settings', side_effect=
+                                                       lambda environment='sandbox', **_: self.live_config
+                                                       if environment == 'live' else self.config))
         self.call = self.enterContext(patch.object(checkout.paypal.Client, 'call'))
         self.notify = self.enterContext(patch.object(checkout, 'send_userinfo_assets_notification'))
 
@@ -140,7 +163,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
     async def test_channel_defaults_package_boundary_and_disabled(self):
         async def channels(package_name):
             result = await self.client.get('/api/order/channels', headers={'package-name': package_name})
-            return result.json()['data']['channels']
+            return [channel['id'] for channel in result.json()['data']['channels']]
 
         self.assertEqual(await channels(self.pkg), ['google_play'])
         await self.configure(['paypal', 'future_channel', 'google_play'])
@@ -148,11 +171,89 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(checkout.paypal, 'settings', return_value=None):
             self.assertEqual(await channels(self.pkg), ['google_play'])
         await self.configure(['paypal', 'google_play'], 'com.chatstar.kekiki')
-        self.assertEqual(await channels('com.chatstar.kekiki'), ['google_play'])
+        self.assertEqual(await channels('com.chatstar.kekiki'), ['paypal', 'google_play'])
         await self.configure([])
         self.assertEqual(await channels(self.pkg), [])
         denied = await self.client.post('/api/order/create', headers=self.headers, json={'sku': 'normal', 'type': 0})
         self.assertEqual(denied.status_code, 403)
+
+    async def test_review_user_gets_no_channels_but_can_create_orders(self):
+        self.review_user = True
+        response = await self.client.get('/api/order/channels', headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {'code': 200, 'data': {'channels': []}})
+
+        await self.configure(['google_play', 'paypal'])
+        response = await self.client.get('/api/order/channels', headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {'code': 200, 'data': {'channels': []}})
+
+        google_order = await self.client.post('/api/order/create', headers=self.headers,
+                                              json={'sku': 'normal', 'type': 0})
+        self.assertEqual(google_order.status_code, 200, google_order.text)
+        self.call.return_value = {'id': 'REVIEWORDER', 'links': [
+            {'rel': 'payer-action', 'href': 'https://www.sandbox.paypal.com/checkoutnow?token=REVIEWORDER'},
+        ]}
+        external_order = await self.client.post('/api/order/external/create', headers=self.headers,
+                                                json={'sku': 'normal', 'channel': 'paypal'})
+        self.assertEqual(external_order.status_code, 200, external_order.text)
+
+    async def test_live_order_rejects_sandbox_approval_links_and_webhooks(self):
+        await self.configure(['paypal'])
+        headers = self.headers | {'X-ChatStar-PayPal-Environment': 'live'}
+        url = '/api/order/paypal/create'
+        self.call.return_value = {'id': 'LIVEORDER', 'links': [
+            {'rel': 'payer-action', 'href': 'https://www.sandbox.paypal.com/checkoutnow?token=LIVEORDER'},
+        ]}
+        response = await self.client.post(url, headers=headers, json={'sku': 'normal'})
+        self.assertEqual(response.status_code, 502)
+        self.call.return_value['links'][0]['href'] = 'https://www.paypal.com/checkoutnow?token=LIVEORDER'
+        response = await self.client.post(url, headers=headers, json={'sku': 'normal'})
+        self.assertEqual(response.status_code, 200, response.text)
+        order_no = response.json()['data']['order_no']
+        body = self.call.await_args.kwargs['body']
+        self.assertEqual(body['purchase_units'][0]['payee']['merchant_id'], 'LIVEMERCHANT')
+        self.assertEqual(body['payment_source']['paypal']['experience_context']['return_url'],
+                         'https://api.chatstarapp.xyz/api/order/paypal/live/return')
+        async with self.sessions() as db:
+            self.assertEqual(await db.scalar(select(PayPalCheckout.environment)), 'live')
+            self.assertEqual(await db.scalar(select(Order.pp_type)), 'PayPal Live')
+
+        event = {'event_type': 'CHECKOUT.ORDER.APPROVED', 'resource': {'id': 'LIVEORDER'}}
+        self.call.reset_mock()
+        self.call.return_value = {'verification_status': 'SUCCESS'}
+        response = await self.client.post('/api/order/paypal/webhook', headers=self.signature_headers, json=event)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.call.assert_awaited_once()
+        self.assertEqual(self.call.await_args.kwargs['body']['webhook_id'], 'webhook')
+        await self.assert_wallet(10, [])
+
+        approved = {'id': 'LIVEORDER', 'status': 'APPROVED'}
+        completed = {'id': 'LIVEORDER', 'status': 'COMPLETED', 'purchase_units': [{
+            'reference_id': order_no, 'payee': {'merchant_id': 'LIVEMERCHANT'},
+            'payments': {'captures': [{'id': 'LIVECAPTURE', 'status': 'COMPLETED', 'final_capture': True,
+                                       'amount': {'currency_code': 'USD', 'value': '3.49'}}]},
+        }]}
+        self.call.reset_mock()
+        self.call.side_effect = [{'verification_status': 'SUCCESS'}, approved, {}, completed,
+                                 {'verification_status': 'SUCCESS'}, completed]
+        for _attempt in range(2):
+            response = await self.client.post('/api/order/paypal/live/webhook', headers=self.signature_headers, json=event)
+            self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.call.await_args_list[0].kwargs['body']['webhook_id'], 'live-hook')
+        self.call.assert_any_await('POST', '/v2/checkout/orders/LIVEORDER/capture', request_id=f'{order_no}-cap', body={})
+        await self.assert_wallet(120, [110])
+
+    async def test_legacy_paypal_orders_keep_sandbox_environment_on_upgrade(self):
+        engine = create_async_engine('sqlite+aiosqlite://')
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as conn:
+            await conn.execute(text('CREATE TABLE paypal_checkouts (order_id INTEGER PRIMARY KEY)'))
+            await conn.execute(text('INSERT INTO paypal_checkouts (order_id) VALUES (1)'))
+            await conn.run_sync(_upgrade_paypal_checkouts)
+            await conn.run_sync(_upgrade_paypal_checkouts)
+            environment = await conn.scalar(text('SELECT environment FROM paypal_checkouts WHERE order_id = 1'))
+        self.assertEqual(environment, 'sandbox')
 
     async def test_legacy_channel_modes_migrate_without_replacing_saved_lists(self):
         engine = create_async_engine('sqlite+aiosqlite://')

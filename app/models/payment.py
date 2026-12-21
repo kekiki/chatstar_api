@@ -18,5 +18,6 @@ class PayPalCheckout(Base):
     order_id: Mapped[int] = mapped_column(ForeignKey('pay_orders.id'), primary_key=True)
     paypal_order_id: Mapped[str] = mapped_column(String(64), unique=True)
     capture_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    environment: Mapped[str] = mapped_column(String(8), server_default='sandbox')
     amount_cents: Mapped[int] = mapped_column(Integer)
     diamonds: Mapped[int] = mapped_column(Integer)

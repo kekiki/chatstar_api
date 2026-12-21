@@ -16,7 +16,7 @@ from app.models import Order, User
 from app.models.order import ORDER_STATUS_FAILED, ORDER_STATUS_PAID, ORDER_STATUS_PENDING, ORDER_STATUS_REFUNDED, PAYPAL_PROVIDER_ID
 from app.models.payment import PayPalCheckout
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_PURCHASE, TRANSACTION_REFUND
-from app.payment_channels import PAYPAL, PAYPAL_TEST_PACKAGE, package_channels
+from app.payment_channels import PAYPAL, channel_descriptors, package_channels
 from app.product_selection import get_product_for_order
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction, send_userinfo_assets_notification
@@ -25,15 +25,25 @@ from app.wallet import locked_wallet
 router = APIRouter(prefix='/api/order', tags=['payments'])
 
 
+def _payment_environment(request: Request) -> paypal.Environment:
+    value = (request.headers.get('x-chatstar-payment-environment')
+             or request.headers.get('x-chatstar-paypal-environment')
+             or 'sandbox')
+    if value not in ('sandbox', 'live'):
+        raise HTTPException(400, 'Invalid payment environment')
+    return value
+
+
 class CheckoutRequest(BaseModel):
+    channel: str = Field(default=PAYPAL, min_length=1, max_length=64)
     sku: str = Field(min_length=1, max_length=250)
     path: str | None = Field(default=None, max_length=250)
 
 
-def require_settings() -> paypal.Settings:
-    config = paypal.settings()
+def require_settings(environment: paypal.Environment, *, for_webhook: bool = False) -> paypal.Settings:
+    config = paypal.settings(environment, for_webhook=for_webhook)
     if config is None:
-        raise HTTPException(503, 'PayPal Sandbox is disabled')
+        raise HTTPException(503, f'PayPal {environment} is not available')
     return config
 
 
@@ -41,23 +51,32 @@ def provider_id(value) -> str | None:
     return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9]{1,64}', value) else None
 
 
-def approval_url(payload: dict, paypal_order_id: str) -> str:
+def approval_url(payload: dict, paypal_order_id: str, config: paypal.Settings) -> str:
     for link in payload.get('links', []):
         href = link.get('href', '')
         parts = urlsplit(href)
         if (link.get('rel') in {'payer-action', 'approve'} and parts.scheme == 'https'
-                and parts.netloc in {'www.sandbox.paypal.com', 'sandbox.paypal.com'}
+                and parts.netloc in config.checkout_hosts
                 and parts.path == '/checkoutnow' and parse_qs(parts.query).get('token') == [paypal_order_id]):
             return href
-    raise HTTPException(502, 'PayPal did not return a Sandbox checkout link')
+    raise HTTPException(502, f'{config.label} did not return a valid checkout link')
 
 
 @router.get('/channels')
-async def get_channels(request: Request, db: AsyncSession = Depends(get_db_readonly, scope='function')):
+async def get_channels(
+    request: Request,
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope='function'),
+):
+    if user.is_review:
+        return {'code': 200, 'data': {'channels': []}}
     package_name = request.headers.get('package-name', '')
-    return {'code': 200, 'data': {'channels': await package_channels(db, package_name, paypal_ready=paypal.settings() is not None)}}
+    environment = _payment_environment(request)
+    channels = await package_channels(db, package_name, paypal_ready=paypal.settings(environment) is not None)
+    return {'code': 200, 'data': {'channels': channel_descriptors(channels)}}
 
 
+@router.post('/external/create')
 @router.post('/paypal/create')
 async def create_checkout(
     request: Request,
@@ -65,60 +84,63 @@ async def create_checkout(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope='function'),
 ):
-    config = require_settings()
+    environment = _payment_environment(request)
+    config = require_settings(environment)
     package_name = request.headers.get('package-name')
-    if (package_name != PAYPAL_TEST_PACKAGE or user.package_name != package_name or user.is_anchor
+    if (data.channel != PAYPAL or user.is_anchor
             or PAYPAL not in await package_channels(db, package_name, paypal_ready=True)):
-        raise HTTPException(403, 'PayPal is not available for this package')
+        raise HTTPException(403, 'Payment channel is not available for this package')
 
     reference = uuid.uuid4().hex
     now = int(time.time())
     order = Order(package_name=package_name, user_id=user.user_id, sku=data.sku, type=0,
                   order_no=reference, transaction_no=reference, path=data.path, currency_code='USD',
-                  pp_id=PAYPAL_PROVIDER_ID, pp_type='PayPal Sandbox', order_status=ORDER_STATUS_PENDING,
+                  pp_id=PAYPAL_PROVIDER_ID, pp_type=config.label, order_status=ORDER_STATUS_PENDING,
                   created_time=now, updated_time=now, agent=request.headers.get('user-agent', ''))
     product = await get_product_for_order(db, order)
     if (not product or product.currency_code != 'USD' or not product.diamonds or product.diamonds <= 0
             or any((product.vip_days, product.call_card_num, product.match_card_num, product.chat_card_num))):
-        raise HTTPException(400, 'Only ordinary USD diamond packages are supported by PayPal Sandbox')
+        raise HTTPException(400, 'Only ordinary USD diamond packages are supported by PayPal')
     try:
         amount_cents = paypal.usd_cents(product.currency_price)
     except ValueError:
         raise HTTPException(409, 'Invalid diamond package price') from None
     diamonds = product.diamonds + max(product.reward_diamonds or 0, 0)
-    callback = f'{config.return_origin}/api/order/paypal/return'
+    callback_origin = f'{config.return_origin}{config.callback_prefix}'
     body = {
         'intent': 'CAPTURE',
         'purchase_units': [{
-            'reference_id': reference, 'custom_id': reference, 'description': 'ChatStar diamonds (Sandbox)',
+            'reference_id': reference, 'custom_id': reference, 'description': f'ChatStar diamonds ({config.label})',
             'payee': {'merchant_id': config.merchant_id},
             'amount': {'currency_code': 'USD', 'value': paypal.usd(amount_cents)},
         }],
         'payment_source': {'paypal': {'experience_context': {
             'shipping_preference': 'NO_SHIPPING', 'user_action': 'PAY_NOW',
-            'return_url': callback,
-            'cancel_url': f'{config.return_origin}/api/order/paypal/cancel',
+            'return_url': f'{callback_origin}/return',
+            'cancel_url': f'{callback_origin}/cancel',
         }}},
     }
-    async with httpx.AsyncClient(base_url=paypal.API_ORIGIN, timeout=12) as http:
+    async with httpx.AsyncClient(base_url=config.api_origin, timeout=12) as http:
         payload = await paypal.Client(http, config).call('POST', '/v2/checkout/orders', request_id=reference, body=body)
     paypal_order_id = provider_id(payload.get('id'))
     if not paypal_order_id:
         raise HTTPException(502, 'PayPal did not return an order ID')
-    checkout_url = approval_url(payload, paypal_order_id)
+    checkout_url = approval_url(payload, paypal_order_id, config)
     db.add(order)
     await db.flush()
-    db.add(PayPalCheckout(order_id=order.id, paypal_order_id=paypal_order_id, amount_cents=amount_cents, diamonds=diamonds))
+    db.add(PayPalCheckout(order_id=order.id, paypal_order_id=paypal_order_id, environment=config.environment,
+                          amount_cents=amount_cents, diamonds=diamonds))
     return {'code': 200, 'data': {'order_no': reference, 'checkout_url': checkout_url}}
 
 
-async def checkout_for(db: AsyncSession, *, paypal_order_id: str | None = None, capture_id: str | None = None):
+async def checkout_for(db: AsyncSession, environment: paypal.Environment, *,
+                       paypal_order_id: str | None = None, capture_id: str | None = None):
     if not paypal_order_id and not capture_id:
         return None
     condition = (PayPalCheckout.paypal_order_id == paypal_order_id if paypal_order_id
                  else PayPalCheckout.capture_id == capture_id)
     return (await db.execute(select(PayPalCheckout, Order).join(Order, PayPalCheckout.order_id == Order.id)
-                             .where(condition))).one_or_none()
+                             .where(condition, PayPalCheckout.environment == environment))).one_or_none()
 
 
 async def apply_capture(db: AsyncSession, order_id: int, payload: dict, config: paypal.Settings):
@@ -201,7 +223,15 @@ def event_ids(resource: dict, event_type: str) -> tuple[str | None, str | None]:
 
 @router.post('/paypal/webhook')
 async def webhook(request: Request, background: BackgroundTasks, db: AsyncSession = Depends(get_db, scope='function')):
-    config = require_settings()
+    return await process_webhook(request, background, db, require_settings('sandbox', for_webhook=True))
+
+
+@router.post('/paypal/live/webhook')
+async def live_webhook(request: Request, background: BackgroundTasks, db: AsyncSession = Depends(get_db, scope='function')):
+    return await process_webhook(request, background, db, require_settings('live', for_webhook=True))
+
+
+async def process_webhook(request: Request, background: BackgroundTasks, db: AsyncSession, config: paypal.Settings):
     header_names = ('auth_algo', 'cert_url', 'transmission_id', 'transmission_sig', 'transmission_time')
     headers = {name: request.headers.get(f"paypal-{name.replace('_', '-')}") for name in header_names}
     if not all(headers.values()):
@@ -213,7 +243,7 @@ async def webhook(request: Request, background: BackgroundTasks, db: AsyncSessio
     if not isinstance(event, dict) or not isinstance(event.get('resource'), dict):
         raise HTTPException(400, 'Invalid PayPal event')
 
-    async with httpx.AsyncClient(base_url=paypal.API_ORIGIN, timeout=12) as http:
+    async with httpx.AsyncClient(base_url=config.api_origin, timeout=12) as http:
         client = paypal.Client(http, config)
         verified = await client.call('POST', '/v1/notifications/verify-webhook-signature', body={
             **headers, 'webhook_id': config.webhook_id, 'webhook_event': event,
@@ -226,7 +256,7 @@ async def webhook(request: Request, background: BackgroundTasks, db: AsyncSessio
                               'PAYMENT.CAPTURE.DECLINED', 'PAYMENT.CAPTURE.REFUNDED', 'PAYMENT.CAPTURE.REVERSED'):
             return {'received': True}
         paypal_order_id, capture_id = event_ids(event['resource'], event_type)
-        match = await checkout_for(db, paypal_order_id=paypal_order_id, capture_id=capture_id)
+        match = await checkout_for(db, config.environment, paypal_order_id=paypal_order_id, capture_id=capture_id)
         if not match:
             return {'received': True}
         checkout, order = match
@@ -261,11 +291,22 @@ async def cancel_page():
     return payment_page('Checkout was closed. Return to ChatStar to check your order or try again.')
 
 
-def payment_page(message: str) -> HTMLResponse:
+@router.get('/paypal/live/return', response_class=HTMLResponse, include_in_schema=False)
+async def live_return_page():
+    return payment_page('Payment submitted. Return to ChatStar and check your balance or order history.', live=True)
+
+
+@router.get('/paypal/live/cancel', response_class=HTMLResponse, include_in_schema=False)
+async def live_cancel_page():
+    return payment_page('Checkout was closed. Return to ChatStar to check your order or try again.', live=True)
+
+
+def payment_page(message: str, *, live: bool = False) -> HTMLResponse:
+    title = 'ChatStar · PayPal' if live else 'ChatStar · PayPal Sandbox'
     return HTMLResponse(
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f'<title>ChatStar · PayPal Sandbox</title><main><h1>ChatStar · PayPal Sandbox</h1><p>{message}</p></main></html>',
+        f'<title>{title}</title><main><h1>{title}</h1><p>{message}</p></main></html>',
         headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
                  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"},
     )

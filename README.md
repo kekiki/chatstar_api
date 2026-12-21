@@ -72,13 +72,15 @@ OPENAI_MODEL=gpt-4o-mini
 
 经验证的 Google `sub` 会写入唯一字段 `google_login_subject`，并发注册会复用已创建的账号。历史 `google_id` 重复时保留原记录且拒绝自动绑定，需人工核实归属后处理，不自动合并余额或资料。
 
-## 普通钻石支付渠道与 PayPal 沙盒
+## 普通钻石支付渠道与 PayPal
 
 - Admin → 应用配置 → 钻石充值渠道：按包名勾选渠道并调整显示顺序，不读取版本号。未配置沿用 Google Play；清空勾选后保存会暂停普通钻石充值。配置了渠道但当前不可用时不自动切换。首充、VIP 和已创建的 Google 订单验单不变。升级后重启 API 和 Admin，旧模式会自动迁移为列表。
-- PayPal 仅支持 `com.example.abtest`，仅调用 Sandbox API。正式包 `com.chatstar.kekiki` 不能配置 PayPal。启用后，测试包的普通账号无需白名单即可充值；使用正式 API `api.chatstarapp.xyz` 时，沙盒付款的订单和发放的钻石会写入正式数据库。
-- 在 PayPal Developer Dashboard 的同一个 Sandbox 应用下，注册 HTTPS Webhook `https://<API域名>/api/order/paypal/webhook`，订阅 `CHECKOUT.ORDER.APPROVED`、`PAYMENT.CAPTURE.COMPLETED`、`PAYMENT.CAPTURE.PENDING`、`PAYMENT.CAPTURE.DECLINED`、`PAYMENT.CAPTURE.REFUNDED` 和 `PAYMENT.CAPTURE.REVERSED`。
-- 在 API 设置 `PAYPAL_SANDBOX_ENABLED=1`、`PAYPAL_CLIENT_ID`、`PAYPAL_CLIENT_SECRET`、`PAYPAL_MERCHANT_ID`（Sandbox Business 账户的 Merchant ID）、`PAYPAL_WEBHOOK_ID` 和 `PAYPAL_RETURN_ORIGIN=https://<API域名>`，无需修改 `ENV_MODE`。密钥只放后端环境变量，不提交到 Git。将 Admin 指向与 API 相同的数据库，准备测试包的普通 USD 钻石商品，再只勾选「PayPal（沙盒）」。
-- 用 Sandbox Personal 买家付款。PayPal 确认订单后，已验签的通知触发服务端扣款；仅完整扣款且金额、币种、收款方和订单都匹配才发钻。浏览器完成页不会发钻。已确认的全额退款最多扣回剩余钻石；部分退款或未自动对账的退款需人工核对，目前不支持正式收款。
+- `/api/order/channels` 返回渠道对象列表（`id`、`title`，可选 `icon_url`）；客户端只按对象和外部支付链接处理，不在包内写死第三方支付名称或 Logo。
+- 外部支付渠道按包名生效，`com.example.abtest` 和 `com.chatstar.kekiki` 都可以配置。为目标包准备纯钻石 USD 商品并勾选对应渠道；不要让 Sandbox 长期开在正式数据库上：模拟付款同样会发钻。
+- **Sandbox：** 在 Sandbox 应用下注册 `https://<API域名>/api/order/paypal/webhook`。API 配置 `PAYPAL_SANDBOX_ENABLED=1`、`PAYPAL_CLIENT_ID`、`PAYPAL_CLIENT_SECRET`、`PAYPAL_MERCHANT_ID`、`PAYPAL_WEBHOOK_ID`、`PAYPAL_RETURN_ORIGIN=https://<API域名>`。使用 Sandbox Personal 买家。
+- **Live：** 用已具备正式收款资格的 Business 账户和 Live REST 应用，单独注册 `https://<API域名>/api/order/paypal/live/webhook`。只在后端配置 `PAYPAL_LIVE_CLIENT_ID`、`PAYPAL_LIVE_CLIENT_SECRET`、`PAYPAL_LIVE_MERCHANT_ID`（正式商家的 Merchant ID，不是账号邮箱或 Webhook ID）、`PAYPAL_LIVE_WEBHOOK_ID`、`PAYPAL_LIVE_RETURN_ORIGIN=https://<API域名>`。检查完再设置 `PAYPAL_LIVE_ENABLED=1`；之后可以关掉这个开关暂停新下单，保留 Live 凭证和 Webhook 继续处理已创建订单及退款。不需要修改 `ENV_MODE`，不要把密钥提交到 Git。
+- 两个 Webhook 分别订阅 `CHECKOUT.ORDER.APPROVED`、`PAYMENT.CAPTURE.COMPLETED`、`PAYMENT.CAPTURE.PENDING`、`PAYMENT.CAPTURE.DECLINED`、`PAYMENT.CAPTURE.REFUNDED` 和 `PAYMENT.CAPTURE.REVERSED`。客户端通过通用请求头 `X-ChatStar-Payment-Environment: live` 选择正式环境；不带请求头默认 Sandbox，不会回退到另一环境。旧订单迁移为 Sandbox，Live 与 Sandbox 的验签和订单查询互不混用。
+- 只有已验签的通知能触发扣款或对账，且仅在完整扣款、金额、币种、收款方和订单一致时发钻。回跳页面不发钻。小额 Live 验收应分别确认正式商家交易入账、ChatStar 发钻和全额退款后的状态；部分退款仍需人工核对。
 
 ## Google Play 内购订单绑定
 

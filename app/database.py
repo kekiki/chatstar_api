@@ -320,6 +320,15 @@ def _upgrade_package_payment_channels(sync_conn):
                       .bindparams(bindparam('channels', value=[], type_=JSON)))
 
 
+def _upgrade_paypal_checkouts(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('paypal_checkouts')}
+    if 'environment' not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f"ALTER TABLE paypal_checkouts ADD COLUMN{guard} environment VARCHAR(8) NOT NULL DEFAULT 'sandbox'"))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -329,6 +338,7 @@ async def init_db_tables():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_package_payment_channels)
+        await conn.run_sync(_upgrade_paypal_checkouts)
         await conn.execute(text("INSERT INTO host_settlement_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
         await conn.run_sync(_upgrade_host_exit)
         await conn.run_sync(_upgrade_host_agreement)
