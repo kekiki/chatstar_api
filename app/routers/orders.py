@@ -16,7 +16,8 @@ from app.google_play import GooglePlayError
 from app.logging_config import log_event
 from app.database import get_db, get_db_readonly
 from app.models import Order, User, Product
-from app.models.order import ORDER_STATUS_PAID, ORDER_STATUS_FAILED, ORDER_STATUS_REFUNDED
+from app.models.order import ORDER_STATUS_PAID, ORDER_STATUS_FAILED, ORDER_STATUS_REFUNDED, PAYPAL_PROVIDER_ID
+from app.models.payment import PayPalCheckout
 from app.models.transaction import ASSET_DIAMOND, ASSET_VIP, ASSET_CALL_CARD, ASSET_MATCH_CARD, ASSET_CHAT_CARD, TRANSACTION_PURCHASE
 from app.schemas.orders import CreateOrderRequest, VerifyGoogleRequest
 from app.security import current_user, current_user_readonly
@@ -24,6 +25,7 @@ from app.tools import add_transaction
 from app.wallet import locked_wallet
 from app.models.task import TYPE_RECHARGE_TIMES, TYPE_UNLOCK_VIP, TYPE_FIRST_RECHARGE
 from app.product_selection import get_product_for_order
+from app.payment_channels import GOOGLE_PLAY, package_channels
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["orders"])
@@ -63,6 +65,8 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
     package_name = request.headers.get("package-name")
     if not package_name:
         raise HTTPException(status_code=400, detail="Missing package_name header")
+    if data.type == 0 and GOOGLE_PLAY not in await package_channels(db, package_name):
+        raise HTTPException(403, "Google Play is not enabled for this package")
     
     now = datetime.now()
     order_no = f"{now.strftime('%Y%m%d%H%M%S')}{now.microsecond}"
@@ -75,7 +79,7 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
         order_no=order_no,
         sku=data.sku,
         type=data.type,
-        pp_id=data.pp_id,
+        pp_id=1,
         anchor_id=data.anchor_id,
         path=data.path,
         order_status=0,
@@ -100,10 +104,12 @@ async def get_user_orders(
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
     result = await db.execute(
-        base_query.order_by(Order.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
+        base_query.add_columns(PayPalCheckout.amount_cents)
+        .outerjoin(PayPalCheckout, PayPalCheckout.order_id == Order.id)
+        .order_by(Order.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
     )
-    orders = result.scalars().all()
-    items = [order.to_dict() for order in orders]
+    items = [dict(order.to_dict(), currency_price=cents / 100) if cents is not None else order.to_dict()
+             for order, cents in result.all()]
     return {
         "code": 200,
         "data": {
@@ -148,6 +154,8 @@ async def verify_google_order(
     if not order:
         log_event(logger, logging.WARNING, "order.verify.rejected", user_id=user.user_id, reason="order_not_found")
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.pp_id == PAYPAL_PROVIDER_ID:
+        raise HTTPException(400, "This is not a Google Play order")
 
     context = {"order_no": order.order_no, "user_id": user.user_id, "sku": order.sku,
                "package_name": order.package_name}

@@ -305,6 +305,21 @@ def _upgrade_host_shares(sync_conn):
                                        f'INTEGER NOT NULL DEFAULT {default} CHECK ({name} BETWEEN 0 AND 10000)'))
 
 
+def _upgrade_package_payment_channels(sync_conn):
+    from sqlalchemy import JSON, bindparam, inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('package_payment_channels')}
+    if 'channels' not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f'ALTER TABLE package_payment_channels ADD COLUMN{guard} channels JSON'))
+    update = text('''UPDATE package_payment_channels SET channels = :channels
+                     WHERE channels IS NULL AND mode = :mode''').bindparams(bindparam('channels', type_=JSON))
+    for mode, channels in {'google_play': ['google_play'], 'paypal': ['paypal'], 'both': ['google_play', 'paypal']}.items():
+        sync_conn.execute(update, {'mode': mode, 'channels': channels})
+    sync_conn.execute(text('UPDATE package_payment_channels SET channels = :channels WHERE channels IS NULL')
+                      .bindparams(bindparam('channels', value=[], type_=JSON)))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -313,6 +328,7 @@ async def init_db_tables():
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_package_payment_channels)
         await conn.execute(text("INSERT INTO host_settlement_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
         await conn.run_sync(_upgrade_host_exit)
         await conn.run_sync(_upgrade_host_agreement)

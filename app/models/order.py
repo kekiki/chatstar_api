@@ -11,6 +11,8 @@ ORDER_STATUS_PAID = 1       # 支付成功
 ORDER_STATUS_FAILED = 2     # 支付失败/取消
 ORDER_STATUS_REFUNDED = 3   # 已退款（Google 退款/撤销）
 
+PAYPAL_PROVIDER_ID = 2
+
 class Order(Base):
     """Order model for SQLAlchemy ORM."""
     __tablename__ = "pay_orders"
@@ -43,7 +45,8 @@ class Order(Base):
 
     def to_dict(self):
         status = self.order_status
-        if status == ORDER_STATUS_PENDING and self.created_time < int((datetime.datetime.now() - datetime.timedelta(hours=1)).timestamp()):
+        if (self.pp_id != PAYPAL_PROVIDER_ID and status == ORDER_STATUS_PENDING
+                and self.created_time < int((datetime.datetime.now() - datetime.timedelta(hours=1)).timestamp())):
             status = ORDER_STATUS_FAILED
         return {
             "id": self.id,
