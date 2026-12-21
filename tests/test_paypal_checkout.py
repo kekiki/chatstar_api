@@ -110,13 +110,20 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         self.call = self.enterContext(patch.object(checkout.paypal.Client, 'call'))
         self.notify = self.enterContext(patch.object(checkout, 'send_userinfo_assets_notification'))
 
-    async def configure(self, channels, package_name=None, rewards=None):
+    async def configure(self, channels, package_name=None):
         async with self.sessions.begin() as db:
             await db.merge(PackagePaymentChannels(package_name=package_name or self.pkg,
-                                                  mode='disabled', channels=channels, channel_rewards=rewards))
+                                                  mode='disabled', channels=channels))
+
+    async def configure_product_rewards(self, rewards):
+        async with self.sessions.begin() as db:
+            product = await db.scalar(select(Product).where(Product.package_name == self.pkg, Product.sku == 'normal'))
+            product.channel_rewards = rewards
 
     async def create_checkout(self, rewards=None):
-        await self.configure(['paypal'], rewards=rewards)
+        await self.configure(['paypal'])
+        if rewards is not None:
+            await self.configure_product_rewards(rewards)
         self.call.return_value = {'id': 'PAYPALORDER', 'links': [
             {'rel': 'payer-action', 'href': 'https://www.sandbox.paypal.com/checkoutnow?token=PAYPALORDER'},
         ]}
@@ -198,22 +205,48 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
                                                 json={'sku': 'normal', 'channel': 'paypal'})
         self.assertEqual(external_order.status_code, 200, external_order.text)
 
-    async def test_channel_logos_are_shared_and_rewards_are_per_package(self):
+    async def test_channel_logos_are_shared_and_channels_do_not_include_product_rewards(self):
         async with self.sessions.begin() as db:
             db.add(PaymentChannelLogo(channel='paypal', icon_url='https://example.test/images/payment.png'))
-        await self.configure(['paypal', 'google_play'], rewards={'paypal': 27, 'google_play': 100})
+        await self.configure_product_rewards({'paypal': 27})
+        await self.configure(['paypal', 'google_play'])
         await self.configure(['paypal'], 'com.chatstar.kekiki')
 
         response = await self.client.get('/api/order/channels', headers=self.headers)
         logo = 'https://example.test/images/payment.png'
         self.assertEqual(response.json()['data']['channels'], [
-            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo, 'reward_diamonds': 27},
+            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo},
             {'id': 'google_play', 'title': 'Google Play'},
         ])
         response = await self.client.get('/api/order/channels', headers={'package-name': 'com.chatstar.kekiki'})
         self.assertEqual(response.json()['data']['channels'], [
-            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo, 'reward_diamonds': 0},
+            {'id': 'paypal', 'title': 'PayPal', 'icon_url': logo},
         ])
+
+    async def test_external_orders_snapshot_each_skus_reward_without_google_reward(self):
+        await self.configure(['paypal'])
+        await self.configure_product_rewards({'paypal': 27})
+        async with self.sessions.begin() as db:
+            db.add_all([
+                Product(package_name=self.pkg, sku='large', type=0, diamonds=200, reward_diamonds=50,
+                        currency_price=4.99, channel_rewards={'paypal': 60}),
+                Product(package_name=self.pkg, sku='plain', type=0, diamonds=300, reward_diamonds=75, currency_price=5.99),
+            ])
+        products = (await self.client.get('/api/order/products', headers=self.headers)).json()['data']
+        self.assertEqual({item['sku']: (item['reward_diamonds'], item['channel_rewards']) for item in products},
+                         {'normal': (10, {'paypal': 27}), 'large': (50, {'paypal': 60}), 'plain': (75, {})})
+        for sku in ('normal', 'large', 'plain'):
+            provider_id = f'ORDER{sku.upper()}'
+            self.call.return_value = {'id': provider_id, 'links': [
+                {'rel': 'payer-action', 'href': f'https://www.sandbox.paypal.com/checkoutnow?token={provider_id}'},
+            ]}
+            response = await self.client.post('/api/order/external/create', headers=self.headers,
+                                              json={'sku': sku, 'channel': 'paypal', 'reward_diamonds': 999})
+            self.assertEqual(response.status_code, 200, response.text)
+        async with self.sessions() as db:
+            rows = await db.execute(select(Order.sku, PayPalCheckout.diamonds).join(
+                PayPalCheckout, PayPalCheckout.order_id == Order.id))
+            self.assertEqual(dict(rows.tuples().all()), {'normal': 127, 'large': 260, 'plain': 300})
 
     async def test_live_order_rejects_sandbox_approval_links_and_webhooks(self):
         await self.configure(['paypal'])
@@ -288,14 +321,12 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
             rows = {row.package_name: row for row in await db.scalars(select(PackagePaymentChannels))}
             self.assertEqual({package: row.channels for package, row in rows.items()}, legacy)
             rows['both'].channels = ['paypal', 'google_play']
-            rows['both'].channel_rewards = {'paypal': 27}
         async with engine.begin() as conn:
             await conn.run_sync(_upgrade_package_payment_channels)
             await conn.run_sync(_upgrade_package_payment_channels)
         async with async_sessionmaker(engine)() as db:
             row = await db.get(PackagePaymentChannels, 'both')
             self.assertEqual(row.channels, ['paypal', 'google_play'])
-            self.assertEqual(row.channel_rewards, {'paypal': 27})
 
     async def test_return_page_and_invalid_signature_do_not_credit(self):
         await self.create_checkout()
@@ -313,7 +344,7 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_duplicate_capture_and_full_refund_are_idempotent(self):
         await self.create_checkout(rewards={'paypal': 27})
-        await self.configure(['paypal'], rewards={'paypal': 999})
+        await self.configure_product_rewards({'paypal': 999})
         self.assertEqual((await self.provider_event()).status_code, 200)
         self.assertEqual((await self.provider_event()).status_code, 200)
         await self.assert_wallet(137, [127])

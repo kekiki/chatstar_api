@@ -2,6 +2,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.payment import PackagePaymentChannels, PaymentChannelLogo
+from app.models.product import Product
 
 GOOGLE_PLAY = 'google_play'
 PAYPAL = 'paypal'
@@ -25,10 +26,10 @@ def enabled_channels(row: PackagePaymentChannels | None, *, paypal_ready: bool) 
     return tuple(dict.fromkeys(channel for channel in row.channels if channel in allowed))
 
 
-def external_channel_reward(row: PackagePaymentChannels | None, channel: str) -> int:
-    if channel == GOOGLE_PLAY or row is None or not isinstance(row.channel_rewards, dict):
+def external_channel_reward(product: Product, channel: str) -> int:
+    if channel == GOOGLE_PLAY or product.type != 0 or not isinstance(product.channel_rewards, dict):
         return 0
-    reward = row.channel_rewards.get(channel)
+    reward = product.channel_rewards.get(channel)
     return reward if type(reward) is int and 0 <= reward <= 1_000_000 else 0
 
 
@@ -40,6 +41,5 @@ async def channel_descriptors(db: AsyncSession, row: PackagePaymentChannels | No
                               .where(PaymentChannelLogo.channel.in_(channels)))
     logos = dict(result.tuples().all())
     return [dict(id=channel, title=CHANNEL_LABELS[channel],
-                 **({'icon_url': logos[channel]} if channel in logos else {}),
-                 **({'reward_diamonds': external_channel_reward(row, channel)} if channel != GOOGLE_PLAY else {}))
+                 **({'icon_url': logos[channel]} if channel in logos else {}))
             for channel in channels]

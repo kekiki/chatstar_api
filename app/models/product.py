@@ -1,7 +1,7 @@
 """
 Product database model.
 """
-from sqlalchemy import Column, Integer, String, Float
+from sqlalchemy import Column, Integer, String, Float, JSON
 from app.database import Base
 
 
@@ -15,6 +15,7 @@ class Product(Base):
     diamonds = Column(Integer, default=0)
     vip_days = Column(Integer, default=0)
     reward_diamonds = Column(Integer, default=0)
+    channel_rewards = Column(JSON(none_as_null=True))
     type = Column(Integer, default=0) # 0:普通商品，1:首充商品，2:VIP商品
     discount = Column(Integer, default=100) # 折扣, 如75代表七五折
     currency_code = Column(String, default="USD")
@@ -33,6 +34,7 @@ class Product(Base):
             "vip_days": self.vip_days,
             "diamonds": self.diamonds,
             "reward_diamonds": self.reward_diamonds,
+            "channel_rewards": self.channel_rewards or {},
             "call_card_num": self.call_card_num,
             "match_card_num": self.match_card_num,
             "chat_card_num": self.chat_card_num,

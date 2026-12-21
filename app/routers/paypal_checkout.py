@@ -107,7 +107,7 @@ async def create_checkout(
         amount_cents = paypal.usd_cents(product.currency_price)
     except ValueError:
         raise HTTPException(409, 'Invalid diamond package price') from None
-    diamonds = product.diamonds + external_channel_reward(row, PAYPAL)
+    diamonds = product.diamonds + external_channel_reward(product, PAYPAL)
     callback_origin = f'{config.return_origin}{config.callback_prefix}'
     body = {
         'intent': 'CAPTURE',
