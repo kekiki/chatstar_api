@@ -4,7 +4,7 @@ User information routes.
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, select, delete, update
+from sqlalchemy import case, func, select, delete, update, or_
 from sqlalchemy.orm import load_only
 from pydantic import BaseModel, StrictInt
 from starlette.datastructures import UploadFile
@@ -20,12 +20,12 @@ from app.activity import schedule_user_activity
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import identity_flags, paired_user_filter
-from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, utcnow
+from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, not_managed_host, utcnow
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
 from app.logging_config import log_event
-from app.online_status import LIVE, OFFLINE
+from app.online_status import LIVE, OFFLINE, ONLINE
 from app.presence import get_user_online_statuses
 from app.profile_album import (
     ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
@@ -320,13 +320,20 @@ async def get_users(
         db, [candidate for candidate, _ in candidates],
         live_media_user_ids={candidate.user_id for candidate, has_media in candidates if has_media},
     )
+    online_real_anchor_ids = {
+        candidate.user_id for candidate, _ in candidates
+        if candidate.is_anchor and candidate.is_real and statuses[candidate.user_id] == ONLINE
+    }
+
+    def presence_group(uid: int) -> tuple[bool, bool]:
+        return uid not in online_real_anchor_ids, statuses[uid] == OFFLINE
 
     # A viewer-specific daily random rank keeps page membership stable across
     # requests as long as the matching users and their presence groups don't change.
     seed = f"{user.user_id}:{int(time()) // 86400}:".encode()
     ordered_ids = sorted(
         (uid for uid, status in statuses.items() if not is_live or status == LIVE),
-        key=lambda uid: (statuses[uid] == OFFLINE, blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
+        key=lambda uid: (presence_group(uid), blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
     )
     total = len(ordered_ids)
     offset = (page - 1) * page_size
@@ -345,7 +352,7 @@ async def get_users(
 
     # Refreshes can reshuffle a page without moving users across page boundaries.
     random.shuffle(anchor_user_ids)
-    anchor_user_ids.sort(key=lambda uid: statuses[uid] == OFFLINE)
+    anchor_user_ids.sort(key=presence_group)
     anchors_by_id = {anchor.user_id: anchor for anchor in await db.scalars(
         select(User).where(User.user_id.in_(anchor_user_ids))
     )}
@@ -489,7 +496,21 @@ async def get_user_detail(
 
 @router.post("/user/getAibUser")
 async def get_aib_user(db: AsyncSession = Depends(get_db_readonly, scope="function")):
-    media_result = await db.execute(select(Media).where(Media.video_type == 1, Media.is_video == True))
+    # AIB is the legacy playback fallback. Never choose a managed/real host
+    # here: real hosts must be reached through /api/call/realtime, otherwise the
+    # incoming screen can accept a real host and then fall into /api/call/prepare.
+    media_result = await db.execute(
+        select(Media)
+        .join(User, User.user_id == Media.user_id)
+        .where(
+            Media.video_type == 1,
+            Media.is_video.is_(True),
+            or_(Media.url != "", Media.object_key != ""),
+            User.is_anchor.is_(True),
+            User.is_real.is_(False),
+            not_managed_host(User),
+        )
+    )
     medias = media_result.scalars().all()
     if len(medias) <= 0:
         raise HTTPException(status_code=400, detail="Create call failed")

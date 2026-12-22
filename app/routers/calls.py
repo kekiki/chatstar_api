@@ -7,7 +7,7 @@ from app import config
 from app.host_identity import are_paired
 from app.host_settlement import HOST_INCOME_STATES, host_status, not_managed_host
 from app.call_fees import (
-    CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
+    CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
     initial_debit, refund_call_debit,
 )
@@ -171,12 +171,26 @@ async def prepare_call(
         raise HTTPException(status_code=400, detail="Simulated calls require a regular user and an anchor video")
 
     is_match = data.call_type == CALL_TYPE_MATCH
+    if data.call_type == CALL_TYPE_AIB:
+        # AIB is the legacy playback flow. A real/managed host must never be
+        # admitted here: the client version in the field cannot turn a
+        # /call/prepare response into a LiveKit session. The AIB candidate
+        # endpoint also filters these users, but keep this guard for stale
+        # screens and old cached candidate IDs.
+        target = await db.scalar(select(User).where(User.user_id == data.peer_id))
+        if target is not None and (target.is_real or await host_status(db, target) in (*HOST_INCOME_STATES, 'closed')):
+            log_event(logger, logging.INFO, 'call.prepare_rejected', user_id=user.user_id,
+                      peer_id=data.peer_id, call_type=data.call_type,
+                      reason='real_host_requires_realtime')
+            raise HTTPException(status_code=409, detail='Real-time call is required')
+
     query = select(Media, User.call_price).join(User, User.user_id == Media.user_id).where(
         Media.video_type == 1, Media.is_video.is_(True), _video_available(),
         User.is_anchor.is_(True), User.call_price >= 0, not_managed_host(User),
     )
-    if is_match:
+    if is_match or data.call_type == CALL_TYPE_AIB:
         # The app tries real-time matching first; playback is the AI fallback.
+        # AIB must remain a playback-only path even for old clients.
         query = query.where(User.is_real.is_(False))
     else:
         query = query.where(Media.user_id == data.peer_id)

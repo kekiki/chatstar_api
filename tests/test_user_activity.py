@@ -144,14 +144,14 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         assert {user["user_id"] for user in data["items"]} == expected
 
 
-def test_get_users_randomizes_presence_groups_before_pagination(activity_api, monkeypatch):
+def test_get_users_prioritizes_online_real_anchors_before_pagination(activity_api, monkeypatch):
     from app import android_push, presence
     from app.models import Media, User
     from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
     from app.routers import users
 
     api = activity_api
-    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 45, 51, 52}.__contains__)
+    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 45, 51, 52, 53}.__contains__)
     monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
     monkeypatch.setattr(presence, "time", lambda: 1_800_000_000)
     monkeypatch.setattr(users, "time", lambda: 1_800_000_000)
@@ -168,6 +168,7 @@ def test_get_users_randomizes_presence_groups_before_pagination(activity_api, mo
                 User(user_id=50, is_anchor=True, fans_count=1),
                 User(user_id=51, is_anchor=True, is_real=True, country="Canada"),
                 User(user_id=52, is_anchor=True, is_real=True, language_code="th"),
+                User(user_id=53, is_anchor=True, is_real=True),
                 *(Media(user_id=uid, is_video=True, video_type=1) for uid in (43, 49, 50)),
             ])
 
@@ -181,22 +182,26 @@ def test_get_users_randomizes_presence_groups_before_pagination(activity_api, mo
         data = response.json()["data"]
         return data, [(item["user_id"], item["online_status"]) for item in data["items"]]
 
-    expected = {43: LIVE, 44: ONLINE, 45: BUSY, 46: PUSH_REACHABLE, 47: OFFLINE, 48: OFFLINE, 49: LIVE, 50: ONLINE}
+    expected = {
+        43: LIVE, 44: ONLINE, 45: BUSY, 46: PUSH_REACHABLE, 47: OFFLINE,
+        48: OFFLINE, 49: LIVE, 50: ONLINE, 53: ONLINE,
+    }
     for sort_by in ("like_count", "created_time", "follow_count", "fans_count"):
-        data, first = get_page(sort_by=sort_by, page_size=4)
-        _, second = get_page(sort_by=sort_by, page_size=4, page=2)
-        assert data["total"] == 8 and data["total_pages"] == 2
-        combined = first + second
-        assert len(first) == len(second) == 4 and dict(combined) == expected
-        assert [status == OFFLINE for _, status in combined] == [False] * 6 + [True] * 2
+        data, first = get_page(sort_by=sort_by, page_size=1)
+        _, second = get_page(sort_by=sort_by, page_size=1, page=2)
+        assert data["total"] == data["total_pages"] == 9
+        assert len(first) == len(second) == 1 and dict(first + second) == {44: ONLINE, 53: ONLINE}
 
-    # Make the shuffler deterministic so the test verifies both groups can
-    # reorder on refresh without depending on chance.
+    # Reverse each group deterministically to verify that shuffling a page
+    # changes its internal order without undoing the presence priority.
     monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=lambda ids: None))
     _, original = get_page(is_live=False)
+    assert len(original) == 9 and dict(original) == expected
+    assert {uid for uid, _ in original[:2]} == {44, 53}
+    assert [status == OFFLINE for _, status in original] == [False] * 7 + [True] * 2
     monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=list.reverse))
     _, shuffled = get_page(is_live=False)
-    assert shuffled == original[:6][::-1] + original[6:][::-1]
+    assert shuffled == original[:2][::-1] + original[2:7][::-1] + original[7:][::-1]
 
     data, first_live = get_page(is_live=True, page_size=1)
     _, second_live = get_page(is_live=True, page_size=1, page=2)
@@ -2007,3 +2012,65 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     assert logged_in.status_code == 200, logged_in.text
     assert logged_in.json()['data']['user']['user_id'] == host_uid
     assert client.get('/api/user/info', headers=switched).status_code == 401
+
+
+def test_aib_user_excludes_real_and_managed_hosts(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True),
+                User(user_id=45, is_anchor=True, is_real=False),
+                User(user_id=46, is_anchor=True, is_real=True),
+                HostApplication(
+                    account_id=44,
+                    user_id=44,
+                    host_user_id=44,
+                    country="US",
+                    languages="en",
+                    status="active",
+                    updated_at=datetime.now(),
+                ),
+                Media(user_id=44, url="https://example.test/real.mp4", is_video=True, video_type=1),
+                Media(user_id=45, url="https://example.test/legacy.mp4", is_video=True, video_type=1),
+                Media(user_id=46, url="https://example.test/real-unmanaged.mp4", is_video=True, video_type=1),
+            ])
+
+    api.client.portal.call(seed)
+    response = api.client.post("/api/user/getAibUser")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == 45
+
+
+def test_aib_prepare_rejects_real_host_without_debiting(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True, call_price=3600),
+                HostApplication(
+                    account_id=44,
+                    user_id=44,
+                    host_user_id=44,
+                    country="US",
+                    languages="en",
+                    status="active",
+                    updated_at=datetime.now(),
+                ),
+                Media(user_id=44, url="https://example.test/real.mp4", is_video=True, video_type=1),
+            ])
+
+    api.client.portal.call(seed)
+    response = api.client.post(
+        "/api/call/prepare",
+        json={"call_type": 1, "peer_id": 44},
+        headers=api.headers,
+    )
+    assert response.status_code == 409, response.text
+    assert api.query("SELECT COUNT(*) FROM app_calls")[0][0] == 0
