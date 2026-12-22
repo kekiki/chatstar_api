@@ -26,4 +26,6 @@ class UpdateUserInfoRequest(BaseModel):
     gender: Optional[Annotated[int, Field(strict=True, ge=0, le=2)]] = None  # 0 未设置、1 男、2 女
     country_code: Optional[Annotated[str, Field(pattern=r"^[A-Za-z]{2}$")]] = None
     language_code: Optional[Annotated[str, Field(min_length=2, max_length=16)]] = None
+    add_tag: Optional[Annotated[str, Field(max_length=32)]] = None
+    remove_tag: Optional[Annotated[str, Field(min_length=1)]] = None
     do_not_disturb: Optional[bool] = None  # 开启后 24 小时自动关闭

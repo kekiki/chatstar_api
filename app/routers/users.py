@@ -12,6 +12,7 @@ from starlette.datastructures import UploadFile
 import logging
 import random
 import datetime
+import re
 from hashlib import blake2b
 from time import time
 from typing import Literal, Optional
@@ -45,6 +46,30 @@ router = APIRouter(prefix="/api", tags=["users"])
 
 # The country picker is localized to the interface language, not the profile language.
 _INTERFACE_LOCALES = {"en", "id", "ar", "th", "vi", "hi", "fil", "es", "pt", "tr", "zh"}
+_PROFILE_TAG_LIMIT = 20
+_INVALID_PROFILE_TAG = re.compile(r"[,，\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+async def _edit_profile_tag(db: AsyncSession, user: User, add: str | None, remove: str | None):
+    if add is not None:
+        if remove is not None or not add.strip() or _INVALID_PROFILE_TAG.search(add):
+            raise HTTPException(status_code=422, detail="Add or remove one tag at a time")
+        add = add.strip()
+
+    # Work against the current value under a row lock, so simultaneous edits on
+    # different devices don't replace one another. Keep the public CSV format.
+    await db.refresh(user, attribute_names=["tags"], with_for_update=True)
+    tags = [tag for part in (user.tags or "").split(",") if (tag := part.strip())]
+    if add is not None:
+        if any(tag.lower() == add.lower() for tag in tags):
+            raise HTTPException(status_code=409, detail="Tag already exists")
+        if len(set(tags)) >= _PROFILE_TAG_LIMIT:
+            raise HTTPException(status_code=409, detail="Profile tag limit reached")
+        tags.append(add)
+    elif remove is not None:
+        removed_tag = remove.strip()
+        tags = [tag for tag in tags if tag != removed_tag]
+    user.tags = ",".join(tags)
 
 @router.get("/user/info")
 async def get_user_info(user: User = Depends(current_user_readonly),
@@ -92,6 +117,8 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         language = PROFILE_LANGUAGES.get(data.language_code.lower())
         if language is None:
             raise HTTPException(status_code=422, detail="Unsupported profile language code")
+    if data.add_tag is not None or data.remove_tag is not None:
+        await _edit_profile_tag(db, user, data.add_tag, data.remove_tag)
 
     if data.avatar:
         user.avatar = data.avatar
