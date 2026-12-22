@@ -18,6 +18,7 @@ from time import time
 from typing import Literal, Optional
 
 from app.activity import schedule_user_activity
+from app.call_fees import call_price, initial_debit
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import host_party, identity_flags, paired_user_filter
@@ -535,19 +536,64 @@ def _aib_candidate_data(user: User, mode: str):
         "avatar": user.resolved_avatar or "",
         "gender": user.gender,
         "is_real": bool(user.is_real),
+        **({"realtime_ready": True} if mode == "realtime" else {}),
     }
+
+
+async def _realtime_aib_candidates(request: Request, db: AsyncSession, caller: User,
+                                  peer_id: int | None) -> list[User]:
+    from app.routers import realtime_calls  # Shares the live signaling registry and eligibility query.
+    from app.ws_manager import ws_manager
+
+    if caller.is_anchor or caller.user_id in realtime_calls.sessions.active:
+        return []
+    # An unsolicited prompt requires a live session, not just a push token or an active host profile.
+    online = ws_manager.online_user_ids() - realtime_calls.sessions.active.keys()
+    if not online or (peer_id is not None and peer_id not in online):
+        return []
+    try:
+        realtime_calls.config(request)
+    except HTTPException as error:
+        if error.status_code != 503:
+            raise
+        return []
+
+    active_host = select(HostApplication.account_id).where(
+        host_party(User), HostApplication.status == "active",
+    ).correlate(User).exists()
+    query = realtime_calls.eligible_realtime_peers(caller).where(
+        active_host, User.user_id.in_(online),
+        func.coalesce(User.do_not_disturb_until, 0) <= int(time()),
+    )
+    if peer_id is not None:
+        query = query.where(User.user_id == peer_id)
+
+    hosts = []
+    for host in await db.scalars(query):
+        if (caller.user_id in realtime_calls.sessions.active or
+                host.user_id in realtime_calls.sessions.active or
+                not ws_manager.is_session_online(host.user_id, host.login_session_id)):
+            continue
+        try:
+            price = call_price(host.call_price)
+        except (ValueError, OverflowError):
+            continue
+        if initial_debit(caller, price, False) is not None:
+            hosts.append(host)
+    return hosts
 
 
 @router.post("/user/getAibCandidate")
 async def get_aib_candidate(
     data: AibCandidateRequest,
+    request: Request,
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
 ):
     """Return an AIB candidate with an explicit legacy/realtime mode.
 
-    This endpoint is for the protocol-2 client only. The original
-    /user/getAibUser endpoint remains integer-only for old clients.
+    Protocol 3 treats no eligible candidate as a normal, empty response.
+    The original /user/getAibUser endpoint remains integer-only for old clients.
     """
     normal_query = (
         select(User)
@@ -563,27 +609,16 @@ async def get_aib_candidate(
         )
         .distinct()
     )
-    normal = list((await db.scalars(normal_query)).all())
-
-    candidates = [(candidate, "aib") for candidate in normal]
+    if data.peer_id is not None:
+        normal_query = normal_query.where(User.user_id == data.peer_id)
+    candidates = [(candidate, "aib") for candidate in await db.scalars(normal_query)]
     if data.supports_realtime and data.call_protocol >= 2:
-        active_host = select(HostApplication.account_id).where(
-            host_party(User),
-            HostApplication.status == "active",
-        ).correlate(User).exists()
-        realtime_query = select(User).where(
-            User.user_id != user.user_id,
-            User.is_anchor.is_(True),
-            User.is_real.is_(True),
-            active_host,
-        )
-        realtime = list((await db.scalars(realtime_query)).all())
+        realtime = await _realtime_aib_candidates(request, db, user, data.peer_id)
         candidates.extend((candidate, "realtime") for candidate in realtime)
 
-    if data.peer_id is not None:
-        candidates = [(candidate, mode) for candidate, mode in candidates
-                      if candidate.user_id == data.peer_id]
     if not candidates:
+        if data.call_protocol >= 3:
+            return {"code": 200, "data": None}
         raise HTTPException(status_code=400, detail="Create call failed")
 
     candidate, mode = random.choice(candidates)

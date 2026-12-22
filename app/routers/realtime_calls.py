@@ -91,6 +91,20 @@ def invite_unavailable(reason: str):
     return ok({'state': 'unavailable'})
 
 
+def eligible_realtime_peers(caller: User):
+    caller_id = caller.user_id
+    blocked = select(UserBlock.id).where(or_(
+        (UserBlock.user_id == caller_id) & (UserBlock.block_user_id == User.user_id),
+        (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == caller_id),
+    )).correlate(User).exists()
+    eligible_role = (User.is_anchor.is_not(True) if caller.is_anchor
+                     else User.is_anchor.is_(True) & User.is_real.is_(True))
+    return select(User).where(
+        User.user_id != caller_id, eligible_role, ~blocked,
+        not_paused(User), ~paired_user_filter(caller_id, User.user_id),
+    )
+
+
 @router.post('')
 async def invite(data: Invite, user: CurrentUser, device: Device, settings: Settings,
                  db: AsyncSession = Depends(get_db_readonly, scope='function')):
@@ -112,17 +126,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     except (ValueError, OverflowError):
         return invite_unavailable('invalid_call_price')
 
-    blocked = select(UserBlock.id).where(or_(
-        (UserBlock.user_id == user.user_id) & (UserBlock.block_user_id == User.user_id),
-        (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == user.user_id),
-    )).correlate(User).exists()
-    if caller_is_anchor:
-        eligible_role = User.is_anchor.is_not(True)
-    else:
-        eligible_role = User.is_anchor.is_(True) & User.is_real.is_(True)
-    query = select(User).where(
-        eligible_role, ~blocked, not_paused(User), ~paired_user_filter(caller_id, User.user_id),
-    )
+    query = eligible_realtime_peers(user)
     if caller_is_anchor and await is_paused(db, user):
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
 

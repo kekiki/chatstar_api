@@ -181,6 +181,11 @@ python -m pytest -q tests
 deactivate
 ```
 
+## 自动来电候选
+
+- `/api/user/getAibCandidate` 的真人候选需要当前登录的 WebSocket 在线、主播空闲、未开勿扰，并通过常规实时拨号的身份、拉黑及费用检查。仅可推送但不在线的主播不用于自动来电；用户主动拨号规则不变。
+- `call_protocol=3` 在没有候选时返回 `data: null`。客户端只为带 `realtime_ready: true` 的真人候选展示自动来电，不用普通资料补选。先部署 API，再更新 App；不需要数据库迁移。
+
 ## 真人主播聊天和送礼
 
 - 真人主播在数据库中标记为 `is_anchor=true`、`is_real=true`。`POST /api/chat/send` 向真人主播发送文本、图片、视频或礼物消息，真人主播用同一接口回复。真人接收方通过 `ws_event_send_chat_message` 接收消息，不生成 AI 回复。

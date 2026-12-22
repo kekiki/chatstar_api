@@ -2134,19 +2134,22 @@ def test_aib_prepare_rejects_real_host_without_debiting(activity_api):
     assert api.query("SELECT COUNT(*) FROM app_calls")[0][0] == 0
 
 
-def test_aib_candidate_protocol_two_returns_explicit_realtime_mode(activity_api):
-    from app.models import HostApplication, Media, User
+@pytest.fixture
+def callable_aib_host(activity_api, monkeypatch):
+    from app.models import HostApplication, User
+    from app.routers import realtime_calls
+    from app.ws_manager import ws_manager
+    from sqlalchemy import select
 
     api = activity_api
 
     async def seed():
         async with api.sessions.begin() as db:
-            real = User(user_id=44, is_anchor=True, is_real=True, nickname="Real host")
-            db.add_all([
-                real,
-                User(user_id=45, is_anchor=True, is_real=False, nickname="AIB host"),
-                Media(user_id=45, url="https://example.test/aib.mp4", is_video=True, video_type=1),
-            ])
+            viewer = await db.scalar(select(User).where(User.user_id == 42))
+            viewer.balance = 1000
+            real = User(user_id=44, is_anchor=True, is_real=True, nickname="Real host",
+                        login_session_id="host-session", call_price=60)
+            db.add(real)
             await db.flush()
             db.add(HostApplication(
                 account_id=real.id,
@@ -2158,9 +2161,18 @@ def test_aib_candidate_protocol_two_returns_explicit_realtime_mode(activity_api)
             ))
 
     api.client.portal.call(seed)
+    monkeypatch.setattr(realtime_calls, "config", lambda request: object())
+    monkeypatch.setattr(realtime_calls.sessions, "active", {})
+    monkeypatch.setattr(ws_manager, "_connections", {44: {object(): "host-session"}})
+    return api
+
+
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_aib_candidate_returns_preflighted_realtime_mode(callable_aib_host, protocol):
+    api = callable_aib_host
     response = api.client.post(
         "/api/user/getAibCandidate",
-        json={"supports_realtime": True, "call_protocol": 2, "peer_id": 44},
+        json={"supports_realtime": True, "call_protocol": protocol, "peer_id": 44},
         headers=api.headers,
     )
     assert response.status_code == 200, response.text
@@ -2171,7 +2183,67 @@ def test_aib_candidate_protocol_two_returns_explicit_realtime_mode(activity_api)
         "avatar": "",
         "gender": 0,
         "is_real": True,
+        "realtime_ready": True,
     }
+    assert not api.query("SELECT session_id FROM realtime_call_billing")
+
+
+@pytest.mark.parametrize("reason", ["blocked", "blocked_by_host", "paired", "paused", "busy", "offline",
+                                     "stale_login", "do_not_disturb", "invalid_price", "too_expensive",
+                                     "not_configured"])
+def test_aib_candidate_skips_unavailable_real_host(callable_aib_host, monkeypatch, reason):
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from app.models import HostApplication, User
+    from app.models.user_block import UserBlock
+    from app.routers import realtime_calls
+    from app.ws_manager import ws_manager
+
+    api = callable_aib_host
+
+    async def make_unavailable():
+        async with api.sessions.begin() as db:
+            host = await db.scalar(select(User).where(User.user_id == 44))
+            if reason in ("blocked", "blocked_by_host"):
+                source, target = (42, 44) if reason == "blocked" else (44, 42)
+                db.add(UserBlock(user_id=source, block_user_id=target))
+            elif reason == "paired":
+                owner = await db.scalar(select(User).where(User.user_id == 42))
+                application = await db.get(HostApplication, host.id)
+                await db.delete(application)
+                db.add(HostApplication(account_id=owner.id, user_id=42, host_account_id=host.id,
+                                       host_user_id=44, country="US", languages="en", status="active",
+                                       updated_at=datetime.now()))
+            elif reason == "paused":
+                application = await db.get(HostApplication, host.id)
+                application.status = "paused"
+            elif reason == "stale_login":
+                host.login_session_id = "new-login-session"
+            elif reason == "do_not_disturb":
+                host.do_not_disturb_until = int(datetime.now().timestamp()) + 60
+            elif reason == "invalid_price":
+                host.call_price = -1
+            elif reason == "too_expensive":
+                host.call_price = 2000
+
+    if reason == "busy":
+        realtime_calls.sessions.active[44] = object()
+    elif reason == "offline":
+        ws_manager._connections.clear()
+    elif reason == "not_configured":
+        def no_realtime_config(request):
+            raise HTTPException(503, "Real-time calls not configured")
+
+        monkeypatch.setattr(realtime_calls, "config", no_realtime_config)
+    api.client.portal.call(make_unavailable)
+    for target in ({"peer_id": 44}, {}):
+        response = api.client.post(
+            "/api/user/getAibCandidate",
+            json={"supports_realtime": True, "call_protocol": 3, **target},
+            headers=api.headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] is None
 
 
 def test_aib_candidate_legacy_capability_excludes_realtime_hosts(activity_api):
