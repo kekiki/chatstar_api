@@ -97,9 +97,15 @@ def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api)
     assert api.records() == []
     assert api.post("renew", call_id=call_id, billing_period=1).status_code == 409
     assert api.client.post("/api/call/start", json={"call_id": call_id}, headers={"user-id": "43"}).status_code == 403
+    api.advance(5)
     assert api.post("end", call_id=call_id, user_hangup=False).json()["code"] == 200
     assert api.post("start", call_id=call_id).status_code == 409
-    assert api.records() == []
+    record, = api.records()
+    assert (record["call_id"], record["peer_id"], record["call_type"]) == (call_id, 43, 0)
+    assert record["is_ended"] is True and record["is_paid"] is False
+    assert record["updated_time"] - record["created_time"] == 5
+    assert record["duration_seconds"] == 0
+    assert api.client.get("/api/call/records", headers={"user-id": "43"}).json()["data"]["items"] == []
     assert api.ledger() == []
 
 

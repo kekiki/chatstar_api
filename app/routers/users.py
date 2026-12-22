@@ -19,7 +19,7 @@ from typing import Literal, Optional
 from app.activity import schedule_user_activity
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
-from app.host_identity import identity_flags, paired_user_filter
+from app.host_identity import host_party, identity_flags, paired_user_filter
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, not_managed_host, utcnow
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
@@ -492,6 +492,75 @@ async def get_user_detail(
     anchor_dict["online_status"] = statuses[user.user_id]
 
     return {"code": 200, "data": anchor_dict}
+
+
+class AibCandidateRequest(BaseModel):
+    supports_realtime: bool = False
+    call_protocol: int = 1
+    peer_id: int | None = None
+
+
+def _aib_candidate_data(user: User, mode: str):
+    return {
+        "user_id": user.user_id,
+        "mode": mode,
+        "nickname": user.nickname or "",
+        "avatar": user.resolved_avatar or "",
+        "gender": user.gender,
+        "is_real": bool(user.is_real),
+    }
+
+
+@router.post("/user/getAibCandidate")
+async def get_aib_candidate(
+    data: AibCandidateRequest,
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope="function"),
+):
+    """Return an AIB candidate with an explicit legacy/realtime mode.
+
+    This endpoint is for the protocol-2 client only. The original
+    /user/getAibUser endpoint remains integer-only for old clients.
+    """
+    normal_query = (
+        select(User)
+        .join(Media, Media.user_id == User.user_id)
+        .where(
+            User.user_id != user.user_id,
+            User.is_anchor.is_(True),
+            User.is_real.is_(False),
+            Media.video_type == 1,
+            Media.is_video.is_(True),
+            or_(Media.url != "", Media.object_key != ""),
+            not_managed_host(User),
+        )
+        .distinct()
+    )
+    normal = list((await db.scalars(normal_query)).all())
+
+    candidates = [(candidate, "aib") for candidate in normal]
+    if data.supports_realtime and data.call_protocol >= 2:
+        active_host = select(HostApplication.account_id).where(
+            host_party(User),
+            HostApplication.status == "active",
+        ).correlate(User).exists()
+        realtime_query = select(User).where(
+            User.user_id != user.user_id,
+            User.is_anchor.is_(True),
+            User.is_real.is_(True),
+            active_host,
+        )
+        realtime = list((await db.scalars(realtime_query)).all())
+        candidates.extend((candidate, "realtime") for candidate in realtime)
+
+    if data.peer_id is not None:
+        candidates = [(candidate, mode) for candidate, mode in candidates
+                      if candidate.user_id == data.peer_id]
+    if not candidates:
+        raise HTTPException(status_code=400, detail="Create call failed")
+
+    candidate, mode = random.choice(candidates)
+    return {"code": 200, "data": _aib_candidate_data(candidate, mode)}
 
 
 @router.post("/user/getAibUser")

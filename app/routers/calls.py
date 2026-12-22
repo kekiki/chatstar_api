@@ -1,13 +1,14 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import Integer, case, func, literal, or_, select, update
 from typing import Optional
 
 from app import config
 from app.host_identity import are_paired
 from app.host_settlement import HOST_INCOME_STATES, host_status, not_managed_host
 from app.call_fees import (
-    CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
+    CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH,
+    MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
     initial_debit, refund_call_debit,
 )
@@ -648,7 +649,7 @@ async def get_call_records(
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
 ):
-    """Get paginated call records for a user, sorted by created_time desc.
+    """Get paginated calls and completed unanswered attempts for a user, newest first.
 
     Only the current user's own records can be queried; passing another
     user's ID is rejected.
@@ -659,7 +660,11 @@ async def get_call_records(
 
     # For RTC, user_id is the payer even when the anchor initiated the call.
     # Simulated calls only involve the viewer and stay in their history.
-    base_query = select(Call).where(
+    call_peer_id = case((Call.user_id == target_user_id, Call.anchor_id), else_=Call.user_id)
+    calls = select(
+        Call.id.label("call_id"), literal(None, Integer).label("audit_id"), Call.created_time,
+        call_peer_id.label("peer_id"),
+    ).where(
         or_(Call.user_id == target_user_id,
             (Call.anchor_id == target_user_id) & Call.call_type.in_(RTC_CALL_TYPES)),
         Call.call_type != CALL_TYPE_LIVE,
@@ -671,18 +676,41 @@ async def get_call_records(
                 (RealtimeBilling.billing_period == 1) & (RealtimeBilling.applied_period == 0)),
         ).exists(),
     )
-    total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
-    total = total_result.scalar() or 0
-    peer_id_column = case((Call.user_id == target_user_id, Call.anchor_id), else_=Call.user_id)
-    result = await db.execute(
-        base_query.add_columns(SimulatedBilling, peer_id_column)
-        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
-        .order_by(Call.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
+    # Unanswered RTC attempts have no billable Call. Unanswered playback has one,
+    # but its billing never started. Neither overlaps the existing history above.
+    audit_peer_id = case((CallAudit.user_id == target_user_id, CallAudit.anchor_id), else_=CallAudit.user_id)
+    attempts = (
+        select(CallAudit.call_id, CallAudit.id, CallAudit.dialed_at, audit_peer_id)
+        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == CallAudit.call_id)
+        .where(
+            CallAudit.ended_at.is_not(None), CallAudit.duration_seconds == 0,
+            or_(
+                (CallAudit.call_type == "real") & CallAudit.call_id.is_(None)
+                & or_(CallAudit.user_id == target_user_id, CallAudit.anchor_id == target_user_id),
+                (CallAudit.call_type == "ai") & (CallAudit.user_id == target_user_id)
+                & (SimulatedBilling.billing_period == 0),
+            ),
+            # Existing apps require a peer_info object to decode a record.
+            select(User.user_id).where(User.user_id == audit_peer_id).exists(),
+        )
     )
-    calls = result.all()
+    history = calls.union_all(attempts).subquery()
+    total = await db.scalar(select(func.count()).select_from(history))
+    page_order = (history.c.created_time.desc(), history.c.call_id.desc().nulls_last(), history.c.audit_id.desc())
+    page_rows = (
+        select(history).order_by(*page_order).offset((page - 1) * page_size).limit(page_size)
+    ).subquery()
+    result = await db.execute(
+        select(Call, CallAudit, SimulatedBilling, page_rows.c.peer_id).select_from(page_rows)
+        .outerjoin(Call, Call.id == page_rows.c.call_id)
+        .outerjoin(CallAudit, CallAudit.id == page_rows.c.audit_id)
+        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
+        .order_by(page_rows.c.created_time.desc(), page_rows.c.call_id.desc().nulls_last(), page_rows.c.audit_id.desc())
+    )
+    records = result.all()
 
     # 批量取对端用户信息，避免 N+1 查询
-    peer_ids = {peer_id for _, _, peer_id in calls if peer_id}
+    peer_ids = {peer_id for _, _, _, peer_id in records if peer_id}
     peers = {}
     if peer_ids:
         peer_result = await db.execute(select(User).where(User.user_id.in_(peer_ids)))
@@ -691,24 +719,40 @@ async def get_call_records(
     online_statuses = await get_user_online_statuses(db, list(peers.values()))
 
     items = []
-    for call, billing, peer_id in calls:
+    for call, audit, billing, peer_id in records:
         peer = peers.get(peer_id)
-        duration_seconds = 0
-        if call.is_ended and call.created_time and call.updated_time:
-            if billing is not None:
-                duration_seconds = int(_simulated_duration(billing, call.updated_time))
-            else:
-                duration_seconds = max(0, int((call.updated_time - call.created_time).total_seconds()))
-
+        if audit is not None:
+            # Audit-only RTC entries need an integer display ID without colliding with real Call IDs.
+            item = {
+                "call_id": call.id if call is not None else -audit.id,
+                "call_type": call.call_type if call is not None else (
+                    CALL_TYPE_RTC_MATCH if audit.is_match else CALL_TYPE_RTC
+                ),
+                "is_ended": True,
+                "is_paid": False,
+                "duration_seconds": 0,
+                "created_time": int(audit.dialed_at.timestamp()),
+                "updated_time": int(audit.ended_at.timestamp()),
+            }
+        else:
+            duration_seconds = 0
+            if call.is_ended and call.created_time and call.updated_time:
+                if billing is not None:
+                    duration_seconds = int(_simulated_duration(billing, call.updated_time))
+                else:
+                    duration_seconds = max(0, int((call.updated_time - call.created_time).total_seconds()))
+            item = {
+                "call_id": call.id,
+                "call_type": call.call_type,
+                "is_ended": call.is_ended,
+                "is_paid": call.is_paid,
+                "duration_seconds": duration_seconds,
+                "created_time": int(call.created_time.timestamp()) if call.created_time else None,
+                "updated_time": int(call.updated_time.timestamp()) if call.updated_time else None,
+            }
         items.append({
-            "call_id": call.id,
+            **item,
             "peer_id": peer_id,
-            "call_type": call.call_type,
-            "is_ended": call.is_ended,
-            "is_paid": call.is_paid,
-            "duration_seconds": duration_seconds,
-            "created_time": int(call.created_time.timestamp()) if call.created_time else None,
-            "updated_time": int(call.updated_time.timestamp()) if call.updated_time else None,
             "peer_info": {
                 "user_id": peer.user_id,
                 "nickname": peer.nickname,

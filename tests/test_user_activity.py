@@ -1134,6 +1134,64 @@ def test_call_records_show_realtime_calls_to_both_participants(activity_api):
     assert api.client.get("/api/call/records", headers=anchor_headers, params={"user_id": 42}).status_code == 403
 
 
+def test_call_records_include_finalized_unanswered_attempts_before_pagination(activity_api):
+    from app.call_fees import CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH
+    from app.models import Call, CallAudit, User
+    from app.realtime_billing import RealtimeMeter
+
+    api = activity_api
+    dialed = datetime(2026, 1, 1, 10)
+    ended = dialed + timedelta(seconds=30)
+    meter = RealtimeMeter(api.sessions)
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add(User(user_id=44, login_session_id="fixture"))
+            db.add(Call(id=1, user_id=42, anchor_id=43, call_type=CALL_TYPE_RTC, is_ended=True, is_paid=True,
+                        created_time=dialed - timedelta(seconds=60), updated_time=dialed))
+            db.add(CallAudit(call_id=1, user_id=42, anchor_id=43, call_type="real", dialed_by="user",
+                             dialed_at=dialed - timedelta(seconds=65), ended_at=dialed, duration_seconds=60))
+        for session, caller, callee, is_match, reason in (
+            ("timeout", 42, 43, False, "timeout"),
+            ("reject", 43, 42, False, "user_manual"),
+            ("cancel", 42, 43, True, "user_manual"),
+            ("ringing", 42, 43, False, None),
+        ):
+            await meter.reserve(SimpleNamespace(id=session, caller=caller, callee=callee, payer_id=42, price=600,
+                                                is_match=is_match, dialed_at=dialed))
+            if reason:
+                await meter.finish(session, ended, reason=reason)
+
+    api.client.portal.call(seed)
+
+    def history(user_id, page=1, page_size=20):
+        response = api.client.get("/api/call/records", headers={"Authorization": f"Bearer {api.token(user_id)}"},
+                                  params={"page": page, "page_size": page_size})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    first_page = history(42, page_size=2)
+    second_page = history(42, page=2, page_size=2)
+    assert first_page["total"] == second_page["total"] == 4
+    assert first_page["total_pages"] == second_page["total_pages"] == 2
+    records = first_page["items"] + second_page["items"]
+    assert [record["call_id"] for record in records] == [-4, -3, -2, 1]
+    assert [record["call_type"] for record in records] == [CALL_TYPE_RTC_MATCH] + [CALL_TYPE_RTC] * 3
+    for record in records[:3]:
+        assert record["is_ended"] is True and record["is_paid"] is False
+        assert record["duration_seconds"] == 0
+        assert record["created_time"] == int(dialed.timestamp())
+        assert record["updated_time"] == int(ended.timestamp())
+    assert records[-1]["duration_seconds"] == 60 and records[-1]["is_paid"] is True
+    assert all(record["peer_id"] == record["peer_info"]["user_id"] == 43 for record in records)
+    anchor_records = history(43)["items"]
+    assert [record["call_id"] for record in anchor_records] == [-4, -3, -2, 1]
+    assert all(record["peer_id"] == record["peer_info"]["user_id"] == 42 for record in anchor_records)
+    assert history(44)["items"] == []
+    assert api.query("SELECT id FROM app_calls") == [(1,)]
+    assert api.query("SELECT id FROM app_transactions") == []
+
+
 def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, monkeypatch):
     from app import presence
     from app.models import Call, Media, User, UserFollow
@@ -2074,3 +2132,77 @@ def test_aib_prepare_rejects_real_host_without_debiting(activity_api):
     )
     assert response.status_code == 409, response.text
     assert api.query("SELECT COUNT(*) FROM app_calls")[0][0] == 0
+
+
+def test_aib_candidate_protocol_two_returns_explicit_realtime_mode(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            real = User(user_id=44, is_anchor=True, is_real=True, nickname="Real host")
+            db.add_all([
+                real,
+                User(user_id=45, is_anchor=True, is_real=False, nickname="AIB host"),
+                Media(user_id=45, url="https://example.test/aib.mp4", is_video=True, video_type=1),
+            ])
+            await db.flush()
+            db.add(HostApplication(
+                account_id=real.id,
+                user_id=44,
+                country="US",
+                languages="en",
+                status="active",
+                updated_at=datetime.now(),
+            ))
+
+    api.client.portal.call(seed)
+    response = api.client.post(
+        "/api/user/getAibCandidate",
+        json={"supports_realtime": True, "call_protocol": 2, "peer_id": 44},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {
+        "user_id": 44,
+        "mode": "realtime",
+        "nickname": "Real host",
+        "avatar": "",
+        "gender": 0,
+        "is_real": True,
+    }
+
+
+def test_aib_candidate_legacy_capability_excludes_realtime_hosts(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            real = User(user_id=44, is_anchor=True, is_real=True)
+            db.add_all([
+                real,
+                User(user_id=45, is_anchor=True, is_real=False),
+                Media(user_id=45, url="https://example.test/aib.mp4", is_video=True, video_type=1),
+            ])
+            await db.flush()
+            db.add(HostApplication(
+                account_id=real.id,
+                user_id=44,
+                country="US",
+                languages="en",
+                status="active",
+                updated_at=datetime.now(),
+            ))
+
+    api.client.portal.call(seed)
+    response = api.client.post(
+        "/api/user/getAibCandidate",
+        json={"supports_realtime": False, "call_protocol": 1},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user_id"] == 45
+    assert response.json()["data"]["mode"] == "aib"
