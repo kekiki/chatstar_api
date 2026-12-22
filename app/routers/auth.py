@@ -299,7 +299,7 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
     revoked = clear_identity_sessions(owner, host)
     session_id = uuid4().hex
     target.login_session_id = session_id
-    user_id, is_anchor = target.user_id, target.is_anchor
+    user_id, is_anchor, is_real = target.user_id, target.is_anchor, target.is_real
     token = create_token({"sub": str(user_id), "sid": session_id})
     user_dict = target.to_dict()
     user_dict["do_not_disturb_until"] = (target.do_not_disturb_until or 0
@@ -313,7 +313,7 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
     await db.commit()
     for uid, previous_session in revoked:
         await ws_manager.revoke_session(uid, previous_session)
-    schedule_user_activity(background_tasks, user_id, is_anchor)
+    schedule_user_activity(background_tasks, user_id, is_anchor, is_real)
     log_event(logger, logging.INFO, "auth.register" if registered else "auth.login",
               login_method=method, user_id=user_id)
     return {"code": 200, "data": session}

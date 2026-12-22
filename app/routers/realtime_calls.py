@@ -19,8 +19,9 @@ from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
-from app.models import User
+from app.models import Call, User
 from app.models.user_block import UserBlock
+from app.presence import active_simulated_viewers
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
 from app.security import current_user_readonly
@@ -29,6 +30,7 @@ from app.ws_manager import ws_manager
 router = APIRouter(prefix='/api/call/realtime', tags=['realtime calls'])
 sessions = RealtimeCalls(push_invite=android_push.send_call, push_cancel=android_push.cancel_call)
 logger = logging.getLogger(__name__)
+MATCH_ATTEMPTS_PER_TIER = 3
 Device = Annotated[UUID, Header(alias='X-ChatStar-Call-Client')]
 CurrentUser = Annotated[User, Depends(current_user_readonly)]
 
@@ -102,10 +104,9 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
     # For an anchor, matching is only a way to pick a recipient for a direct call.
     match_billing = random_target and not caller_is_anchor
-    candidates = (ws_manager.online_user_ids() - sessions.active.keys() - {user.user_id}
-                  if random_target else {data.peer_id})
-    if not candidates:
-        return ok({'state': 'no_match'})
+    caller_id = user.user_id
+    if random_target and caller_id in sessions.active:
+        return ok({'state': 'busy'})
     try:
         caller_price = call_price(user.call_price) if caller_is_anchor else None
     except (ValueError, OverflowError):
@@ -119,43 +120,86 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         eligible_role = User.is_anchor.is_not(True)
     else:
         eligible_role = User.is_anchor.is_(True) & User.is_real.is_(True)
-    query = select(User).where(User.user_id.in_(candidates), eligible_role, ~blocked, not_paused(User))
-    query = query.where(~paired_user_filter(user.user_id, User.user_id))
+    query = select(User).where(
+        eligible_role, ~blocked, not_paused(User), ~paired_user_filter(caller_id, User.user_id),
+    )
     if caller_is_anchor and await is_paused(db, user):
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
-    if random_target:
-        query = query.where(User.do_not_disturb_until <= int(time()))
-        if caller_price is None:
-            query = query.where(User.call_price >= 0)
-        else:
-            # Match initial_debit's ordinary call-card or diamond eligibility.
-            query = query.where(or_(User.call_card_num > 0, func.coalesce(User.balance, 0) >= caller_price))
-        query = query.order_by(func.random())
-    peer = await db.scalar(query.limit(1))
-    if peer is None or bool(peer.is_anchor) == caller_is_anchor:
-        return ok({'state': 'no_match'}) if random_target else invite_unavailable('peer_ineligible')
-    if (peer.do_not_disturb_until or 0) > int(time()):
-        return ok({'state': 'no_match' if random_target else 'busy'})
-    try:
-        price = caller_price if caller_price is not None else call_price(peer.call_price)
-    except (ValueError, OverflowError):
-        return invite_unavailable('invalid_call_price')
-    payer_id = peer.user_id if caller_is_anchor else user.user_id
-    if not caller_is_anchor and initial_debit(user, price, match_billing) is None:
-        return ok({'state': 'payer_balance_insufficient'})
-    caller_id, caller_name, caller_avatar = user.user_id, user.nickname or '', public_asset_url(user.avatar) or ''
-    peer_id, peer_name, peer_avatar = peer.user_id, peer.nickname or '', public_asset_url(peer.avatar) or ''
-    # Release the read connection before reserving the call in a write transaction.
+
+    caller_name = user.nickname or ''
+    caller_avatar = public_asset_url(user.avatar) or ''
     caller_session = user.login_session_id
-    callee_session = peer.login_session_id
-    await db.close()
-    snapshot = await sessions.create(caller_id, peer_id, caller_name, caller_avatar,
-                                     device.hex, settings, price=price, is_match=match_billing, payer_id=payer_id,
-                                     caller_media_receipt=data.media_receipts, allow_push=not random_target,
-                                     expected_sessions=(caller_session, callee_session))
-    if random_target and 'call_id' in snapshot:
-        snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
-    return ok(snapshot)
+
+    async def dial(peer: User, price: int, *, allow_push: bool) -> dict:
+        peer_id, peer_session = peer.user_id, peer.login_session_id
+        peer_name, peer_avatar = peer.nickname or '', public_asset_url(peer.avatar) or ''
+        # Release the read connection before reserving the call in a write transaction.
+        await db.close()
+        snapshot = await sessions.create(
+            caller_id, peer_id, caller_name, caller_avatar, device.hex, settings,
+            price=price, is_match=match_billing, payer_id=peer_id if caller_is_anchor else caller_id,
+            caller_media_receipt=data.media_receipts, allow_push=allow_push,
+            expected_sessions=(caller_session, peer_session),
+        )
+        if random_target and 'call_id' in snapshot:
+            snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
+        return snapshot
+
+    if not random_target:
+        peer = await db.scalar(query.where(User.user_id == data.peer_id).limit(1))
+        if peer is None or bool(peer.is_anchor) == caller_is_anchor:
+            return invite_unavailable('peer_ineligible')
+        if (peer.do_not_disturb_until or 0) > int(time()):
+            return ok({'state': 'busy'})
+        try:
+            price = caller_price if caller_price is not None else call_price(peer.call_price)
+        except (ValueError, OverflowError):
+            return invite_unavailable('invalid_call_price')
+        if not caller_is_anchor and initial_debit(user, price, False) is None:
+            return ok({'state': 'payer_balance_insufficient'})
+        return ok(await dial(peer, price, allow_push=True))
+
+    if caller_price is None and initial_debit(user, 0, True) is None:
+        return ok({'state': 'payer_balance_insufficient'})
+    query = query.where(User.do_not_disturb_until <= int(time()))
+    if caller_price is None:
+        query = query.where(User.call_price >= 0)
+    else:
+        # Match initial_debit's ordinary call-card or diamond eligibility.
+        in_playback = active_simulated_viewers().where(Call.user_id == User.user_id).correlate(User).exists()
+        query = query.where(
+            or_(User.call_card_num > 0, func.coalesce(User.balance, 0) >= caller_price), ~in_playback,
+        )
+    query = query.order_by(func.random()).limit(MATCH_ATTEMPTS_PER_TIER)
+
+    # Try online peers by WebSocket first. Only anchor-initiated matches can
+    # fall back to an offline device with a registered Android push session.
+    for allow_push in (False, True):
+        online = ws_manager.online_user_ids()
+        excluded = sessions.active.keys() | {caller_id}
+        if allow_push:
+            if not caller_is_anchor or not android_push.project_id():
+                break
+            tier = query.where(
+                User.user_id.not_in(online | excluded),
+                User.firebase_token != '', User.login_session_id != '',
+            )
+        else:
+            candidates = online - excluded
+            if not candidates:
+                continue
+            tier = query.where(User.user_id.in_(candidates))
+        for peer in await db.scalars(tier):
+            if caller_id in sessions.active:
+                return ok({'state': 'busy'})
+            try:
+                price = caller_price if caller_price is not None else call_price(peer.call_price)
+            except (ValueError, OverflowError):
+                continue
+            snapshot = await dial(peer, price, allow_push=allow_push)
+            if snapshot['state'] not in ('unavailable', 'busy'):
+                return ok(snapshot)
+    return ok({'state': 'busy' if caller_id in sessions.active else 'no_match'})
 
 
 @router.post('/{call_id}')

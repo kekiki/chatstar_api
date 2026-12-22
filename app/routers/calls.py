@@ -175,7 +175,10 @@ async def prepare_call(
         Media.video_type == 1, Media.is_video.is_(True), _video_available(),
         User.is_anchor.is_(True), User.call_price >= 0, not_managed_host(User),
     )
-    if not is_match:
+    if is_match:
+        # The app tries real-time matching first; playback is the AI fallback.
+        query = query.where(User.is_real.is_(False))
+    else:
         query = query.where(Media.user_id == data.peer_id)
     candidates = (await db.execute(query)).all()
     if not candidates:
@@ -222,8 +225,8 @@ async def createCall(
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
         media_result = await db.execute(select(Media).join(User, User.user_id == Media.user_id).where(
-            Media.video_type == 1, Media.is_video.is_(True), _video_available(), User.is_anchor.is_(True), User.call_price >= 0,
-            not_managed_host(User)))
+            Media.video_type == 1, Media.is_video.is_(True), _video_available(),
+            User.is_anchor.is_(True), User.is_real.is_(False), User.call_price >= 0, not_managed_host(User)))
         medias = media_result.scalars().all()
         if len(medias) <= 0:
             raise HTTPException(status_code=400, detail="Create match call failed")

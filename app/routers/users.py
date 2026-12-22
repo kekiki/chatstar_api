@@ -272,7 +272,7 @@ async def update_firebase_token(data: UpdateFirebaseTokenRequest, background_tas
     """Register Android push for the current login, or clear it with an empty token."""
     user = await lock_current_session(db, authorization)
     user.firebase_token = data.firebase_token or None
-    schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor, user.is_real)
     return {"code": 200, "data": {"message": "update successfully"}}
 
 @router.post("/user/translate")

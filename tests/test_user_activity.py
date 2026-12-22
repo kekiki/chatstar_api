@@ -25,7 +25,7 @@ def activity_api(tmp_path, monkeypatch, request):
 
     from app import activity, database
     from app.models import AppList, User
-    from app.routers import auth, calls, chat, hosts, social, tasks, users
+    from app.routers import admin_presence, auth, calls, chat, hosts, social, tasks, users
     from app.security import create_token
 
     path = tmp_path / "activity.sqlite"
@@ -69,7 +69,7 @@ def activity_api(tmp_path, monkeypatch, request):
         return create_token({"sub": str(user_id), "sid": "fixture"})
 
     app = FastAPI(lifespan=lifespan)
-    for router in (auth, calls, chat, hosts, social, tasks, users):
+    for router in (admin_presence, auth, calls, chat, hosts, social, tasks, users):
         app.include_router(router.router)
     with TestClient(app, client=("2001:db8::42", 12345)) as client:
         yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
@@ -1026,7 +1026,7 @@ def test_websocket_can_receive_server_push_without_sending_text(activity_api, mo
         assert ws.receive_json() == {"event": "ws_event_realtime_call", "data": {"state": "ringing"}}
 
 
-def test_websocket_does_not_count_anchors_or_invalid_tokens(activity_api):
+def test_websocket_does_not_count_ai_anchors_or_invalid_tokens(activity_api):
     api = activity_api
     with api.client.websocket_connect(f"/api/ws/connect?token={api.token(43)}") as ws:
         ws.send_json({"action": "ping"})
@@ -1035,6 +1035,53 @@ def test_websocket_does_not_count_anchors_or_invalid_tokens(activity_api):
         with api.client.websocket_connect("/api/ws/connect?token=invalid"):
             pytest.fail("WebSocket accepted an invalid token")
     assert api.rows() == []
+
+
+def test_real_anchor_activity_is_tracked_once_per_day(activity_api):
+    api = activity_api
+    api.query('UPDATE app_users SET is_real=TRUE WHERE user_id=43')
+    headers = {'Authorization': f'Bearer {api.token(43)}'}
+    assert api.client.get('/api/user/info', headers=headers).status_code == 200
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(43)}') as ws:
+        ws.send_json({'action': 'ping'})
+        ws.receive_json()
+        assert api.rows() == [('2026-01-01', 43)]
+        api.clock.now += timedelta(minutes=2)
+        ws.send_json({'action': 'ping'})
+        ws.receive_json()
+        assert api.rows() == [('2026-01-01', 43), ('2026-01-02', 43)]
+
+
+def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activity_api, monkeypatch):
+    from app.models import User
+    from app.routers import admin_presence, realtime_calls
+
+    api = activity_api
+    package = 'com.example.activity'
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=50, package_name=package, country='US', call_card_num=1, match_card_num=1),
+                User(user_id=51, package_name=package, country='US', balance=3600),
+                User(user_id=52, package_name=package, country='US', balance=400),
+                User(user_id=53, package_name=package, country='US', balance=9999, do_not_disturb_until=2_000_000_000),
+                User(user_id=54, package_name=package, country='US', is_anchor=True, is_real=True),
+                User(user_id=55, package_name=package, country='US', is_anchor=True, is_real=False),
+                User(user_id=56, package_name=package, country='JP', balance=9999),
+                User(user_id=57, package_name=package, country='US', balance=9999),  # Not connected.
+                User(user_id=58, package_name=package, country='US', balance=9999),  # In a call.
+            ])
+
+    api.client.portal.call(seed)
+    online = {50, 51, 52, 53, 54, 55, 56, 58}
+    monkeypatch.setattr(admin_presence.ws_manager, 'online_user_ids', lambda: online)
+    monkeypatch.setattr(admin_presence.ws_manager, 'is_online', online.__contains__)
+    monkeypatch.setattr(realtime_calls, 'sessions', SimpleNamespace(active={58: object()}))
+    response = api.client.get('/api/presence/summary', params={'package': package, 'country': 'US'})
+    assert response.status_code == 200
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=2, paid_callable=1)
 
 
 def test_call_records_show_realtime_calls_to_both_participants(activity_api):

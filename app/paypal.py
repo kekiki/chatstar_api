@@ -1,3 +1,4 @@
+import logging
 import os
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -7,8 +8,11 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi import HTTPException
 
+from app.logging_config import log_event
+
 Environment = Literal['sandbox', 'live']
 API_ORIGIN = 'https://api-m.sandbox.paypal.com'
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,7 @@ class Client:
         self.config = config
         self.token = None
 
-    def _json(self, response: httpx.Response) -> dict:
+    def _json(self, response: httpx.Response, operation: str) -> dict:
         try:
             response.raise_for_status()
             payload = response.json()
@@ -87,21 +91,35 @@ class Client:
                 return payload
         except (httpx.HTTPError, ValueError):
             pass
+        log_event(logger, logging.WARNING, 'order.external.provider_failed', operation=operation,
+                  environment=self.config.environment, provider_status=response.status_code,
+                  reason='invalid_response' if response.is_success else 'http_error')
         raise HTTPException(502, f'{self.config.label} request failed')
 
     async def call(self, method: str, path: str, *, request_id: str | None = None, body: dict | None = None) -> dict:
+        operation = 'oauth'
         try:
             if self.token is None:
                 response = await self.http.post(
                     '/v1/oauth2/token', auth=(self.config.client_id, self.config.client_secret),
                     data={'grant_type': 'client_credentials'},
                 )
-                self.token = self._json(response).get('access_token')
+                self.token = self._json(response, operation).get('access_token')
                 if not self.token:
+                    log_event(logger, logging.WARNING, 'order.external.provider_failed', operation=operation,
+                              environment=self.config.environment, reason='missing_access_token')
                     raise HTTPException(502, f'{self.config.label} did not return an access token')
+            if path.endswith('/verify-webhook-signature'):
+                operation = 'verify_signature'
+            elif path.endswith('/capture'):
+                operation = 'capture'
+            else:
+                operation = 'get_order' if method == 'GET' else 'create_order'
             headers = {'Authorization': f'Bearer {self.token}'}
             if request_id is not None:
                 headers['PayPal-Request-Id'] = request_id
-            return self._json(await self.http.request(method, path, headers=headers, json=body))
-        except httpx.RequestError:
+            return self._json(await self.http.request(method, path, headers=headers, json=body), operation)
+        except httpx.RequestError as error:
+            log_event(logger, logging.WARNING, 'order.external.provider_failed', operation=operation,
+                      environment=self.config.environment, reason='network_error', error_type=type(error).__name__)
             raise HTTPException(502, f'{self.config.label} is temporarily unavailable') from None

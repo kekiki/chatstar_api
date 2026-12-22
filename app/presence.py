@@ -13,6 +13,15 @@ from app.online_status import BUSY, OFFLINE, ONLINE, PUSH_REACHABLE, get_online_
 from app.ws_manager import ws_manager
 
 
+def active_simulated_viewers():
+    now = datetime.now()
+    return select(Call.user_id).outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id).where(
+        Call.is_ended.is_(False), Call.call_type.in_(SIMULATED_CALL_TYPES),
+        or_((SimulatedBilling.billing_period > 0) & (SimulatedBilling.paid_until > now),
+            SimulatedBilling.call_id.is_(None) & (Call.legacy_paid_until > now)),
+    )
+
+
 async def get_user_online_statuses(
     db: AsyncSession, users: list[User], *, live_media_user_ids: set[int] | None = None,
 ) -> dict[int, int]:
@@ -32,13 +41,8 @@ async def get_user_online_statuses(
     simulated_candidates = {user.user_id for user in users if user.user_id in connected_ids and not user.is_anchor}
     in_playback = set()
     if simulated_candidates:
-        now = datetime.now()
         in_playback = set(await db.scalars(
-            select(Call.user_id).outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id).where(
-                Call.user_id.in_(simulated_candidates), Call.is_ended.is_(False), Call.call_type.in_(SIMULATED_CALL_TYPES),
-                or_((SimulatedBilling.billing_period > 0) & (SimulatedBilling.paid_until > now),
-                    SimulatedBilling.call_id.is_(None) & (Call.legacy_paid_until > now)),
-            ).distinct(),
+            active_simulated_viewers().where(Call.user_id.in_(simulated_candidates)).distinct(),
         ))
 
     now_ts = int(time())

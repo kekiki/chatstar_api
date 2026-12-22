@@ -207,12 +207,30 @@ def test_call_reactions_are_only_generated_by_ai_anchor(playback_api, monkeypatc
         assert api.post("start", call_id=call_id).json()["code"] == 200
         assert api.post("start", call_id=call_id).json()["code"] == 200
     else:
-        assert api.post("create", call_type=legacy_call_type, peer_id=43).json()["code"] == 200
+        response = api.post("create", call_type=legacy_call_type, peer_id=43)
+        if legacy_call_type == 2 and is_real:
+            assert response.status_code == 400
+        else:
+            assert response.json()["code"] == 200
     assert api.query("SELECT user_id, follow_user_id FROM app_user_follows") == ([] if is_real else [(43, 42)])
     assert api.query("SELECT COUNT(*) FROM app_user_likes") == [(0,)]
     assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == (
         [] if is_real else [(999999, 42, "Host(ID:43) followed you.")]
     )
+
+
+@pytest.mark.parametrize('action', ['prepare', 'create'])
+def test_simulated_matching_only_uses_ai_anchor_videos(playback_api, action):
+    api = playback_api
+    api.query('UPDATE app_users SET is_real=1 WHERE user_id=43')
+    assert api.post(action, call_type=2).status_code == 400
+    assert api.ledger() == []
+
+    api.query('INSERT INTO app_users (user_id, is_anchor, is_real, call_price) VALUES (44, 1, 0, 600)')
+    api.query("""INSERT INTO app_medias (user_id, is_video, video_type, url)
+                 VALUES (44, 1, 1, 'https://example.test/ai-call.mp4')""")
+    result = api.post(action, call_type=2).json()
+    assert result['code'] == 200 and result['data']['peer_id'] == 44
 
 
 def test_ordinary_diamond_start_locks_price_and_rechecks_wallet(playback_api):

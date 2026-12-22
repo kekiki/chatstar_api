@@ -34,6 +34,8 @@ def signaling(monkeypatch):
                                                      nickname='', avatar='', do_not_disturb_until=0)),
     )
 
+    db.scalars = AsyncMock(side_effect=lambda _: [db.scalar.return_value])
+
     async def test_user(x_test_user: int = Header(None)):
         if x_test_user is None:
             raise HTTPException(401)
@@ -690,11 +692,15 @@ def test_invitation_checks_recipients_realtime_capability(signaling):
     asyncio.run(scenario())
 
 
-def test_matching_respects_presence_and_requires_billing_protocol(signaling, monkeypatch):
+@pytest.mark.parametrize('socket_reachable', [True, False])
+def test_matching_respects_presence_and_requires_billing_protocol(signaling, monkeypatch, socket_reachable):
     from app.routers.realtime_calls import ws_manager
 
     app, store, delivered, _, db = signaling
     online = set()
+    delivered.return_value = int(socket_reachable)
+    store.push_invite = AsyncMock(return_value=True)
+    monkeypatch.setenv('FCM_PROJECT_ID', 'chatstar-test')
     monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
 
     async def scenario():
@@ -707,11 +713,17 @@ def test_matching_respects_presence_and_requires_billing_protocol(signaling, mon
             assert v2.json()['data'] == {'state': 'unavailable'}
             offline = await client.post(path, headers=caller, json={'billing_version': 3, 'mode': 'match'})
             assert offline.json()['data'] == {'state': 'no_match'}
-            db.scalar.assert_not_awaited()
+            db.scalars.assert_not_awaited()
             delivered.assert_not_awaited()
 
             online.update((1, 2))
             matched = (await client.post(path, headers=caller, json={'billing_version': 3, 'mode': 'match'})).json()['data']
+            store.push_invite.assert_not_awaited()
+            if not socket_reachable:
+                assert matched == {'state': 'no_match'}
+                assert not store.active
+                await asyncio.gather(*tuple(store.tasks))
+                return
             assert matched['state'] == 'ringing' and matched['peer_id'] == 2
             call = store.calls[matched['call_id']]
             assert call.is_match and call.price == 600
@@ -761,19 +773,24 @@ def test_anchor_can_invite_with_empty_wallet_and_uses_its_own_price(signaling, m
     asyncio.run(run())
 
 
-def test_anchor_direct_call_and_matching_allow_legacy_users(signaling, monkeypatch):
+def test_anchor_matching_prioritizes_eligible_online_users_then_falls_back_to_push(signaling, monkeypatch):
+    from datetime import datetime, timedelta
     from time import time
 
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
     from app.database import Base
-    from app.models import User
+    from app.models import Call, User
     from app.models.user_block import UserBlock
     from app.routers.realtime_calls import current_user_readonly, get_db_readonly, ws_manager
 
     app, store, delivered, _, _ = signaling
     online = set()
     monkeypatch.setattr(ws_manager, 'online_user_ids', lambda: set(online))
+    monkeypatch.setenv('FCM_PROJECT_ID', 'chatstar-test')
+    store.push_invite = AsyncMock(return_value=True)
+    store.push_cancel = AsyncMock(return_value=True)
+    push_registration = {'firebase_token': 'test-token', 'login_session_id': 'test-session'}
 
     async def anchor():
         return SimpleNamespace(id=2, user_id=2, login_session_id='caller', nickname='Anchor', avatar='', is_anchor=True, is_real=True, call_price=600.99, balance=0)
@@ -785,14 +802,21 @@ def test_anchor_direct_call_and_matching_allow_legacy_users(signaling, monkeypat
                 await conn.run_sync(Base.metadata.create_all)
             async with AsyncSession(engine) as db:
                 db.add_all([
-                    User(user_id=1, is_real=True, balance=599),
+                    User(user_id=1, is_real=True, **push_registration, balance=599),
                     User(user_id=3, is_real=False, balance=0, call_card_num=1),
                     User(user_id=4, is_real=True, balance=600),
-                    User(user_id=5, is_real=True, balance=0, match_card_num=1),
-                    User(user_id=6, is_real=True, balance=400),
-                    User(user_id=7, is_real=True, balance=1500, do_not_disturb_until=int(time()) + 60),
-                    User(user_id=8, is_real=True, balance=1500),
-                    User(user_id=9, is_real=True, balance=1500),
+                    User(user_id=5, is_real=True, **push_registration, balance=0, match_card_num=1),
+                    User(user_id=6, is_real=True, **push_registration, balance=400),
+                    User(user_id=7, is_real=True, **push_registration, balance=1500, do_not_disturb_until=int(time()) + 60),
+                    User(user_id=8, is_real=True, **push_registration, balance=1500),
+                    User(user_id=9, is_real=True, **push_registration, balance=1500),
+                    User(user_id=10, call_card_num=1, **push_registration),
+                    User(user_id=11, balance=1500, **push_registration),
+                    Call(user_id=11, call_type=0, legacy_paid_until=datetime.now() + timedelta(minutes=1)),
+                    User(user_id=12, balance=1500, firebase_token='test-token'),
+                    User(user_id=13, balance=1500, login_session_id='logged-in', firebase_token=''),
+                    User(user_id=14, is_anchor=True, is_real=True, balance=1500, **push_registration),
+                    User(user_id=15, balance=1500, **push_registration),
                     UserBlock(user_id=8, block_user_id=2),
                     UserBlock(user_id=2, block_user_id=9),
                 ])
@@ -815,7 +839,9 @@ def test_anchor_direct_call_and_matching_allow_legacy_users(signaling, monkeypat
                 assert store.calls[direct['call_id']].payer_id == 3
                 await client.post(f"{path}/{direct['call_id']}", headers=device,
                                   json={'action': 'end', 'billing_version': 3})
-                ineligible = {1, 5, 6, 7, 8, 9}
+                # User 15 is already ringing in another RTC call.
+                store.active[15] = SimpleNamespace(state='ringing')
+                ineligible = {1, 5, 6, 7, 8, 9, 11, 14, 15}
                 for eligible in (3, 4):
                     online.clear()
                     online.update(ineligible | {eligible})
@@ -824,13 +850,45 @@ def test_anchor_direct_call_and_matching_allow_legacy_users(signaling, monkeypat
                     call = store.calls[reply['call_id']]
                     assert call.payer_id == eligible and call.price == 600 and not call.is_match
                     assert delivered.await_args.args[0] == eligible
+                    store.push_invite.assert_not_awaited()
                     await client.post(f"{path}/{reply['call_id']}", headers=device,
                                       json={'action': 'end', 'billing_version': 3})
+                # All eligible online users have disconnected. Offline candidates
+                # must still pass the same wallet, DND, block and busy checks.
                 online.clear()
-                online.update(ineligible)
-                delivered.reset_mock()
+                delivered.side_effect = lambda uid, *_: int(uid in online)
+                reply = (await client.post(path, headers=device, json=data)).json()['data']
+                assert reply['state'] == 'ringing' and reply['peer_id'] == 10
+                call = store.calls[reply['call_id']]
+                assert (call.payer_id, call.price, call.is_match) == (10, 600, False)
+                store.push_invite.assert_awaited_once_with(10, 2, call.id, call.pushed_until)
+                await client.post(f'{path}/{call.id}', headers=device,
+                                  json={'action': 'end', 'billing_version': 3})
+                await asyncio.gather(*tuple(store.tasks))
+                store.push_cancel.assert_awaited_once()
+
+                # A stale socket doesn't prevent trying a push-reachable user.
+                online.add(3)
+                delivered.return_value = 0
+                delivered.side_effect = None
+                store.push_invite.reset_mock()
+                reply = (await client.post(path, headers=device, json=data)).json()['data']
+                assert reply['state'] == 'ringing' and reply['peer_id'] == 10
+                store.push_invite.assert_awaited_once()
+                await client.post(f"{path}/{reply['call_id']}", headers=device,
+                                  json={'action': 'end', 'billing_version': 3})
+
+                # Failed or disabled FCM must not leave a ringing session.
+                online.clear()
+                store.push_invite.reset_mock()
+                store.push_invite.return_value = False
                 assert (await client.post(path, headers=device, json=data)).json()['data'] == {'state': 'no_match'}
-                delivered.assert_not_awaited()
+                assert set(store.active) == {15}
+                store.push_invite.assert_awaited_once()
+                monkeypatch.delenv('FCM_PROJECT_ID')
+                store.push_invite.reset_mock()
+                assert (await client.post(path, headers=device, json=data)).json()['data'] == {'state': 'no_match'}
+                store.push_invite.assert_not_awaited()
         finally:
             while store.tasks:
                 await asyncio.gather(*tuple(store.tasks), return_exceptions=True)

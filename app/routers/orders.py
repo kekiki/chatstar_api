@@ -67,10 +67,14 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
     if not package_name:
         raise HTTPException(status_code=400, detail="Missing package_name header")
     if GOOGLE_PLAY not in await package_channels(db, package_name):
+        log_event(logger, logging.WARNING, 'order.create.rejected', reason='channel_unavailable',
+                  package_name=package_name, sku=data.sku, product_type=data.type)
         raise HTTPException(403, "Google Play is not enabled for this package")
     if data.type == 1:
         account = await locked_wallet(db, user.user_id)
         if not account or not await first_recharge_available(db, account):
+            log_event(logger, logging.WARNING, 'order.create.rejected', reason='first_recharge_unavailable',
+                      package_name=package_name, sku=data.sku, product_type=data.type)
             raise HTTPException(409, 'First recharge is no longer available')
     
     now = datetime.now()
@@ -94,7 +98,7 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
     db.add(order)
     await db.flush()
     log_event(logger, logging.INFO, "order.created", order_no=order.order_no, user_id=user.user_id,
-              package_name=order.package_name, sku=order.sku)
+              package_name=order.package_name, sku=order.sku, product_type=order.type)
     return {"code": 200, "data": order.to_dict()}
 
 @router.get("/user/orders")

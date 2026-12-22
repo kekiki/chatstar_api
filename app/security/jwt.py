@@ -70,7 +70,7 @@ async def current_user(
     db: AsyncSession = Depends(get_db, scope="function"),
 ) -> User:
     user = await _resolve_user(authorization, db)
-    schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor, user.is_real)
     return user
 
 
@@ -80,5 +80,5 @@ async def current_user_readonly(
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
 ) -> User:
     user = await _resolve_user(authorization, db)
-    schedule_user_activity(background_tasks, user.user_id, user.is_anchor)
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor, user.is_real)
     return user

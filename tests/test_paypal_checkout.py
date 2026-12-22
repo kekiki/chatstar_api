@@ -68,6 +68,26 @@ class PayPalSettingsTest(unittest.TestCase):
             self.assertEqual(checkout.paypal.settings().client_id, 'client')
 
 
+class PayPalClientTest(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_error_logs_stage_and_status_without_payload(self):
+        def provider(request):
+            if request.url.path == '/v1/oauth2/token':
+                return httpx.Response(200, json={'access_token': 'private-oauth-token'})
+            return httpx.Response(422, json={'message': 'private-payment-error'})
+
+        config = checkout.paypal.Settings('client', 'secret', 'merchant', 'webhook', 'https://example.test')
+        async with httpx.AsyncClient(base_url=config.api_origin, transport=httpx.MockTransport(provider)) as http:
+            with self.assertLogs('app.paypal', 'WARNING') as logs:
+                with self.assertRaises(checkout.HTTPException):
+                    await checkout.paypal.Client(http, config).call('POST', '/v2/checkout/orders/PRIVATEORDER/capture')
+        self.assertEqual(logs.records[0].event_fields, {
+            'operation': 'capture', 'environment': 'sandbox', 'provider_status': 422, 'reason': 'http_error',
+        })
+        record = str(logs.records[0].__dict__).lower()
+        for value in ('private-oauth-token', 'private-payment-error', 'privateorder'):
+            self.assertNotIn(value, record)
+
+
 class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -478,15 +498,24 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
     async def test_pending_and_mismatched_capture_do_not_credit(self):
         await self.create_checkout()
         self.assertEqual((await self.provider_event('PENDING')).status_code, 200)
-        self.assertEqual((await self.provider_event(price='0.01')).status_code, 502)
-        self.assertEqual((await self.provider_event(merchant='OTHER')).status_code, 502)
+        with self.assertLogs(checkout.logger, 'WARNING') as logs:
+            self.assertEqual((await self.provider_event(price='0.01')).status_code, 502)
+            self.assertEqual((await self.provider_event(merchant='OTHER')).status_code, 502)
+        self.assertEqual([log.event_fields['reason'] for log in logs.records], [
+            'amount_or_currency_mismatch', 'reference_or_payee_mismatch',
+        ])
         await self.assert_wallet(10, [])
 
     async def test_duplicate_capture_and_full_refund_are_idempotent(self):
         await self.create_checkout(rewards={'paypal': 1_000_001})
         await self.configure_product_rewards({'paypal': 999})
-        self.assertEqual((await self.provider_event()).status_code, 200)
-        self.assertEqual((await self.provider_event()).status_code, 200)
+        with self.assertLogs(checkout.logger, 'INFO') as logs:
+            self.assertEqual((await self.provider_event()).status_code, 200)
+            self.assertEqual((await self.provider_event()).status_code, 200)
+        settlements = [log.event_fields for log in logs.records if log.msg == 'order.external.settled']
+        self.assertEqual(len(settlements), 1)
+        self.assertEqual(settlements[0]['order_no'], self.reference)
+        self.assertEqual(settlements[0]['outcome'], 'credited')
         await self.assert_wallet(1_000_111, [1_000_101])
         self.notify.assert_awaited_once()
         order_history = await self.client.get('/api/user/orders', headers=self.headers)
