@@ -349,9 +349,10 @@ async def createCall(
         if call:
             if call.legacy_call_price is None:
                 call.legacy_call_price = anchor.call_price
+            #直播价格暂时用通话价格的1.2倍
             return {
                 "code": 200,
-                "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 3},
+                "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 1.2}, 
             }
 
         free_seconds = 30
@@ -379,9 +380,10 @@ async def createCall(
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
+        #直播价格暂时用通话价格的1.2倍
         return {
             "code": 200,
-            "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 3, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 1.2, 'free_seconds': free_seconds},
         }
     
     else:
