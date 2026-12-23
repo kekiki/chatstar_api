@@ -16,7 +16,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
 from app.activity import track_user_activity
-from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
+from app.chat_delivery import (
+    deliver_pending_chat_messages, gift_message_content, is_ai_anchor, send_live_chat_text, store_chat_message,
+)
 from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
@@ -394,6 +396,24 @@ async def _pick_random_anchor(db: AsyncSession, user_id: int, recent_anchor_ids:
     # return result.scalars().first()
 
 
+async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) -> bool:
+    text = await ai_client.chat_endpoint(
+        content=random.choice(SOLICIT_OPENERS),
+        lang_code=anchor.language_code,
+        role_desc=_build_role_desc(anchor),
+        history_messages=[],
+    )
+    if not text:
+        return False
+
+    if anchor.is_real:
+        return await send_live_chat_text(anchor.user_id, user_id, text, sender_nickname=anchor.nickname)
+
+    await send_chat_message(db=db, sender_id=anchor.user_id, receiver_id=user_id, msg_type='text', content=text)
+    await db.commit()
+    return True
+
+
 async def solicit_chat_task(user_id: int):
     """周期性给在线用户发送主播引导消息。
 
@@ -419,20 +439,9 @@ async def solicit_chat_task(user_id: int):
                     if not replied and sent_today < SOLICIT_MAX_PER_DAY:
                         anchor = await _pick_random_anchor(db, user_id, recent_anchor_ids)
                         if anchor:
-                            # 注意: commit 会使 ORM 对象过期(expire_on_commit), 之后不可再访问其属性,
-                            # 所以先取好所有需要的字段
+                            # 发送可能提交事务并使 ORM 对象过期，先取出主播 ID。
                             anchor_user_id = anchor.user_id
-                            anchor_lang = anchor.language_code
-                            text = await ai_client.chat_endpoint(
-                                content=random.choice(SOLICIT_OPENERS),
-                                # 主播资料是什么语言就一直用什么语言发消息
-                                lang_code=anchor_lang,
-                                role_desc=_build_role_desc(anchor),
-                                history_messages=[],
-                            )
-                            if text:
-                                await send_chat_message(db=db, sender_id=anchor_user_id, receiver_id=user_id, msg_type='text', content=text)
-                                await db.commit()
+                            if await _send_solicit_message(db, anchor, user_id):
                                 _incr_solicit_sent_today(user_id)
                                 recent_anchor_ids.add(anchor_user_id)
                                 if len(recent_anchor_ids) > SOLICIT_RECENT_ANCHOR_LIMIT:

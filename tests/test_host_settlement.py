@@ -408,6 +408,67 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
         asyncio.run(engine.dispose())
 
 
+
+def test_host_income_groups_confirmed_call_segments_before_pagination():
+    from fastapi import Response
+
+    from app.database import Base
+    from app.models import HostApplication, HostEarning
+    from app.routers.hosts import income
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine)
+            start = dt.datetime(2026, 4, 30, 15, 45)  # The call crosses midnight in UTC+8.
+            call = 'call:' + 'a' * 32
+            other_call = 'call:' + 'b' * 32
+
+            def earning(key, kind, diamonds, usd_micros, at, account_id=11):
+                return HostEarning(source_key=key, kind=kind, diamonds=diamonds,
+                                   usd_micros=usd_micros, recognized_at=at, account_id=account_id,
+                                   diamonds_per_usd=1000)
+
+            async with factory.begin() as db:
+                db.add(HostApplication(account_id=11, user_id=101, country='Peru', languages='Spanish',
+                                       status='active', updated_at=start))
+                db.add_all([
+                    earning(f'{call}:{period}', 'call', 600, 253_001, start + dt.timedelta(minutes=period))
+                    for period in range(1, 28)
+                ])
+                db.add_all([
+                    earning(f'{call}:28', 'call', 3600, 1_800_000, None),  # Not yet recognized.
+                    earning(f'{other_call}:1', 'call', 100, 50_000, start),
+                    earning(f'{other_call}:2', 'call', 100, 50_000, start + dt.timedelta(hours=1), account_id=12),
+                    earning('refund:1', 'refund', -100, -50_000, start + dt.timedelta(hours=1)),
+                    *(earning(f'gift:{i}', 'gift', i, i * 100, start - dt.timedelta(minutes=i))
+                      for i in range(1, 24)),
+                ])
+
+            async with factory() as db:
+                args = dict(response=Response(), user=SimpleNamespace(id=11, user_id=101), db=db)
+                first = (await income(page=1, **args))['data']
+                second = (await income(page=2, **args))['data']
+                assert first['more'] and not second['more']
+                assert len(first['earnings']) == 25
+                assert first['earnings'][:3] == [
+                    {'kind': 'refund', 'diamonds': -100, 'usd_micros': -50_000, 'date': '2026-05-01'},
+                    {'kind': 'call', 'diamonds': 16_200, 'usd_micros': 6_831_027, 'date': '2026-05-01'},
+                    {'kind': 'call', 'diamonds': 100, 'usd_micros': 50_000, 'date': '2026-04-30'},
+                ]
+                assert [item['diamonds'] for item in first['earnings'][3:]] == list(range(1, 23))
+                assert second['earnings'] == [
+                    {'kind': 'gift', 'diamonds': 23, 'usd_micros': 2300, 'date': '2026-04-30'},
+                ]
+                assert first['unbilled_cents'] == 685  # Unchanged ledger total, rounded down to cents.
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 def test_identity_migration_preserves_legacy_applications_and_is_repeatable():
     from app.database import _upgrade_host_identity
 

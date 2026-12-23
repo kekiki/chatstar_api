@@ -22,8 +22,9 @@ request_logger = logging.getLogger("app.request")
 
 # Structured events accept diagnostic metadata, not headers, credentials or payloads.
 EVENT_FIELDS = frozenset({
-    "accepted", "amount", "asset_type", "attempt_count", "both_active_count", "call_id", "call_type",
-    "callee_track_state", "caller_track_state", "close_code", "diamonds_granted", "diamonds_revoked",
+    "accepted", "amount", "asset_type", "attempt_count", "billing_period", "both_active_count", "call_id", "call_type",
+    "callee_can_subscribe", "callee_track_state", "caller_can_subscribe", "caller_track_state", "close_code",
+    "diamonds_granted", "diamonds_revoked",
     "duration_ms", "elapsed_ms", "environment", "error_count", "error_type", "error_types", "gift_id", "google_order_id",
     "google_status", "login_method", "media_receivers", "method", "missing_fields", "notification_type", "operation", "order_no",
     "order_status", "outcome", "package_name", "peak_rss_bytes", "pid", "product_id", "product_type", "provider_status", "purchase_state", "reason",

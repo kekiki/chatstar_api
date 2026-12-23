@@ -252,14 +252,29 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
         func.coalesce(func.sum(case((HostPayout.status != 'paid', HostPayout.gross_cents), else_=0)), 0),
     ).where(HostPayout.account_id == user.id))).one()
     offset = (page - 1) * 25
-    earnings = list(await db.scalars(select(HostEarning).where(*recognized).order_by(
-        HostEarning.recognized_at.desc(), HostEarning.id.desc()).offset(offset).limit(26)))
+    # RTC ledger keys are call:<32-character session ID>:<period>. Group only
+    # for display, before pagination; gifts and refund adjustments stay separate.
+    session_id_length = 32
+    activity_key = case(
+        ((HostEarning.kind == 'call') & HostEarning.source_key.like('call:' + '_' * session_id_length + ':%'),
+         func.substr(HostEarning.source_key, 1, len('call:') + session_id_length)),
+        else_=HostEarning.source_key,
+    ).label('activity_key')
+    latest_at = func.max(HostEarning.recognized_at).label('recognized_at')
+    earnings = (await db.execute(select(
+        HostEarning.kind,
+        func.sum(HostEarning.usd_micros).label('usd_micros'),
+        func.sum(HostEarning.diamonds).label('diamonds'),
+        latest_at,
+        activity_key,
+    ).where(*recognized).group_by(HostEarning.kind, 'activity_key').order_by(
+        latest_at.desc(), func.max(HostEarning.id).desc()).offset(offset).limit(26))).all()
     payouts = list(await db.scalars(select(HostPayout).where(HostPayout.account_id == user.id).order_by(
         HostPayout.is_final.desc(), HostPayout.month.desc(), HostPayout.id.desc()).offset(offset).limit(26)))
     return ok({'currency': 'USD', 'minimum_cents': MIN_PAYOUT_CENTS,
                'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed),
                'awaiting_payment_cents': int(awaiting_payment),
                'more': len(earnings) > 25 or len(payouts) > 25,
-               'earnings': [{'kind': row.kind, 'usd_micros': row.usd_micros, 'diamonds': row.diamonds,
+               'earnings': [{'kind': row.kind, 'usd_micros': int(row.usd_micros), 'diamonds': int(row.diamonds),
                              'date': row.recognized_at.replace(tzinfo=dt.timezone.utc).astimezone(TZ).date().isoformat()} for row in earnings[:25]],
                'payouts': [_payout_response(row) for row in payouts[:25]]})

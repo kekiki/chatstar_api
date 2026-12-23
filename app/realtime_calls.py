@@ -34,6 +34,8 @@ MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
 PARTICIPANT_RETRY_DELAYS = (0.25, 0.75)
 PARTICIPANT_RETRY_TIMEOUT_SECONDS = 8
+RENEWAL_RECOVERY_SECONDS = 8
+RENEWAL_RECHECK_SECONDS = 0.5
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
 _CALL_ROOM = re.compile(r'chatstar-1v1-([0-9a-f]{32})')
@@ -468,10 +470,13 @@ class RealtimeCalls:
                 return retry_identity(user)
             return str(user)
 
+        def participant_pair(peers):
+            return [peers.get(identity_for(user, peers)) for user in users]
+
         async def connected(*, retry=False):
             peers = (await participants_with_retry(config, call.room) if retry
                      else await config.participants(call.room))
-            pair = [peers.get(identity_for(user, peers)) for user in users]
+            pair = participant_pair(peers)
             return pair if all(pair) else None
 
         camera = ('CAMERA', 1)
@@ -491,16 +496,70 @@ class RealtimeCalls:
                 if track.get('source') in camera + microphone and not track.get('muted')
             )) for participant in pair)
 
-        def track_state(participant):
+        def track_state(participant, *, unmuted=True):
             if not participant:
                 return 'not_active'
-            video = has_source(participant, camera, unmuted=True)
-            audio = has_source(participant, microphone, unmuted=True)
+            video = has_source(participant, camera, unmuted=unmuted)
+            audio = has_source(participant, microphone, unmuted=unmuted)
             if video and audio:
                 return 'both_published'
             if video:
                 return 'camera_only'
-            return 'microphone_only' if audio else 'no_unmuted_tracks'
+            return 'microphone_only' if audio else ('no_unmuted_tracks' if unmuted else 'no_tracks')
+
+        async def restore_subscriptions(pair):
+            for user, participant, peer in ((call.caller, pair[0], pair[1]),
+                                            (call.callee, pair[1], pair[0])):
+                if call.state == 'accepted' and not can_subscribe(participant):
+                    await config.open_media(call.room, paid_identities.get(user, user), peer)
+
+        async def check_renewal():
+            # One budget for all rechecks and repairs, including RoomService retries.
+            # Do not debit from a cached snapshot or from the result of a repair RPC.
+            started = clock()
+            pair = [None, None]
+            attempts = 0
+            failure = None
+            error_type = None
+            checking_room = False
+            try:
+                async with asyncio.timeout(RENEWAL_RECOVERY_SECONDS):
+                    while call.state == 'accepted':
+                        attempts += 1
+                        checking_room = True
+                        peers = await participants_with_retry(config, call.room)
+                        checking_room = False
+                        pair = participant_pair(peers)
+                        if not all(pair):
+                            failure = 'participant_left'
+                        elif not has_media_tracks(pair, unmuted=False):
+                            # Intentionally muted tracks still count as publications.
+                            failure = 'renewal_tracks_missing'
+                        elif not all(map(can_subscribe, pair)):
+                            failure = 'renewal_subscription_missing'
+                            try:
+                                await restore_subscriptions(pair)
+                            except (httpx.HTTPError, RuntimeError, TimeoutError) as exc:
+                                error_type = type(exc).__name__
+                        else:
+                            failure = None
+                            break
+                        await asyncio.sleep(RENEWAL_RECHECK_SECONDS)
+            except (TimeoutError, httpx.HTTPError) as exc:
+                if checking_room:
+                    failure = 'renewal_livekit_unavailable'
+                error_type = type(exc).__name__
+            if attempts > 1 or failure is not None:
+                log_event(logger, logging.WARNING if failure else logging.INFO,
+                          'realtime_call.renewal_check', call_id=call.id,
+                          billing_period=call.payment.period, attempt_count=attempts,
+                          outcome='failed' if failure else 'recovered', reason=failure,
+                          elapsed_ms=round((clock() - started) * 1000, 2), error_type=error_type,
+                          caller_track_state=track_state(pair[0], unmuted=False),
+                          callee_track_state=track_state(pair[1], unmuted=False),
+                          caller_can_subscribe=can_subscribe(pair[0]) if pair[0] else None,
+                          callee_can_subscribe=can_subscribe(pair[1]) if pair[1] else None)
+            return failure
 
         async def wait_for_tracks():
             attempts = both_active = errors = 0
@@ -744,11 +803,8 @@ class RealtimeCalls:
                     try:
                         async with asyncio.timeout(remaining):
                             peers = await connected()
-                            if peers is not None and call.state == 'accepted':
-                                for user, participant, peer in ((call.caller, peers[0], peers[1]),
-                                                                 (call.callee, peers[1], peers[0])):
-                                    if not can_subscribe(participant):
-                                        await config.open_media(call.room, paid_identities.get(user, user), peer)
+                            if peers is not None:
+                                await restore_subscriptions(peers)
                     except (httpx.HTTPError, RuntimeError, TimeoutError):
                         # The participant may leave again during the update. Retry on the next poll.
                         pass
@@ -756,24 +812,12 @@ class RealtimeCalls:
                     await asyncio.sleep(min(MEDIA_POLL_SECONDS, max(0, remaining)))
                     continue
 
-                try:
-                    peers = await connected(retry=True)
-                except (TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
-                        httpx.HTTPStatusError) as exc:
-                    log_event(logger, logging.WARNING, 'realtime_call.renewal_check_unavailable',
-                              call_id=call.id, error_type=type(exc).__name__)
-                    self.finish(call, 'media_failed', config,
-                                reason='renewal_livekit_unavailable')
-                    return
+                failure = await check_renewal()
                 if call.state != 'accepted':
                     return
-                if peers is None or not all(map(can_subscribe, peers)):
-                    self.finish(call, 'ended', config, reason='participant_left')
-                    return
-                # An intentional mute keeps its publication. Missing tracks indicate
-                # the room has not recovered enough to start another paid segment.
-                if not has_media_tracks(peers, unmuted=False):
-                    self.finish(call, 'media_failed', config, reason='renewal_tracks_missing')
+                if failure is not None:
+                    self.finish(call, 'ended' if failure == 'participant_left' else 'media_failed',
+                                config, reason=failure)
                     return
                 payment = await self.meter.debit(call.id)
                 if payment is None:

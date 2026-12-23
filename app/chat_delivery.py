@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from time import time
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -45,6 +46,16 @@ def chat_message_event_data(message: ChatMessage, sender_nickname: str | None) -
         # Delivery metadata, not a snapshot persisted in chat history.
         data["sender_nickname"] = sender_nickname
     return data
+
+
+async def send_live_chat_text(sender_id: int, receiver_id: int, content: str,
+                              *, sender_nickname: str | None = None) -> bool:
+    """Push a text message over WebSocket only, with no history or offline replay."""
+    message = ChatMessage(msg_no=uuid4().hex, sender_id=sender_id, receiver_id=receiver_id,
+                          msg_type="text", content=content, created_time=int(time()))
+    return bool(await ws_manager.send_to_user(
+        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, chat_message_event_data(message, sender_nickname),
+    ))
 
 
 async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | None = None) -> None:

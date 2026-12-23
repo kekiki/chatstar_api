@@ -372,15 +372,19 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
 
 @pytest.mark.parametrize('subscribe_field', ['canSubscribe', 'can_subscribe'])
 @pytest.mark.parametrize('renewal_media', [
-    'unsubscribed', 'missing_tracks', 'camera_muted',
-    'transient_service_error', 'persistent_service_error',
+    'unsubscribed', 'missing_tracks', 'camera_muted', 'missing_participant',
+    'participant_recovers', 'subscription_recovers', 'tracks_republished',
+    'transient_service_error', 'persistent_service_error', 'stalled_service', 'hangup_during_recheck',
 ])
 def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
-        environment, monkeypatch, subscribe_field, renewal_media):
+        environment, monkeypatch, caplog, subscribe_field, renewal_media):
     from app import realtime_calls as service
     from app.realtime_billing import MeterUpdate
 
     monkeypatch.setattr(service, 'MEDIA_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(service, 'RENEWAL_RECOVERY_SECONDS', 0.15)
+    monkeypatch.setattr(service, 'RENEWAL_RECHECK_SECONDS', 0.01)
+    caplog.set_level(logging.INFO, logger=service.__name__)
 
     async def run():
         clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
@@ -426,6 +430,31 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                 meter.debit.assert_not_awaited()
 
                 clock.now = deadline
+                config.participants.reset_mock()
+                if renewal_media in ('participant_recovers', 'subscription_recovers', 'tracks_republished'):
+                    first_pair = dict(peers)
+                    if renewal_media == 'participant_recovers':
+                        first_pair.pop('2')
+                    elif renewal_media == 'subscription_recovers':
+                        peers['2']['permission'][subscribe_field] = False
+                    else:
+                        first_pair['2'] = {**peers['2'], 'tracks': []}
+
+                    async def read_snapshot(_room):
+                        if config.participants.await_count <= 2:
+                            meter.debit.assert_not_awaited()
+                        return first_pair if config.participants.await_count == 1 else peers
+
+                    config.participants.side_effect = read_snapshot
+                    while call.payment.period == 1:
+                        await asyncio.sleep(0.001)
+                    meter.debit.assert_awaited_once_with(call.id)
+                    assert config.participants.await_count >= 2
+                    assert config.open_media.await_count == (4 if renewal_media == 'subscription_recovers' else 3)
+                    event, = [r.event_fields for r in caplog.records
+                              if r.getMessage() == 'realtime_call.renewal_check']
+                    assert event['outcome'] == 'recovered' and event['attempt_count'] == 2
+                    return
                 if renewal_media == 'transient_service_error':
                     monkeypatch.setattr(service, 'PARTICIPANT_RETRY_DELAYS', (0,))
                     config.participants.side_effect = [httpx.ConnectTimeout('temporary'), peers]
@@ -440,7 +469,27 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                     config.participants.side_effect = httpx.ConnectTimeout('unavailable')
                     await call.billing_task
                     assert call.state == 'media_failed'
+                    assert call.audit_reason == 'renewal_livekit_unavailable'
                     assert meter.debit.await_count == 0
+                    return
+                if renewal_media in ('stalled_service', 'hangup_during_recheck'):
+                    checking = asyncio.Event()
+
+                    async def stall(_room):
+                        checking.set()
+                        await asyncio.Future()
+
+                    config.participants.side_effect = stall
+                    await checking.wait()
+                    assert call.state == 'accepted'
+                    if renewal_media == 'hangup_during_recheck':
+                        store.end(call, 1, 'a', config, end_reason='manual')
+                        await asyncio.gather(call.billing_task, return_exceptions=True)
+                        assert call.audit_reason == 'user_manual'
+                    else:
+                        await call.billing_task
+                        assert call.audit_reason == 'renewal_livekit_unavailable'
+                    meter.debit.assert_not_awaited()
                     return
                 if renewal_media == 'camera_muted':
                     peers['2']['tracks'][0]['muted'] = True
@@ -451,10 +500,21 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                     return
                 if renewal_media == 'unsubscribed':
                     peers['2']['permission'][subscribe_field] = False
+                    config.open_media.side_effect = RuntimeError('permission unavailable')
+                    reason = 'renewal_subscription_missing'
+                elif renewal_media == 'missing_participant':
+                    peers.pop('2')
+                    reason = 'participant_left'
                 else:
                     peers['2']['tracks'] = []
+                    reason = 'renewal_tracks_missing'
                 await call.billing_task
-                assert call.state == ('ended' if renewal_media == 'unsubscribed' else 'media_failed')
+                assert call.state == ('ended' if reason == 'participant_left' else 'media_failed')
+                assert call.audit_reason == reason
+                assert config.participants.await_count >= 2
+                event, = [r.event_fields for r in caplog.records
+                          if r.getMessage() == 'realtime_call.renewal_check']
+                assert event['reason'] == reason and event['billing_period'] == 1
                 meter.debit.assert_not_awaited()
         finally:
             store.end(call, 1, 'a', config)

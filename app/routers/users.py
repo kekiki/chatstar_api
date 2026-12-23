@@ -19,6 +19,7 @@ from typing import Literal, Optional
 
 from app.activity import schedule_user_activity
 from app.call_fees import call_price, initial_debit
+from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import host_party, identity_flags, paired_user_filter
@@ -27,7 +28,7 @@ from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
 from app.logging_config import log_event
-from app.online_status import LIVE, OFFLINE, ONLINE
+from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
 from app.presence import get_user_online_statuses
 from app.profile_album import (
     ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
@@ -354,13 +355,18 @@ async def get_users(
         db, [candidate for candidate, _ in candidates],
         live_media_user_ids={candidate.user_id for candidate, has_media in candidates if has_media},
     )
-    online_real_anchor_ids = {
+    connected_online_ids = {
         candidate.user_id for candidate, _ in candidates
-        if candidate.is_anchor and candidate.is_real and statuses[candidate.user_id] == ONLINE
+        if statuses[candidate.user_id] == ONLINE and not is_ai_anchor(candidate)
     }
 
-    def presence_group(uid: int) -> tuple[bool, bool]:
-        return uid not in online_real_anchor_ids, statuses[uid] == OFFLINE
+    def presence_group(uid: int) -> int:
+        status = statuses[uid]
+        if status == BUSY or uid in connected_online_ids:
+            return 0
+        if status == PUSH_REACHABLE:
+            return 1
+        return 3 if status == OFFLINE else 2
 
     # A viewer-specific daily random rank keeps page membership stable across
     # requests as long as the matching users and their presence groups don't change.

@@ -191,7 +191,7 @@ deactivate
 - 真人主播在数据库中标记为 `is_anchor=true`、`is_real=true`。`POST /api/chat/send` 向真人主播发送文本、图片、视频或礼物消息，真人主播用同一接口回复。真人接收方通过 `ws_event_send_chat_message` 接收消息，不生成 AI 回复。
 - `POST /api/chat/send` 在保存和投递用户发送的纯文本前，会将 5 位及以上的连续数字、常见电话或手机号码、网址和邮箱地址分别替换为 `***`。发送接口返回脱敏后的文本，图片、视频和礼物数据不受影响。
 - 向真人主播购买并赠送礼物时调用 `POST /api/user/sendGift`。该接口会按原规则结算，并自动发送一条 `gift` 消息，无需再调用 `/api/chat/send` 补发。真人聊天消息先落库，离线时可在接收方重连后补发。
-- AI 主播保留原有自动回复流程。主动搭讪仍可使用真人主播身份；用户回复后，消息会投递给真人主播，不触发 AI 自动回复。
+- AI 主播保留原有自动回复流程。以真人主播身份发送的 AI 搭讪消息仅通过 WebSocket 即时推送，不写入服务端聊天记录，也不离线补发。用户回复仍正常入库并投递给真人主播，不触发 AI 自动回复。
 
 ## 关注与点赞通知
 
@@ -212,7 +212,8 @@ deactivate
 
 ## 用户在线状态
 
-- `online_status`：`0` 在线、`1` 离线、`2` 直播、`3` 忙线。AI 主播（`is_anchor=true` 且 `is_real=false`）保持原有状态规则。真实主播和普通用户未连接 WebSocket 时一律离线；已连接时，通话中或勿扰中为忙线，其余在线。
+- `online_status`：`0` 在线、`1` 离线、`2` 直播、`3` 忙线、`4` 可通过 Android 推送触达。AI 主播（`is_anchor=true` 且 `is_real=false`）保持原有状态规则。真人主播和普通用户未连接 WebSocket 时，如果服务端已配置推送，且账号有推送令牌和当前登录会话，可标记为 `4`；通话或勿扰仍按忙线处理。Flutter 对 `0` 和 `4` 都显示绿色在线圆点。
+- `GET /api/user/getUsers` 的主播列表和普通用户列表均在分页前排序：真实在线且空闲的账号与忙线账号同为最高优先级，其次是可通过推送触达的账号，然后是其他非离线状态，最后是离线账号。同一组内随机排列，原有筛选条件不变。
 - 通过 `POST /api/user/updateInfo` 提交 `{"do_not_disturb": true}` 开启 24 小时勿扰，提交 `false` 立即关闭。自己的资料返回 `do_not_disturb_until`（Unix 秒，`0` 表示关闭）。勿扰期间不接收实时通话邀请。
 - 真人状态查询和订阅推送使用同一套计算规则。服务端每秒批量检查当前被订阅的账号，首次订阅返回快照，之后只推送发生变化的状态，包含上下线、接通/结束通话、勿扰切换及到期、模拟通话付费时间到期。
 - Flutter 在线圆点、直播标签和通话按钮通过共享组件管理订阅，覆盖发现、会话列表、聊天页、用户详情、粉丝、关注、喜欢、黑名单和通话记录。仅在当前路由的可见区域内订阅，列表滑出、切换标签、页面覆盖、进入后台和组件销毁时释放。同一账号在多个可见组件中出现时合并为一项，重连后恢复当前可见集合。
@@ -256,6 +257,7 @@ deactivate
 - `REALTIME_CALL_SUBSCRIBE_ON_ACCEPT=0` rolls new calls back to the legacy v3 path. Mixed client versions, and calls with an already-issued warmup token, also use that path: publish-only tokens, server-side permission updates after both sides publish, and the existing dual-device media confirmation. Warmup is not issued to capable callers while subscribe-on-accept is enabled.
 - `REALTIME_CALL_PERMISSION_FIRST=1` is a default-off experiment: grant both subscription permissions, then explicitly subscribe only devices that haven't confirmed media after two seconds. This does not change billing verification or paid-period reconnect handling. `realtime_call.room_rpc` logs each mutation attempt without credentials or media payloads. `realtime_call.setup_track_checks` aggregates publication polling per call and records the last observed caller/callee track states even if setup is canceled; individual polls are logged at DEBUG.
 - The ordinary user pays regardless of who initiates. The anchor's `call_price` is truncated to whole diamonds and locked for the call. The first 60 seconds of a direct call, including a call started through anchor-initiated random matching, cost the ordinary user one call card or `call_price` diamonds. The anchor receives `call_price` diamonds either way. The first 20 seconds of a match initiated by an ordinary user cost one match card or 400 diamonds. Match-card and call-card segments normally generate no managed-host income; the Admin card-income switch can opt supported clients into one-minute `call_price` income for both cards, while legacy clients remain host-free. Each subsequent 60 seconds credits the anchor exactly what the ordinary user pays. Debits and credits commit together. The paying device must send `paymentApplied` with the current `billing_period` within 10 seconds of the server publishing it; the receipt is recorded durably and is idempotent. Hangup, timeout, or server recovery reverses only an unacknowledged segment, including the first segment. The server closes the room when renewal fails.
+- At a renewal boundary, the API allows up to 8 seconds for missing participants, subscriptions, or publications to recover. It repairs missing subscription permissions when both sides have published, then rechecks RoomService before charging. It does not charge a new segment while waiting for verification; muted tracks still count as published. `realtime_call.renewal_check` records recovered or failed checks with the billing period and room state, without room credentials.
 - Deploy the API before enabling the card-income switch. The capability is optional and additive: legacy RTC clients omit it and retain the historical host-free behavior; only supported clients get card income and hide the host-free notice. Verify media and both wallets with two devices and one account per role in an isolated test environment. The test entry bills normally. For Android background invitations, see the FCM configuration below.
 
 ## 模拟通话：开始播放后计费

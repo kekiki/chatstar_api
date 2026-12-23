@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace
@@ -440,6 +440,52 @@ def test_solicitation_can_select_real_anchor(billing_api):
 
     anchor = billing_api.client.portal.call(pick_with_ai_anchor_excluded)
     assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+
+
+@pytest.mark.parametrize("anchor_id, online", [(30, True), (30, False), (20, True)])
+def test_real_anchor_solicitation_is_live_only(billing_api, monkeypatch, anchor_id, online):
+    from app.models import User
+    from app.routers import chat
+
+    api = billing_api
+    text = "Hello, want to chat?"
+    api.query("UPDATE app_users SET nickname = 'Host' WHERE user_id = ?", (anchor_id,))
+    monkeypatch.setattr(chat.ai_client, "chat_endpoint", AsyncMock(return_value=text))
+
+    async def send_opener():
+        async with api.sessions() as db:
+            anchor = await db.scalar(select(User).where(User.user_id == anchor_id))
+            return await chat._send_solicit_message(db, anchor, 10)
+
+    with api.connect(10) if online else nullcontext() as ws:
+        if ws is not None:
+            ws.send_json({"action": "ping"})
+            assert ws.receive_json()["event"] == "error"
+
+        assert api.client.portal.call(send_opener) is online
+        if ws is not None:
+            push = ws.receive_json()
+            assert push["event"] == "ws_event_send_chat_message"
+            data = push["data"]
+            assert data["content"] == text
+            assert data["type"] == "text"
+            assert data["user_id"] == anchor_id
+            assert data["sender_nickname"] == "Host"
+            assert len(data["id"]) == 32
+            assert data["timestamp"] > 0
+            if anchor_id == 30:
+                assert data["sequence"] is None
+
+    history = api.client.get("/api/chat/history").json()["data"]["messages"]
+    if anchor_id == 30:
+        assert api.query("SELECT id FROM chat_messages") == []
+        assert history == []
+        with api.connect(10) as ws:
+            ws.send_json({"action": "ping"})
+            assert ws.receive_json()["event"] == "error"
+    else:
+        assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == [(20, 10, text)]
+        assert [message["id"] for message in history] == [data["id"]]
 
 
 def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(billing_api):
