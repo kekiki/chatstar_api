@@ -19,9 +19,12 @@ def environment(monkeypatch):
 
 @pytest.mark.parametrize('linked', [False, True])
 def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
+    from fastapi import Response
+
     from app.database import Base
     from app.host_settlement import close_month
     from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig
+    from app.routers.hosts import income
 
     async def run():
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -31,6 +34,12 @@ def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
             factory = async_sessionmaker(engine)
             now = lambda month, day, hour: dt.datetime(2026, month, day, hour, tzinfo=dt.timezone.utc)
             earnings_id = 52 if linked else 12
+            user = SimpleNamespace(id=earnings_id, user_id=100000052 if linked else 100, is_anchor=True)
+
+            async def unbilled(db):
+                data = (await income(page=1, response=Response(), user=user, db=db))['data']
+                return data['unbilled_diamonds'], data['unbilled_cents']
+
             async with factory.begin() as db:
                 db.add_all([HostSettlementConfig(id=1, diamonds_per_usd=1000),
                             HostApplication(account_id=12, user_id=100, country='Vietnam', languages='Vietnamese',
@@ -47,15 +56,18 @@ def test_beijing_month_close_carry_threshold_cents_and_idempotency(linked):
                             ])])
             async with factory.begin() as db:
                 assert await close_month(db, now(3, 31, 16)) == 0
+                assert await unbilled(db) == (60_000, 2201)  # No statement: all diamonds carry over.
                 assert await close_month(db, now(4, 30, 16)) == 1
                 assert await close_month(db, now(4, 30, 16)) == 0
                 first = await db.scalar(select(HostPayout))
                 assert first.account_id == earnings_id
                 assert (first.month, first.due_on, first.gross_cents, first.status) == ('2026-04', '2026-05-10', 1200, 'pending')
+                assert await unbilled(db) == (20_000, 1001)  # Only the earning at the UTC+8 boundary remains.
             async with factory.begin() as db:
                 assert await close_month(db, now(5, 31, 16)) == 1
                 amounts = list(await db.scalars(select(HostPayout.gross_cents).order_by(HostPayout.month)))
                 assert amounts == [1200, 1001]  # Fractions of a cent carry forward.
+                assert await unbilled(db) == (0, 0)
         finally:
             await engine.dispose()
 
@@ -400,6 +412,7 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
             asyncio.run(confirm_final())
             income = client.get('/api/host/income').json()['data']
             assert income['unbilled_cents'] == 0
+            assert income['unbilled_diamonds'] == 0
             assert income['awaiting_payment_cents'] == 2400
             assert income['payouts'][0]['is_final'] is True
             assert income['payouts'][0]['status'] == 'held'
@@ -422,7 +435,7 @@ def test_host_income_groups_confirmed_call_segments_before_pagination():
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
             factory = async_sessionmaker(engine)
-            start = dt.datetime(2026, 4, 30, 15, 45)  # The call crosses midnight in UTC+8.
+            start = dt.datetime(2026, 4, 30, 15, 45, 37, 987654)  # The call crosses midnight in UTC+8.
             call = 'call:' + 'a' * 32
             other_call = 'call:' + 'b' * 32
 
@@ -454,15 +467,16 @@ def test_host_income_groups_confirmed_call_segments_before_pagination():
                 assert first['more'] and not second['more']
                 assert len(first['earnings']) == 25
                 assert first['earnings'][:3] == [
-                    {'kind': 'refund', 'diamonds': -100, 'usd_micros': -50_000, 'date': '2026-05-01'},
-                    {'kind': 'call', 'diamonds': 16_200, 'usd_micros': 6_831_027, 'date': '2026-05-01'},
-                    {'kind': 'call', 'diamonds': 100, 'usd_micros': 50_000, 'date': '2026-04-30'},
+                    {'kind': 'refund', 'diamonds': -100, 'usd_micros': -50_000, 'date': '2026-05-01 00:45:37'},
+                    {'kind': 'call', 'diamonds': 16_200, 'usd_micros': 6_831_027, 'date': '2026-05-01 00:12:37'},
+                    {'kind': 'call', 'diamonds': 100, 'usd_micros': 50_000, 'date': '2026-04-30 23:45:37'},
                 ]
                 assert [item['diamonds'] for item in first['earnings'][3:]] == list(range(1, 23))
                 assert second['earnings'] == [
-                    {'kind': 'gift', 'diamonds': 23, 'usd_micros': 2300, 'date': '2026-04-30'},
+                    {'kind': 'gift', 'diamonds': 23, 'usd_micros': 2300, 'date': '2026-04-30 23:22:37'},
                 ]
                 assert first['unbilled_cents'] == 685  # Unchanged ledger total, rounded down to cents.
+                assert first['unbilled_diamonds'] == second['unbilled_diamonds'] == 16_476
         finally:
             await engine.dispose()
 

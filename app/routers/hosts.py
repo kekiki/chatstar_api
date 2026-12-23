@@ -251,11 +251,24 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
         raise HTTPException(403, 'Host earnings are not available for this account')
     recognized = (HostEarning.account_id == user.id, HostEarning.recognized_at.is_not(None),
                   HostEarning.guild_membership_id.is_(None))
-    total = await db.scalar(select(func.coalesce(func.sum(HostEarning.usd_micros), 0)).where(*recognized))
-    billed, awaiting_payment = (await db.execute(select(
+    billed, awaiting_payment, last_month, final_count = (await db.execute(select(
         func.coalesce(func.sum(HostPayout.gross_cents), 0),
         func.coalesce(func.sum(case((HostPayout.status != 'paid', HostPayout.gross_cents), else_=0)), 0),
+        func.max(case((HostPayout.is_final.is_(False), HostPayout.month))),
+        func.count(case((HostPayout.is_final.is_(True), 1))),
     ).where(HostPayout.account_id == user.id))).one()
+    # Only an issued statement closes out diamonds. Skipped months carry over;
+    # any sub-cent remainder from a statement carries forward in USD only.
+    unbilled_diamonds = HostEarning.diamonds
+    if last_month is not None:
+        start = dt.datetime.strptime(last_month, '%Y-%m').replace(tzinfo=TZ)
+        cutoff = (start + dt.timedelta(days=32)).replace(day=1)
+        cutoff = cutoff.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        unbilled_diamonds = case((HostEarning.recognized_at >= cutoff, HostEarning.diamonds), else_=0)
+    total, diamonds = (await db.execute(select(
+        func.coalesce(func.sum(HostEarning.usd_micros), 0),
+        func.coalesce(func.sum(unbilled_diamonds), 0),
+    ).where(*recognized))).one()
     offset = (page - 1) * 25
     # RTC ledger keys are call:<32-character session ID>:<period>. Group only
     # for display, before pagination; gifts and refund adjustments stay separate.
@@ -280,11 +293,13 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
     guild_more = guild.pop('more') if guild else False
     return ok({'currency': 'USD', 'minimum_cents': MIN_PAYOUT_CENTS,
                'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed),
+               'unbilled_diamonds': 0 if final_count else int(diamonds),
                'awaiting_payment_cents': int(awaiting_payment),
                'more': len(earnings) > 25 or len(payouts) > 25 or guild_more,
                **({'guild': guild} if guild else {}),
                'earnings': [{'kind': row.kind, 'usd_micros': int(row.usd_micros), 'diamonds': int(row.diamonds),
-                             'date': row.recognized_at.replace(tzinfo=dt.timezone.utc).astimezone(TZ).date().isoformat()} for row in earnings[:25]],
+                             'date': row.recognized_at.replace(tzinfo=dt.timezone.utc).astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S')}
+                            for row in earnings[:25]],
                'payouts': [_payout_response(row) for row in payouts[:25]]})
 
 
