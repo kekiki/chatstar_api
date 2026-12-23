@@ -604,16 +604,18 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         #             "data": {},
         #         }, ensure_ascii=False))
         
+        
         reward = None
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(User).where(User.user_id == user_id))
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor, user.is_real) if user is not None else None
             replay_offline = user is not None and not is_ai_anchor(user)
-            if user and not user.is_review and not user.is_reward_received:
-                reward = await grant_welcome_reward(db, user_id)
-                if reward is not None:
-                    await db.commit()
+            # 暂时关闭新用户奖励
+            # if user and not user.is_review and not user.is_reward_received:
+            #     reward = await grant_welcome_reward(db, user_id)
+            #     if reward is not None:
+            #         await db.commit()
 
         if reward is not None:
             welcome_message_id, assets = reward
