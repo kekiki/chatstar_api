@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import random
 
@@ -11,7 +12,7 @@ from app.chat_delivery import deliver_pending_chat_messages, gift_message_conten
 from app.logging_config import log_event
 from app.host_settlement import HOST_BLOCKED_STATES, host_status, record_earning
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
-from app.models import Gift, GiftCharge, GiftRecord, User
+from app.models import ChatMessage, Gift, GiftCharge, GiftRecord, HostSettlementConfig, User
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_GIFT
 from app.schemas import SendGiftRequest
 from app.security import current_user, current_user_readonly
@@ -43,10 +44,23 @@ GIFT_REPLY_MESSAGES = [
 
 @router.get("/user/gifts")
 async def get_gifts(user: User = Depends(current_user_readonly), db: AsyncSession = Depends(get_db_readonly, scope="function")):
-    """Get all gifts sorted by price."""
+    """Get all gifts sorted by price. Anchors also receive their net income price."""
     result = await db.execute(select(Gift).order_by(Gift.gift_price.asc()))
     gifts = result.scalars().all()
-    items = [gift.to_dict() for gift in gifts]
+    income_ratio = None
+    if user.is_anchor and await host_status(db, user) == "active":
+        config = (await db.execute(
+            select(HostSettlementConfig.gift_share_bps, HostSettlementConfig.net_revenue_bps)
+            .where(HostSettlementConfig.id == 1)
+        )).one_or_none()
+        if config:
+            income_ratio = config[0] * config[1] / 100_000_000
+    items = []
+    for gift in gifts:
+        item = gift.to_dict()
+        if income_ratio is not None:
+            item["anchor_price"] = max(1, int(round((gift.gift_price or 0) * income_ratio)))
+        items.append(item)
     return {"code": 200, "data": items}
 
 
@@ -73,6 +87,21 @@ async def send_gift(
         wallets[wallet_id] = wallet
     user = wallets[user.user_id]
     receiver = wallets[data.user_id]
+    request_message = None
+    if data.request_message_id:
+        request_message = await db.scalar(select(ChatMessage).where(
+            ChatMessage.msg_no == data.request_message_id,
+            ChatMessage.sender_id == receiver.user_id,
+            ChatMessage.receiver_id == user.user_id,
+            ChatMessage.msg_type == "gift_request",
+        ).with_for_update())
+        if request_message is None:
+            raise HTTPException(404, "Gift request not found")
+        request_payload = request_message.content_data()
+        if not isinstance(request_payload, dict) or request_payload.get("claimed"):
+            raise HTTPException(409, "Gift request has already been fulfilled")
+        if request_payload.get("gift_id") != gift.id or int(request_payload.get("count", 1)) != data.num:
+            raise HTTPException(409, "Gift request no longer matches")
     if await are_paired(db, user.user_id, data.user_id):
         raise HTTPException(400, 'Cannot send a gift between your own identities')
     status = await host_status(db, receiver)
@@ -107,6 +136,10 @@ async def send_gift(
     await db.flush()
     db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.gift_name,
                       quantity=data.num, unit_diamonds=gift.gift_price))
+    if request_message is not None:
+        request_payload = request_message.content_data()
+        request_payload["claimed"] = True
+        request_message.content = json.dumps(request_payload, ensure_ascii=False)
 
     if managed:
         await record_earning(db, receiver, kind="gift", source_key=f"gift:{record.id}",

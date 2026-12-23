@@ -9,7 +9,7 @@ from sqlalchemy import Boolean, Column, Integer, String, Text, false
 from app.database import Base
 from app.media_playback import public_asset_url
 
-MSG_TYPES = ("text", "image", "video", "gift")
+MSG_TYPES = ("text", "image", "video", "gift", "gift_request")
 
 
 class ChatMessage(Base):
@@ -40,7 +40,7 @@ class ChatMessage(Base):
         content = self.content_data()
         if isinstance(content, dict):
             fields = ('media_url', 'media_cover') if self.msg_type in ('image', 'video') else (
-                ('gift_icon', 'gift_animation') if self.msg_type == 'gift' else ()
+                ('gift_icon', 'gift_animation') if self.msg_type in ('gift', 'gift_request') else ()
             )
             for field in fields:
                 if isinstance(content.get(field), str):

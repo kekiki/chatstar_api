@@ -32,6 +32,15 @@ def gift_message_content(gift: Gift, count: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def gift_request_message_content(gift: Gift, count: int, income_price: int) -> str:
+    payload = gift.to_dict()
+    payload["gift_id"] = payload.pop("id")
+    payload["count"] = count
+    payload["income_price"] = income_price
+    payload["claimed"] = False
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def store_chat_message(db: AsyncSession, sender_id: int, receiver_id: int, msg_type: str, content: str,
                        *, replay_on_reconnect: bool = False) -> ChatMessage:
     message = ChatMessage(msg_no=uuid4().hex, sender_id=sender_id, receiver_id=receiver_id,

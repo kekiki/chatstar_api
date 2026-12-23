@@ -15,15 +15,17 @@ from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
+from app.host_settlement import host_status
 from app.activity import track_user_activity
 from app.chat_delivery import (
-    deliver_pending_chat_messages, gift_message_content, is_ai_anchor, send_live_chat_text, store_chat_message,
+    deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
+    send_live_chat_text, store_chat_message,
 )
 from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
 from app.database import AsyncSessionLocal, get_db
-from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling
+from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling, HostSettlementConfig
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
 from app.security import current_user
@@ -39,7 +41,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["chat"])
 
 
-async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
+async def _build_content(db: AsyncSession, data: SendMessageRequest, sender: User) -> str:
     """Build the stored content string for each message type."""
     if data.msg_type == "text":
         if not data.content:
@@ -53,13 +55,30 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
             "media_cover": data.media_cover,
         }
         return json.dumps({k: v for k, v in payload.items() if v is not None}, ensure_ascii=False)
-    if data.msg_type == "gift":
+    if data.msg_type in ("gift", "gift_request"):
         if not data.gift_id:
             raise HTTPException(400, "gift_id is required for gift message")
         gift = await db.get(Gift, data.gift_id)
         if not gift:
             raise HTTPException(404, "Gift not found")
-        return gift_message_content(gift, max(1, data.gift_count))
+        count = max(1, data.gift_count)
+        if data.msg_type == "gift":
+            return gift_message_content(gift, count)
+        if not sender.is_anchor:
+            raise HTTPException(403, "Only anchors can request gifts")
+        status = await host_status(db, sender)
+        income_price = gift.gift_price or 0
+        if status == "active":
+            config = (await db.execute(
+                select(HostSettlementConfig.gift_share_bps, HostSettlementConfig.net_revenue_bps)
+                .where(HostSettlementConfig.id == 1)
+            )).one_or_none()
+            if config:
+                share_bps, net_revenue_bps = config
+                income_price = max(1, int(round(
+                    income_price * share_bps * net_revenue_bps / 100_000_000
+                )))
+        return gift_request_message_content(gift, count, income_price)
     raise HTTPException(400, f"unsupported msg_type: {data.msg_type}")
 
 
@@ -129,13 +148,19 @@ async def send_message(
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Send a one-to-one chat message (text/image/video/gift)."""
+    """Send a one-to-one chat message (text/image/video/gift/gift_request)."""
     if data.receiver_id == user.user_id:
         raise HTTPException(400, "cannot send message to yourself")
 
     if await are_paired(db, user.user_id, data.receiver_id):
         raise HTTPException(400, 'Cannot message your own identities')
-    content = await _build_content(db, data)
+    content = await _build_content(db, data, user)
+    if data.msg_type == "gift_request":
+        recipient = await db.scalar(select(User).where(User.user_id == data.receiver_id))
+        if recipient is None:
+            raise HTTPException(404, "Receiver not found")
+        if recipient.is_anchor:
+            raise HTTPException(400, "Gift requests can only be sent to users")
     call_active = False
     if data.call_id is not None:
         if isinstance(data.call_id, int):
