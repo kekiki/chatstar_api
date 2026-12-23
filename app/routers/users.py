@@ -23,6 +23,7 @@ from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import host_party, identity_flags, paired_user_filter
+from app.host_guild import active_membership
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, not_managed_host, utcnow
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
@@ -247,6 +248,9 @@ async def _delete_user_related_records(db: AsyncSession, user: User, host: User 
         if any([await has_unfinished_call(db, actor_id) for actor_id in actor_ids]):
             raise HTTPException(409, 'End the current call before deleting your account')
         await lock_host_close(db)
+        membership = await active_membership(db, host or user)
+        if membership:
+            membership.ended_at, membership.ended_by = utcnow(), 'account_deleted'
     await db.execute(delete(HostApplication).where(*application_filter,
                                                  ~HostApplication.status.in_((*HOST_INCOME_STATES, 'closed'))))
     await db.execute(update(HostApplication).where(*application_filter).values(

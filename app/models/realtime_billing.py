@@ -25,6 +25,7 @@ class RealtimeBilling(Base):
     first_asset = Column(Integer)
     first_amount = Column(Integer)
     host_usd_managed = Column(Boolean, nullable=False, server_default=false())
+    guild_membership_id = Column(Integer)  # Frozen at the first successful charge.
     # Snapshot the settlement switch and client capability at first charge.
     # Existing calls must not change behavior when the admin flips the switch.
     card_income_supported = Column(Boolean, nullable=False, server_default=false())

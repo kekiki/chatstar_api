@@ -13,6 +13,7 @@ from app.call_fees import (
 )
 from app.models import Call, CallAudit, HostSettlementConfig, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
+from app.host_guild import active_membership
 from app.host_settlement import (HOST_BLOCKED_STATES, adjust_call_earnings, discard_segment, host_status,
                                  is_paused, recognize_segment, record_earning)
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
@@ -147,6 +148,9 @@ class RealtimeMeter:
             row.applied_period = 0
             await apply_call_debit(db, payer, debit, row.is_match, notify=False, audit=audit)
             row.host_usd_managed = await host_status(db, anchor) == 'active'
+            if row.host_usd_managed:
+                membership = await active_membership(db, anchor)
+                row.guild_membership_id = membership.id if membership else None
             settlement_card_income = await db.scalar(
                 select(HostSettlementConfig.card_income_enabled).where(HostSettlementConfig.id == 1)
             )
@@ -162,10 +166,12 @@ class RealtimeMeter:
             if row.host_usd_managed:
                 if debit.asset == ASSET_DIAMOND and not row.is_match:
                     await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
-                                         diamonds=debit.amount, recognized=False)
+                                         diamonds=debit.amount, recognized=False,
+                                         guild_membership_id=row.guild_membership_id)
                 elif debit.used_card and row.card_income_enabled:
                     await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
-                                         diamonds=row.price, recognized=False)
+                                         diamonds=row.price, recognized=False,
+                                         guild_membership_id=row.guild_membership_id)
             wallets = [payer] if debit.amount else []
             if income:
                 wallets.append(anchor)
@@ -200,7 +206,8 @@ class RealtimeMeter:
             await apply_call_debit(db, payer, debit, row.is_match, notify=False, audit=audit)
             if row.host_usd_managed:
                 await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:{row.billing_period}',
-                                     diamonds=debit.amount, recognized=False, existing_call=True)
+                                     diamonds=debit.amount, recognized=False, existing_call=True,
+                                     guild_membership_id=row.guild_membership_id)
             else:
                 await change_anchor_income(db, anchor, debit.amount, row.is_match)
             if debit.amount:

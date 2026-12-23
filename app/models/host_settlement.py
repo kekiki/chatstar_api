@@ -71,6 +71,8 @@ class HostEarning(Base):
 
     id = Column(Integer, primary_key=True)
     account_id = Column(Integer, nullable=False, index=True)
+    # NULL means the existing direct personal settlement path.
+    guild_membership_id = Column(Integer)
     source_key = Column(String(100), nullable=False, unique=True)
     kind = Column(String(16), nullable=False)
     diamonds = Column(BigInteger, nullable=False)

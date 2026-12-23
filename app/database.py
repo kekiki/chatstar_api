@@ -359,6 +359,16 @@ def _upgrade_paypal_checkouts(sync_conn):
             sync_conn.execute(text(f'ALTER TABLE paypal_checkouts ADD COLUMN{guard} {name} {definition}'))
 
 
+def _upgrade_host_guild_routing(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table in ('host_earnings', 'realtime_call_billing'):
+        if 'guild_membership_id' not in {col['name'] for col in inspector.get_columns(table)}:
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} guild_membership_id INTEGER'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -376,6 +386,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_identity)
         await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
+        await conn.run_sync(_upgrade_host_guild_routing)
         await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
