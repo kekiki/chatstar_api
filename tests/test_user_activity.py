@@ -1068,7 +1068,7 @@ def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activi
         async with api.sessions.begin() as db:
             db.add_all([
                 User(user_id=50, package_name=package, country='US', call_card_num=1, match_card_num=1),
-                User(user_id=51, package_name=package, country='US', balance=3600),
+                User(user_id=51, package_name=package, country='US', balance=2400),
                 User(user_id=52, package_name=package, country='US', balance=400),
                 User(user_id=53, package_name=package, country='US', balance=9999, do_not_disturb_until=2_000_000_000),
                 User(user_id=54, package_name=package, country='US', is_anchor=True, is_real=True),
@@ -1086,7 +1086,7 @@ def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activi
     response = api.client.get('/api/presence/summary', params={'package': package, 'country': 'US'})
     assert response.status_code == 200
     assert response.headers['cache-control'] == 'no-store'
-    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=2, paid_callable=1)
+    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=1, paid_callable=0)
 
 
 def test_call_records_show_realtime_calls_to_both_participants(activity_api):
@@ -1354,7 +1354,7 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
     from app.database import _upgrade_chat_message_replay
 
     with create_engine("sqlite://").begin() as db:
-        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, receiver_id INTEGER, "
+        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, receiver_id INTEGER, sender_id INTEGER, "
                         "content TEXT, is_delivered BOOLEAN)"))
         db.execute(text("INSERT INTO chat_messages (id, content) VALUES (1, 'legacy')"))
         _upgrade_chat_message_replay(db)
@@ -1367,6 +1367,7 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
         ]
         assert [index['name'] for index in inspect(db).get_indexes('chat_messages')] == [
             'ix_chat_messages_pending_asset_refresh',
+            'ix_chat_messages_pending_replay',
         ]
 
 
@@ -2111,7 +2112,7 @@ def test_aib_prepare_rejects_real_host_without_debiting(activity_api):
     async def seed():
         async with api.sessions.begin() as db:
             db.add_all([
-                User(user_id=44, is_anchor=True, is_real=True, call_price=3600),
+                User(user_id=44, is_anchor=True, is_real=True, call_price=2400),
                 HostApplication(
                     account_id=44,
                     user_id=44,

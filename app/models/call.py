@@ -27,6 +27,7 @@ class Call(Base):
     legacy_first_diamond_charge = Column(Integer)
     legacy_call_price = Column(Integer)
     legacy_paid_until = Column(DateTime)
+    legacy_income_credited = Column(Integer, nullable=False, default=0, server_default="0")
     created_time = Column(DateTime, default=lambda: datetime.datetime.now())
     updated_time = Column(DateTime, default=lambda: datetime.datetime.now(), onupdate=lambda: datetime.datetime.now())
 

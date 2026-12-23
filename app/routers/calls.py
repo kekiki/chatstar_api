@@ -10,7 +10,7 @@ from app.call_fees import (
     CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH,
     MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
-    initial_debit, refund_call_debit,
+    initial_debit, prorated_income, refund_call_debit,
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
@@ -134,6 +134,35 @@ def _simulated_duration(billing: SimulatedBilling, ended_at: datetime.datetime) 
     period_start = billing.paid_until - datetime.timedelta(seconds=period_seconds)
     elapsed = (min(ended_at, billing.paid_until) - period_start).total_seconds()
     return completed_seconds + max(0, elapsed)
+
+
+def _income_target(price: int, is_match: bool, duration: float, periods: int, first_seconds: int) -> int:
+    """Return host income for completed ten-second intervals only."""
+    duration = max(0, int(duration or 0))
+    first_seconds = max(1, int(first_seconds or 60))
+    total = 0
+    for period in range(1, max(0, periods) + 1):
+        base = 0 if period == 1 and is_match else price
+        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
+        segment_limit = first_seconds if period == 1 else 60
+        segment_seconds = min(segment_limit, max(0, duration - segment_start))
+        total += prorated_income(base, segment_seconds)
+    return total
+
+
+def _simulated_income_baseline(call: Call, billing: SimulatedBilling) -> int:
+    first_income = 0 if call.call_type == CALL_TYPE_MATCH else billing.call_price
+    return first_income + max(0, billing.billing_period - 1) * billing.call_price
+
+
+def _legacy_income_baseline(call: Call) -> int:
+    if call.call_type == CALL_TYPE_LIVE:
+        return 0  # A live ticket's saved quote is not host income.
+    # New legacy calls persist this exact total. The fallback supports rows
+    # created before the field was introduced without changing their debit.
+    if call.legacy_income_credited:
+        return call.legacy_income_credited
+    return 0 if call.call_type == CALL_TYPE_MATCH else (call.legacy_call_price or 0)
 
 
 def _notify_assets_after_commit(background: BackgroundTasks, user: User):
@@ -295,7 +324,6 @@ async def createCall(
         if not anchor:
             raise HTTPException(status_code=404, detail="User not found")
 
-        call_price = anchor.call_price * 3
         recent_call_time = datetime.datetime.now() - datetime.timedelta(hours=6)
         result = await db.execute(
             select(Call)
@@ -319,9 +347,11 @@ async def createCall(
                     or selected.protected_object_key != snapshot_key):
                 call = None
         if call:
+            if call.legacy_call_price is None:
+                call.legacy_call_price = anchor.call_price
             return {
                 "code": 200,
-                "data": _playback_data(call, response) | {'call_price': call_price},
+                "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 3},
             }
 
         free_seconds = 30
@@ -339,6 +369,7 @@ async def createCall(
             anchor_id=media.user_id,
             **_playback_source(media),
             call_type=data.call_type,
+            legacy_call_price=anchor.call_price,
         )
         db.add(call)
         if is_ai_anchor(anchor):
@@ -350,7 +381,7 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": _playback_data(call, response) | {'call_price': call_price, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 3, 'free_seconds': free_seconds},
         }
     
     else:
@@ -395,6 +426,7 @@ async def createCall(
         await apply_call_debit(db, user, debit, False, notify=False, audit=audit)
         income = anchor_income(debit, call_price, is_match=False, first=True)
         await change_anchor_income(db, anchor, income, False)
+        call.legacy_income_credited = income
         _notify_assets_after_commit(background, user)
         if income:
             _notify_assets_after_commit(background, anchor)
@@ -459,7 +491,9 @@ async def renewCall(
     if call.call_type == CALL_TYPE_LIVE:
         await locked_wallet(db, user.user_id)
         if (call.updated_time - call.created_time).total_seconds() < 30:
-            live_price = int(anchor.call_price * 3)
+            if call.legacy_call_price is None:
+                call.legacy_call_price = anchor.call_price
+            live_price = int(call.legacy_call_price * 3)
             if (user.balance or 0) >= live_price:
                 user.balance = (user.balance or 0) - live_price
                 await add_transaction(user, -live_price, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_LIVE, db=db)
@@ -493,6 +527,7 @@ async def renewCall(
             await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match,
                                    notify=False, audit=await _simulated_audit(db, call))
             await change_anchor_income(db, anchor, price, is_match)
+            call.legacy_income_credited = _legacy_income_baseline(call) + price
             if price:
                 _notify_assets_after_commit(background, user)
                 _notify_assets_after_commit(background, anchor)
@@ -604,13 +639,18 @@ async def endCall(
 
     _finish_simulated_audit(audit, reason, ended_at, duration)
 
+    income_credited = (_simulated_income_baseline(call, billing) if billing is not None
+                       else _legacy_income_baseline(call))
+    refund_income = False
     if not data.user_hangup and call.is_paid and (ended_at - call.created_time).total_seconds() < 30:
+        refund_income = True
         if billing is None and call.legacy_first_diamond_charge is None:
             anchor = await db.scalar(select(User).where(User.user_id == call.anchor_id))
             if not anchor:
                 raise HTTPException(status_code=404, detail="Anchor not found")
-            # Legacy calls did not store the debited price. Preserve their ledger behavior.
-            await add_transaction(user, anchor.call_price, asset_type=ASSET_DIAMOND,
+            # Keep the legacy ledger amount, using the saved quote if available.
+            price = call.legacy_call_price if call.legacy_call_price is not None else anchor.call_price
+            await add_transaction(user, price, asset_type=ASSET_DIAMOND,
                                   transaction_type=TRANSACTION_REFUND, db=db)
         else:
             if billing is None:
@@ -628,6 +668,30 @@ async def endCall(
                 _notify_assets_after_commit(background, wallet)
             if (anchor := wallets.get(call.anchor_id)) is not None:
                 await change_anchor_income(db, anchor, -refund_price, False)
+                income_credited -= refund_price
+                _notify_assets_after_commit(background, anchor)
+
+    if income_credited:
+        if billing is not None:
+            first_seconds = billing.free_seconds or (MATCH_FREE_SECONDS if call.call_type == CALL_TYPE_MATCH else 60)
+            periods = billing.billing_period
+            target_income = 0 if refund_income else _income_target(
+                billing.call_price, call.call_type == CALL_TYPE_MATCH, duration, periods, first_seconds
+            )
+        else:
+            price = call.legacy_call_price or 0
+            first_income = 0 if call.call_type == CALL_TYPE_MATCH else price
+            renewals = ((income_credited - first_income) // price) if price else 0
+            periods = max(1, 1 + renewals)
+            first_seconds = MATCH_FREE_SECONDS if call.call_type == CALL_TYPE_MATCH else 60
+            target_income = 0 if refund_income else _income_target(
+                price, call.call_type == CALL_TYPE_MATCH, duration, periods, first_seconds
+            )
+        delta = target_income - income_credited
+        if delta:
+            _, anchor = await call_wallets(db, call.user_id, call.anchor_id)
+            if anchor is not None:
+                await change_anchor_income(db, anchor, delta, call.call_type == CALL_TYPE_MATCH)
                 _notify_assets_after_commit(background, anchor)
 
     if call.call_type == CALL_TYPE_CALL:

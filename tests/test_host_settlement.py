@@ -182,8 +182,10 @@ def test_exiting_host_finishes_accruing_in_existing_call_but_cannot_open_another
             async with factory() as db:
                 assert not await has_open_call(db, 102)
                 events = list(await db.scalars(select(HostEarning).order_by(HostEarning.id)))
+                # The second segment was purchased but had zero actual
+                # duration, so it must not create host income.
                 assert [(e.source_key, e.usd_micros) for e in events if e.recognized_at] == [
-                    ('call:existing:1', 500_000), ('call:existing:2', 500_000),
+                    ('call:existing:1', 500_000),
                 ]
                 assert (await db.get(User, 11)).balance == 1000
         finally:

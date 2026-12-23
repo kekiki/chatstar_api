@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database
 from app.host_identity import host_party
+from app.call_fees import prorated_income
 from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig, RealtimeBilling, User
 
 TZ = ZoneInfo('Asia/Shanghai')
@@ -94,6 +95,36 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
                        usd_micros=share_micros(diamonds, rate, share_bps, net_revenue_bps),
                        gift_quantity=gift_quantity, gift_unit_diamonds=gift_unit_diamonds,
                        recognized_at=utcnow() if recognized else None))
+
+
+async def adjust_call_earnings(db, session_id, first_seconds, duration_seconds):
+    """Prorate persisted RTC host earnings after the final call duration is known.
+
+    User debits are intentionally untouched. Each earning keeps its original
+    exchange-rate/share snapshot; only its diamond amount and derived USD value
+    are reduced to complete ten-second intervals.
+    """
+    rows = list(await db.scalars(select(HostEarning).where(
+        HostEarning.source_key.like(f'call:{session_id}:%')
+    )))
+    duration = max(0, int(duration_seconds or 0))
+    first_seconds = max(1, int(first_seconds or 60))
+    for earning in rows:
+        try:
+            period = int(earning.source_key.rsplit(':', 1)[1])
+        except (ValueError, IndexError):
+            continue
+        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
+        segment_limit = first_seconds if period == 1 else 60
+        segment_seconds = min(segment_limit, max(0, duration - segment_start))
+        diamonds = prorated_income(earning.diamonds, segment_seconds)
+        if diamonds <= 0:
+            await db.delete(earning)
+            continue
+        earning.diamonds = diamonds
+        earning.usd_micros = share_micros(
+            diamonds, earning.diamonds_per_usd, earning.share_bps, earning.net_revenue_bps
+        )
 
 
 async def recognize_segment(db, session_id, period):

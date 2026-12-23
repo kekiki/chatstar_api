@@ -2,18 +2,19 @@
 import asyncio
 import datetime as dt
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from sqlalchemy import select, update
 
 from app import database
 from app.call_fees import (
-    CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, CallDebit, anchor_income, apply_call_debit, call_wallets,
-    change_anchor_income, initial_debit, refund_call_debit,
+    CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, MATCH_FREE_SECONDS, CallDebit, anchor_income, apply_call_debit, call_wallets,
+    change_anchor_income, initial_debit, prorated_income, refund_call_debit,
 )
-from app.models import Call, CallAudit, RealtimeBilling
+from app.models import Call, CallAudit, HostSettlementConfig, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
-from app.host_settlement import HOST_BLOCKED_STATES, discard_segment, host_status, is_paused, recognize_segment, record_earning
+from app.host_settlement import (HOST_BLOCKED_STATES, adjust_call_earnings, discard_segment, host_status,
+                                 is_paused, recognize_segment, record_earning)
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
 from app.models.transaction import ASSET_CALL_CARD, ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
@@ -33,11 +34,40 @@ class MeterUpdate:
     opened: bool
     period: int = 1
     host_free_call_card: bool = False
+    card_income_enabled: bool = False
+    applied_period: int = field(default=0, compare=False)
 
     def to_wire(self, price, is_match):
         return {'remaining_ms': max(0, math.ceil((self.paid_until - now()).total_seconds() * 1000)),
                 'used_card': self.used_card, 'free_seconds': self.free_seconds,
                 'call_price': price, 'is_match': is_match, 'billing_period': self.period}
+
+    def host_current_income(self, price: int, is_match: bool) -> int:
+        """Return settled plus currently accrued host income in diamonds.
+
+        Only acknowledged billing periods count. The active period is rounded
+        down to the existing ten-second income interval, so a call that ends
+        before ten seconds still produces zero income.
+        """
+        if not self.opened or self.applied_period <= 0:
+            return 0
+
+        def segment_income(period: int) -> int:
+            if period == 1:
+                if self.host_free_call_card:
+                    return 0
+                if is_match and not (self.used_card and self.card_income_enabled):
+                    return 0
+            return max(0, int(price or 0))
+
+        income = sum(segment_income(period) for period in range(1, self.applied_period + 1))
+        if self.applied_period == self.period:
+            segment_seconds = self.free_seconds if self.period == 1 and self.free_seconds else 60
+            remaining = max(0.0, (self.paid_until - now()).total_seconds())
+            elapsed = min(segment_seconds, max(0.0, segment_seconds - remaining))
+            income -= segment_income(self.period)
+            income += prorated_income(segment_income(self.period), elapsed)
+        return income
 
 
 class RealtimeMeter:
@@ -74,7 +104,8 @@ class RealtimeMeter:
                                  dialed_at=getattr(call, 'dialed_at', None) or now()))
                 db.add(RealtimeBilling(session_id=call.id, caller_id=call.caller, callee_id=call.callee,
                                        payer_id=call.payer_id, is_match=call.is_match, price=call.price,
-                                       billing_period=0, applied_period=0))
+                                       billing_period=0, applied_period=0,
+                                       card_income_supported=bool(getattr(call, 'card_income_supported', False))))
 
     @staticmethod
     def _parties(row):
@@ -99,6 +130,7 @@ class RealtimeMeter:
             if debit is None:
                 return None
             started = now()
+            card_income_supported = bool(row.card_income_supported)
             call = Call(user_id=payer_id, anchor_id=anchor_id, url='',
                         call_type=CALL_TYPE_RTC_MATCH if row.is_match else CALL_TYPE_RTC,
                         created_time=started, updated_time=started, is_paid=not row.is_match and not debit.used_card)
@@ -115,11 +147,25 @@ class RealtimeMeter:
             row.applied_period = 0
             await apply_call_debit(db, payer, debit, row.is_match, notify=False, audit=audit)
             row.host_usd_managed = await host_status(db, anchor) == 'active'
+            settlement_card_income = await db.scalar(
+                select(HostSettlementConfig.card_income_enabled).where(HostSettlementConfig.id == 1)
+            )
+            # The switch is only applied when the host app explicitly supports
+            # the new protocol. Missing capability means the legacy behavior:
+            # card/match-card segments do not create host USD income.
+            row.card_income_enabled = bool(
+                row.host_usd_managed and settlement_card_income and
+                card_income_supported
+            )
             income = 0 if row.host_usd_managed else anchor_income(debit, row.price, is_match=row.is_match, first=True)
             await change_anchor_income(db, anchor, income, row.is_match)
-            if row.host_usd_managed and not row.is_match and debit.asset == ASSET_DIAMOND:
-                await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
-                                     diamonds=debit.amount, recognized=False)
+            if row.host_usd_managed:
+                if debit.asset == ASSET_DIAMOND and not row.is_match:
+                    await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
+                                         diamonds=debit.amount, recognized=False)
+                elif debit.used_card and row.card_income_enabled:
+                    await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
+                                         diamonds=row.price, recognized=False)
             wallets = [payer] if debit.amount else []
             if income:
                 wallets.append(anchor)
@@ -206,6 +252,26 @@ class RealtimeMeter:
                 call.is_ended = True
                 call.updated_time = max(call.created_time, min(ended_at, row.paid_until))
                 duration = int((call.updated_time - call.created_time).total_seconds())
+                first_seconds = row.first_seconds or (MATCH_FREE_SECONDS if row.is_match else 60)
+                if row.host_usd_managed:
+                    await adjust_call_earnings(db, session_id, first_seconds, duration)
+                else:
+                    credited = 0
+                    target = 0
+                    first_debit = self._first_debit(row)
+                    for period in range(1, (row.billing_period or 0) + 1):
+                        base = (anchor_income(first_debit, row.price, is_match=row.is_match, first=True)
+                                if period == 1 else row.price)
+                        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
+                        segment_limit = first_seconds if period == 1 else 60
+                        segment_seconds = min(segment_limit, max(0, duration - segment_start))
+                        credited += base
+                        target += prorated_income(base, segment_seconds)
+                    if target != credited:
+                        anchor = await locked_wallet(db, anchor_id)
+                        if anchor is not None:
+                            await change_anchor_income(db, anchor, target - credited, row.is_match)
+                            wallets.append(anchor)
                 if audit is not None:
                     audit.finish(reason=reason, ended_at=audit_end, ended_by=ended_by,
                                  duration_seconds=duration if audit_end is not None else None)
@@ -270,9 +336,12 @@ class RealtimeMeter:
         period = row.billing_period or 1
         # Managed hosts earn only on diamond debits. Other hosts still get the listed price.
         host_free_call_card = (period == 1 and row.first_asset == ASSET_CALL_CARD
-                               and (row.host_usd_managed or row.price == 0))
+                               and ((row.host_usd_managed and not row.card_income_enabled)
+                                    or row.price == 0))
         return MeterUpdate(row.paid_until, used_card, row.first_seconds if row.is_match or used_card else 0,
-                           row.opened, period, host_free_call_card=host_free_call_card)
+                           row.opened, period, host_free_call_card=host_free_call_card,
+                           card_income_enabled=bool(row.card_income_enabled),
+                           applied_period=row.applied_period or 0)
 
     @staticmethod
     async def _notify(*wallets):

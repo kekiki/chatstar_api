@@ -97,9 +97,9 @@ def test_same_device_cannot_claim_again_after_deletion_and_reregistration(reward
     user_id, token = api.login("registered-device")
     assert api.connect(token)[-1] == {
         "event": "ws_event_new_user_reward",
-        "data": {"balance": 100, "call_card_num": 3, "match_card_num": 3, "chat_card_num": 5},
+        "data": {"balance": 100, "call_card_num": 1, "match_card_num": 1, "chat_card_num": 1},
     }
-    assert api.wallet(user_id) == [(100, 3, 3, 5, 1)]
+    assert api.wallet(user_id) == [(100, 1, 1, 1, 1)]
     assert api.connect(token) == []
     api.delete(token)
     assert api.wallet(user_id) == []
@@ -110,12 +110,12 @@ def test_same_device_cannot_claim_again_after_deletion_and_reregistration(reward
     assert api.wallet(new_id) == [(0, 0, 0, 0, 0)]
     assert api.query("SELECT COUNT(*) FROM device_welcome_rewards") == [(1,)]
     assert api.query("SELECT user_id, asset_type, amount FROM app_transactions ORDER BY id") == [
-        (user_id, 0, 100), (user_id, 2, 3), (user_id, 3, 3), (user_id, 4, 5),
+        (user_id, 0, 100), (user_id, 2, 1), (user_id, 3, 1), (user_id, 4, 1),
     ]
 
     other_id, other_token = api.login("different-device")
     assert api.connect(other_token)[-1]["event"] == "ws_event_new_user_reward"
-    assert api.wallet(other_id) == [(100, 3, 3, 5, 1)]
+    assert api.wallet(other_id) == [(100, 1, 1, 1, 1)]
 
 
 def test_review_and_missing_device_do_not_claim_reward(reward_api):
@@ -159,6 +159,6 @@ def test_device_claim_rolls_back_and_only_one_concurrent_grant_succeeds(reward_a
         return await asyncio.gather(grant(42), grant(43))
 
     assert sum(api.run(run)) == 1
-    assert sorted([api.wallet(42)[0], api.wallet(43)[0]]) == [(0, 0, 0, 0, 0), (100, 3, 3, 5, 1)]
+    assert sorted([api.wallet(42)[0], api.wallet(43)[0]]) == [(0, 0, 0, 0, 0), (100, 1, 1, 1, 1)]
     assert api.query("SELECT COUNT(*) FROM device_welcome_rewards") == [(1,)]
     assert api.query("SELECT COUNT(*) FROM app_transactions") == [(4,)]

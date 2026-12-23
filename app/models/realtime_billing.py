@@ -25,6 +25,10 @@ class RealtimeBilling(Base):
     first_asset = Column(Integer)
     first_amount = Column(Integer)
     host_usd_managed = Column(Boolean, nullable=False, server_default=false())
+    # Snapshot the settlement switch and client capability at first charge.
+    # Existing calls must not change behavior when the admin flips the switch.
+    card_income_supported = Column(Boolean, nullable=False, server_default=false())
+    card_income_enabled = Column(Boolean, nullable=False, server_default=false())
     opened = Column(Boolean, nullable=False, default=False)
     finished = Column(Boolean, nullable=False, default=False)
     room_closed = Column(Boolean, nullable=False, default=False, index=True)

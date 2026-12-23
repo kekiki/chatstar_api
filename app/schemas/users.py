@@ -28,4 +28,5 @@ class UpdateUserInfoRequest(BaseModel):
     language_code: Optional[Annotated[str, Field(min_length=2, max_length=16)]] = None
     add_tag: Optional[Annotated[str, Field(max_length=32)]] = None
     remove_tag: Optional[Annotated[str, Field(min_length=1)]] = None
+    call_price: Optional[Annotated[int, Field(strict=True, ge=1000, le=100_000)]] = None
     do_not_disturb: Optional[bool] = None  # 开启后 24 小时自动关闭

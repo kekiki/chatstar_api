@@ -4,7 +4,7 @@ import datetime as dt
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -196,6 +196,9 @@ class RealtimeCall:
     ended_by: str | None = None
     audit_reason: str = 'server_error'
     payment: MeterUpdate | None = None
+    # New clients opt into card-income UI/settlement semantics. Legacy clients
+    # omit this field and keep the historical host-free behavior.
+    card_income_supported: bool = False
     pushed_until: int = 0
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     billing_task: asyncio.Task | None = field(default=None, repr=False)
@@ -249,13 +252,15 @@ class RealtimeCalls:
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
                      is_match: bool = False, caller_media_receipt: bool = False, allow_push: bool = False,
-                     expected_sessions: tuple[str | None, str | None] | None = None) -> dict:
+                     expected_sessions: tuple[str | None, str | None] | None = None,
+                     card_income_supported: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
                             price=price, is_match=is_match, payer_id=payer_id,
-                            caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions)
+                            caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions,
+                            card_income_supported=card_income_supported)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
@@ -322,12 +327,15 @@ class RealtimeCalls:
             if call.payment is not None:
                 if user == call.payer:
                     data['payment'] = call.payment.to_wire(call.price, call.is_match)
-                elif (call.is_match and call.caller == call.payer
-                      and call.payment.period == 1 and call.payment.free_seconds > 0):
-                    # Match admission (card or diamonds) does not pay the host.
-                    data['host_free_match_seconds'] = call.payment.free_seconds
-                elif call.payment.host_free_call_card:
-                    data['host_free_call_card'] = True
+                else:
+                    data['host_current_income'] = call.payment.host_current_income(call.price, call.is_match)
+                    if (call.is_match and call.caller == call.payer
+                            and call.payment.period == 1 and call.payment.free_seconds > 0
+                            and (not call.payment.used_card or not call.payment.card_income_enabled)):
+                        # Match admission (card or diamonds) does not pay the host.
+                        data['host_free_match_seconds'] = call.payment.free_seconds
+                    elif call.payment.host_free_call_card:
+                        data['host_free_call_card'] = True
         return data
 
     def confirm_media(self, call: RealtimeCall, user: int, device: str,
@@ -375,7 +383,9 @@ class RealtimeCalls:
             if not await self.meter.acknowledge(call.id, period):
                 return False
             if call.payment is not None and call.payment.period == period:
+                call.payment = replace(call.payment, applied_period=period)
                 call.payment_ack.set()
+                self._publish(call)
         return True
 
     def heartbeat(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
@@ -386,10 +396,14 @@ class RealtimeCalls:
         self._schedule(call, config)
 
     def accept(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
-               *, callee_media_receipt: bool = False) -> None:
+               *, callee_media_receipt: bool = False, card_income_supported: bool = False) -> None:
         if user != call.callee or call.state != 'ringing':
             return
         call.devices[user] = device
+        if user == call.callee and call.callee != call.payer:
+            # The host is the callee for ordinary user-initiated calls. For
+            # host-initiated calls the capability is already captured on invite.
+            call.card_income_supported = bool(card_income_supported)
         call.subscribe_on_accept = (call.caller_media_receipt and callee_media_receipt
                                     and config.subscribe_on_accept and not call.warmup_issued)
         call.verifying_media = call.subscribe_on_accept

@@ -60,6 +60,7 @@ class Invite(BaseModel):
     billing_version: int | None = None
     mode: Literal['direct', 'match'] = 'direct'
     media_receipts: bool = False
+    card_income_supported: bool = False
 
 
 MediaSid = Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_\-]+$')]
@@ -79,6 +80,7 @@ class Update(BaseModel):
     media_receipt: MediaReceiptBody | None = None
     billing_period: int | None = Field(default=None, ge=1)
     billing_version: int | None = None
+    card_income_supported: bool = False
 
 
 def ok(data: dict):
@@ -144,6 +146,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             price=price, is_match=match_billing, payer_id=peer_id if caller_is_anchor else caller_id,
             caller_media_receipt=data.media_receipts, allow_push=allow_push,
             expected_sessions=(caller_session, peer_session),
+            card_income_supported=bool(data.card_income_supported and caller_is_anchor),
         )
         if random_target and 'call_id' in snapshot:
             snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
@@ -219,7 +222,9 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
     if call is None:
         raise HTTPException(404, 'Call not found')
     if data.action == 'accept':
-        sessions.accept(call, user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
+        sessions.accept(call, user_id, device.hex, settings,
+                         callee_media_receipt=data.media_receipts,
+                         card_income_supported=data.card_income_supported)
     elif data.action == 'end':
         sessions.end(call, user_id, device.hex, settings, end_reason=data.end_reason)
     else:

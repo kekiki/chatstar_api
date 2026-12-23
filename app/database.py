@@ -134,11 +134,13 @@ def _upgrade_call_billing(sync_conn):
         'realtime_call_billing': {'payer_id': 'INTEGER', 'last_renewed_at': 'TIMESTAMP',
                                   'previous_paid_until': 'TIMESTAMP', 'billing_period': 'INTEGER',
                                   'applied_period': 'INTEGER',
-                                  'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE'},
+                                  'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                                  'card_income_supported': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                                  'card_income_enabled': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'call_audits': {'is_match': 'BOOLEAN', 'tracks_assets': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
-                      'legacy_paid_until': 'TIMESTAMP'},
+                      'legacy_paid_until': 'TIMESTAMP', 'legacy_income_credited': 'INTEGER NOT NULL DEFAULT 0'},
     }.items():
         columns = {column['name'] for column in inspector.get_columns(table)}
         for name, definition in ddl.items():
@@ -288,6 +290,19 @@ def _upgrade_host_rejection(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} rejection_reason VARCHAR(500)'))
 
 
+def _upgrade_host_card_income(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    columns = {column['name'] for column in inspector.get_columns('host_settlement_config')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    if 'card_income_enabled' not in columns:
+        sync_conn.execute(text(
+            f'ALTER TABLE host_settlement_config ADD COLUMN{guard} '
+            'card_income_enabled BOOLEAN NOT NULL DEFAULT FALSE'
+        ))
+
+
 def _upgrade_host_shares(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -361,6 +376,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_identity)
         await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
+        await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_user_presence)

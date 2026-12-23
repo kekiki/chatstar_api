@@ -11,6 +11,18 @@ from app.wallet import locked_wallet
 CREATE_MATCH_PRICE = 400
 MATCH_FREE_SECONDS = 20
 CALL_CARD_SECONDS = 60
+INCOME_BILLING_INTERVAL_SECONDS = 10
+
+
+def billable_seconds(seconds) -> int:
+    """Round host-income time down to complete ten-second intervals."""
+    return max(0, int(seconds or 0)) // INCOME_BILLING_INTERVAL_SECONDS * INCOME_BILLING_INTERVAL_SECONDS
+
+
+def prorated_income(price: int, seconds) -> int:
+    """Calculate host income without changing the user's segment debit."""
+    return int(price or 0) * billable_seconds(seconds) // 60
+
 CALL_TYPE_CALL = 0
 CALL_TYPE_AIB = 1
 CALL_TYPE_MATCH = 2

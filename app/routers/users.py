@@ -118,6 +118,10 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         language = PROFILE_LANGUAGES.get(data.language_code.lower())
         if language is None:
             raise HTTPException(status_code=422, detail="Unsupported profile language code")
+    if data.call_price is not None:
+        await db.refresh(user, attribute_names=["is_anchor"], with_for_update=True)
+        if not user.is_anchor:
+            raise HTTPException(status_code=403, detail="Only anchors can change their call price")
     if data.add_tag is not None or data.remove_tag is not None:
         await _edit_profile_tag(db, user, data.add_tag, data.remove_tag)
 
@@ -133,6 +137,8 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         user.country = country
     if language is not None:
         user.language_code, user.language_name = language
+    if data.call_price is not None:
+        user.call_price = data.call_price
     if data.do_not_disturb is not None:
         user.do_not_disturb_until = int(time()) + 86400 if data.do_not_disturb else 0
     statuses = await get_user_online_statuses(db, [user])

@@ -33,7 +33,10 @@ def profile_api(tmp_path, monkeypatch):
         async with engine.begin() as connection:
             await connection.run_sync(database.Base.metadata.create_all)
         async with sessions.begin() as db:
-            db.add_all([User(user_id=10, tags=' Travel , ,Music'), User(user_id=20)])
+            db.add_all([
+                User(user_id=10, tags=' Travel , ,Music'),
+                User(user_id=20, is_anchor=True, is_real=True, call_price=3600),
+            ])
         yield
         await engine.dispose()
 
@@ -97,3 +100,33 @@ def test_tag_limit_allows_deletion_then_addition(profile_api):
     assert client.post(_UPDATE, json={'add_tag': 'Art'}).status_code == 409
     assert client.post(_UPDATE, json={'remove_tag': 'Travel'}).status_code == 200
     assert client.post(_UPDATE, json={'add_tag': 'Art'}).status_code == 200
+
+
+def test_only_the_signed_in_anchor_can_set_their_price(profile_api):
+    client = profile_api
+    caller = {'user-id': '10'}
+    anchor = {'user-id': '20'}
+    rejected = client.post(_UPDATE, headers=caller,
+                           json={'user_id': 20, 'is_anchor': True, 'call_price': 1800})
+    assert rejected.status_code == 403
+    assert client.get('/api/user/info', headers=anchor).json()['data']['call_price'] == 3600
+
+    updated = client.post(_UPDATE, headers=anchor, json={'user_id': 10, 'call_price': 1800})
+    assert updated.json()['data']['call_price'] == 1800
+    assert client.get('/api/user/info', headers=caller).json()['data']['call_price'] == 3600
+    detail = client.get('/api/user/getUserDetail?user_id=20', headers=caller)
+    assert detail.json()['data']['call_price'] == 1800
+
+    # Old clients send no price, so an ordinary profile edit leaves it alone.
+    updated = client.post(_UPDATE, headers=anchor, json={'nickname': 'Host'})
+    assert updated.json()['data']['call_price'] == 1800
+
+
+def test_call_price_must_be_a_whole_number_within_the_self_service_range(profile_api):
+    client = profile_api
+    anchor = {'user-id': '20'}
+    for invalid in (-1, 0, 999, 100_001, 1500.5, 1500.0, '1500', True):
+        assert client.post(_UPDATE, headers=anchor, json={'call_price': invalid}).status_code == 422
+    for valid in (1000, 100_000):
+        result = client.post(_UPDATE, headers=anchor, json={'call_price': valid})
+        assert result.json()['data']['call_price'] == valid
