@@ -1,25 +1,24 @@
-"""Grant the first-connection reward at most once per registered device."""
+"""Grant the configured registration reward at most once per device."""
 from hashlib import sha256
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat_delivery import SYSTEM_USER_ID, store_chat_message
-from app.models import DeviceWelcomeReward, User
+from app.models import AppNewUserReward, DeviceWelcomeReward, User
 from app.models.transaction import (
     ASSET_CALL_CARD, ASSET_CHAT_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD, TRANSACTION_NEW_REWARD,
 )
-from app.tools import add_transaction, userinfo_assets_payload
-from app.wallet import locked_wallet
+from app.tools import add_transaction
 
 _REWARD_ASSETS = (
-    ("balance", 100, ASSET_DIAMOND),
-    ("call_card_num", 1, ASSET_CALL_CARD),
-    ("match_card_num", 1, ASSET_MATCH_CARD),
-    ("chat_card_num", 1, ASSET_CHAT_CARD),
+    ("balance", "diamonds", ASSET_DIAMOND),
+    ("call_card_num", "call_cards", ASSET_CALL_CARD),
+    ("match_card_num", "match_cards", ASSET_MATCH_CARD),
+    ("chat_card_num", "chat_cards", ASSET_CHAT_CARD),
 )
 
 
@@ -45,28 +44,49 @@ def backfill_claimed_devices(conn: Connection) -> None:
             conn.execute(_insert_claim(conn.dialect.name), [{"device_key": key} for key in sorted(keys)])
 
 
-async def grant_welcome_reward(db: AsyncSession, user_id: int) -> tuple[int, dict] | None:
-    """Stage the claim, wallet changes, ledger and welcome message for one commit."""
-    user = await locked_wallet(db, user_id)
-    if user is None or user.is_review or user.is_reward_received:
-        return None
+async def grant_welcome_reward(db: AsyncSession, user: User) -> None:
+    """Stage the first grant in the transaction that creates the account."""
+    if not inspect(user).pending or user.is_review or user.is_reward_received:
+        return
     key = _device_key(user.device_id)
     if key is None:
-        return None
+        return
+
+    config = await db.get(AppNewUserReward, user.package_name)
+    if config is None or not config.enabled:
+        return
+    amounts = {field: getattr(config, column) for field, column, _ in _REWARD_ASSETS}
+    if not any(amounts.values()):
+        return
 
     claimed = await db.scalar(_insert_claim(db.get_bind().dialect.name).values(device_key=key)
                               .returning(DeviceWelcomeReward.device_key))
     if claimed is None:
-        return None
+        return
 
     user.is_reward_received = True
-    for field, amount, asset in _REWARD_ASSETS:
-        setattr(user, field, (getattr(user, field) or 0) + amount)
-        await add_transaction(user, amount, asset, TRANSACTION_NEW_REWARD, db, notify=False)
+    user.welcome_reward_notice = amounts
+    for field, _, asset in _REWARD_ASSETS:
+        amount = amounts[field]
+        if amount:
+            setattr(user, field, (getattr(user, field) or 0) + amount)
+            await add_transaction(user, amount, asset, TRANSACTION_NEW_REWARD, db, notify=False)
 
-    message = store_chat_message(
-        db, SYSTEM_USER_ID, user_id, "text",
+    store_chat_message(
+        db, SYSTEM_USER_ID, user.user_id, "text",
         "Welcome to Chatstar. Here, you will make many new friends from different regions. Wish you a pleasant experience.",
+        replay_on_reconnect=True,
     )
-    await db.flush()
-    return message.id, userinfo_assets_payload(user)
+
+
+async def take_welcome_reward_notice(db: AsyncSession, user: User, session_id: str) -> dict | None:
+    """Consume the popup payload once, without granting or modifying any assets."""
+    notice = user.welcome_reward_notice
+    if not notice:
+        return None
+    taken = await db.scalar(update(User).where(
+        User.user_id == user.user_id,
+        User.login_session_id == session_id,
+        User.welcome_reward_notice.is_not(None),
+    ).values(welcome_reward_notice=None).returning(User.user_id).execution_options(synchronize_session=False))
+    return notice if taken is not None else None

@@ -1,4 +1,4 @@
-"""Durable, account-independent claims for the first-connection reward."""
+"""Durable, account-independent claims for the registration reward."""
 from sqlalchemy import Column, String
 
 from app.database import Base

@@ -37,6 +37,7 @@ from app.security.client_ip import ip_list_keys, login_client_ip
 from app.security.google_identity import (
     GoogleIdentity, GoogleIdentityInvalid, GoogleIdentityUnavailable, verify_google_identity,
 )
+from app.welcome_rewards import grant_welcome_reward
 from app.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
@@ -224,7 +225,7 @@ async def _create_user(request: Request, db: AsyncSession, source: LoginSource, 
         is_real=True,
     )
     db.add(user)
-
+    await grant_welcome_reward(db, user)
     return user
 
 
@@ -301,6 +302,8 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
     target.login_session_id = session_id
     user_id, is_anchor, is_real = target.user_id, target.is_anchor, target.is_real
     token = create_token({"sub": str(user_id), "sid": session_id})
+    if registered:
+        await db.flush()
     user_dict = target.to_dict()
     user_dict["do_not_disturb_until"] = (target.do_not_disturb_until or 0
                                          if registered else target.do_not_disturb_until)

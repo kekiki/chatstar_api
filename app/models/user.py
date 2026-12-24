@@ -1,7 +1,7 @@
 """
 User database model.
 """
-from sqlalchemy import BigInteger, Column, Integer, String, Boolean, ForeignKey, false
+from sqlalchemy import BigInteger, Column, Integer, JSON, String, Boolean, ForeignKey, false
 from app.database import Base
 import datetime
 from app.media_playback import public_asset_url
@@ -38,6 +38,7 @@ class User(Base):
     total = Column(Integer, default=0)
     firebase_token = Column(String(255))
     is_reward_received = Column(Boolean, default=False)
+    welcome_reward_notice = Column(JSON(none_as_null=True))
 
     gender = Column(Integer, default=0)
     call_card_num = Column(Integer, default=0)

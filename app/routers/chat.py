@@ -32,7 +32,7 @@ from app.security import current_user
 from app.security.jwt import LOGIN_REQUIRED_DETAIL, decode_login_token
 from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
 from app.wallet import locked_wallet
-from app.welcome_rewards import grant_welcome_reward
+from app.welcome_rewards import take_welcome_reward_notice
 from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, WS_SESSION_REPLACED, ws_manager
 from app.openai_client import ai_client
 
@@ -630,26 +630,22 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         #         }, ensure_ascii=False))
         
         
-        reward = None
+        reward_notice = None
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(User).where(User.user_id == user_id))
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor, user.is_real) if user is not None else None
             replay_offline = user is not None and not is_ai_anchor(user)
-            # 暂时关闭新用户奖励
-            # if user and not user.is_review and not user.is_reward_received:
-            #     reward = await grant_welcome_reward(db, user_id)
-            #     if reward is not None:
-            #         await db.commit()
-
-        if reward is not None:
-            welcome_message_id, assets = reward
-            await deliver_pending_chat_messages(user_id, message_id=welcome_message_id)
-            await ws_manager.send_to_user(user_id, WS_EVENT_USER_ASSETS_CHANGED, assets)
-            await send_new_user_reward_notification(user_id, assets)
+            if user is not None:
+                reward_notice = await take_welcome_reward_notice(db, user, session_id)
+                if reward_notice is not None:
+                    await db.commit()
 
         if replay_offline:
             await deliver_pending_chat_messages(user_id)
+
+        if reward_notice is not None:
+            await send_new_user_reward_notification(user_id, reward_notice)
 
         # Record only after the connection setup session has been released.
         if activity_user is not None:

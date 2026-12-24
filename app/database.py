@@ -369,6 +369,15 @@ def _upgrade_host_guild_routing(sync_conn):
             sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} guild_membership_id INTEGER'))
 
 
+def _upgrade_welcome_reward_notice(sync_conn):
+    from sqlalchemy import inspect, text
+
+    if 'welcome_reward_notice' not in {col['name'] for col in inspect(sync_conn).get_columns('app_users')}:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        # Nullable with no default or backfill: existing accounts have no notice.
+        sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} welcome_reward_notice JSON'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -390,6 +399,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
+        await conn.run_sync(_upgrade_welcome_reward_notice)
         await conn.run_sync(_upgrade_user_presence)
         await conn.run_sync(_upgrade_user_login_session)
         await conn.run_sync(_upgrade_user_login_credentials)
