@@ -29,6 +29,7 @@ from app.ip_location import IPLocationResult, ip_location
 from app.models import AppList, AppReview, BlackWhiteDevice, BlackWhiteIp, BlackWhiteUser, User, UserFollow, UserLike
 from app.models.black_white import BlackWhiteStatus
 from app.profile_languages import PROFILE_LANGUAGES
+from app.routers.acquisition import enroll as enroll_acquisition
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
 from app.security.android_restore import begin_auth_write, invalid_proof, revoke_restore_key
@@ -310,6 +311,8 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
     user_dict.update(await _get_user_counts(db, user_id))
     user_dict.update({'alternate_identity': None, 'has_host_income': False}
                      if registered else await identity_flags(db, target))
+    if registered:
+        enroll_acquisition(db, request, target, method)
     session = {"accessToken": token, "user": user_dict}
     if host:
         session["alternateUserId"] = owner.user_id if target is host else host.user_id

@@ -19,7 +19,7 @@ from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.private_playback import validate_private_playback_settings
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
-from app.routers import admin_presence
+from app.routers import acquisition, admin_presence
 from app.routers import android_restore, auth, chat, orders, paypal_checkout, users, web, gifts, tasks, social, transactions, calls, realtime_calls, rtdn, hosts
 from app.runtime_observability import monitor_runtime
 from app.host_settlement import monitor_host_settlements
@@ -127,6 +127,7 @@ async def android_asset_links(response: Response):
 
 # ===================== Register routers =====================
 api.include_router(auth.router)
+api.include_router(acquisition.router)
 api.include_router(android_restore.router)
 api.include_router(users.router)
 api.include_router(web.router)
