@@ -521,7 +521,9 @@ def test_new_guest_login_records_activity_with_one_connection(activity_api):
         "user-agent": "ChatStar,1.0",
     })
     assert response.status_code == 200
-    user_id = response.json()["data"]["user"]["user_id"]
+    profile = response.json()["data"]["user"]
+    assert profile["is_anchor"] is False and profile["has_host_income"] is False
+    user_id = profile["user_id"]
     assert api.rows() == [("2026-01-01", user_id)]
 
 
@@ -1475,6 +1477,30 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
     assert client.get('/api/host', headers=headers).json()['data']['rejection_reason'] is None
 
 
+    # The admin approves the original row. The existing session now resolves
+    # to the host role and reads settlements without a new token or account ID.
+    api.query("UPDATE app_users SET is_anchor = TRUE, is_real = TRUE, balance = 987 WHERE user_id = 42")
+    api.query("UPDATE host_applications SET status = 'active' WHERE user_id = 42")
+    profile = client.get('/api/user/info', headers=headers).json()['data']
+    assert profile['user_id'] == 42 and profile['balance'] == 987
+    assert profile['is_anchor'] and profile['has_host_income']
+    assert not profile['has_legacy_linked_profile']
+    assert client.get('/api/host', headers=headers).json()['data']['has_host_income'] is True
+
+    from app.realtime_billing import RealtimeMeter
+
+    async def reserve_as_user():
+        return await RealtimeMeter(api.sessions).reserve(SimpleNamespace(
+            id='stale-preflight', caller=42, callee=43, payer_id=42, price=1000,
+            is_match=False, expected_sessions=('fixture', 'fixture')))
+
+    assert client.portal.call(reserve_as_user) is False
+    assert api.query("SELECT session_id FROM realtime_call_billing WHERE session_id = 'stale-preflight'") == []
+    assert client.get('/api/host/income', headers=headers).status_code == 200
+    assert submit(current_data).status_code == 409
+    assert client.post('/api/auth/switchIdentity', headers=headers, json={'identity': 'user'}).status_code == 410
+
+
 @pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
 @pytest.mark.parametrize('content', ['Your host profile is active.', 'Your host application was not approved.\n\nReason: Update your details.'],
                          ids=['approval', 'rejection'])
@@ -1953,7 +1979,8 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
     assert profile['user_id'] == host_uid and profile['is_anchor'] is True
     assert profile['balance'] == 123 and profile['follow_count'] == 1
     assert profile['do_not_disturb_until'] == 987
-    assert profile['alternate_identity'] == 'user' and profile['has_password'] is True
+    assert profile['has_legacy_linked_profile'] and profile['has_password'] is True
+    assert 'alternate_identity' not in profile
     assert session['alternateUserId'] == 42
     assert api.rows() == []
     assert api.query('SELECT balance, login_session_id, firebase_token FROM app_users WHERE user_id=42') == [(9000, None, None)]
@@ -1964,8 +1991,8 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
     active = {'Authorization': session['accessToken']}
     assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
     switched = api.client.post('/api/auth/switchIdentity', headers=active, json={'identity': 'user'})
-    assert switched.status_code == 200, switched.text
-    assert switched.json()['data']['user']['user_id'] == 42
+    assert switched.status_code == 410, switched.text
+    assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
 
 
 @pytest.mark.parametrize('unavailable', ['pending', 'closed', 'host_review', 'device_review', 'missing_host'])
@@ -2026,21 +2053,19 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     asyncio.run(seed())
     client = api.client
     old = api.headers
-    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 409
-    assert client.post(path, headers=old, json={'identity': 'host', 'user_id': 43}).status_code == 422
+    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 410
     api.query('UPDATE host_applications SET host_account_id=500, host_user_id=?, status=\'active\', '
               "paypal_email='test@example.org'", (host_uid,))
     app = client.get('/api/host', headers=old).json()['data']
-    assert app['alternate_identity'] == 'host' and app['already_host'] is False
+    assert app['has_host_income'] is False and app['already_host'] is False
     assert client.get('/api/host/income', headers=old).status_code == 403
     assert client.post('/api/host/exit', headers=old).status_code == 409
     assert client.get('/api/user/getUserDetail', headers=old, params={'user_id': host_uid}).status_code == 200
     info = client.get('/api/user/getUsers', headers=old).json()['data']
     assert host_uid not in [item['user_id'] for item in info['items']]
     other_host = {'Authorization': api.token(43)}
-    assert client.post(path, headers=other_host, json={'identity': 'host'}).status_code == 409
     public = client.get('/api/user/getUserDetail', headers=other_host, params={'user_id': host_uid}).json()['data']
-    assert 'alternate_identity' not in public and 'host_account_id' not in public
+    assert 'has_legacy_linked_profile' not in public and 'host_account_id' not in public
 
     for url, body in [('/api/user/sendGift', {'user_id': host_uid, 'gift_id': 9}),
                       ('/api/chat/send', {'receiver_id': host_uid, 'content': 'hello'}),
@@ -2058,15 +2083,13 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
             id=call_id, caller=42, callee=43, payer_id=42, price=1000,
             is_match=False, expected_sessions=expected_sessions))
 
-    assert asyncio.run(reserve('waiting', ('fixture', 'fixture'))) is not False
-    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 409
-    api.query("UPDATE realtime_call_billing SET finished=1 WHERE session_id='waiting'")
-    response = client.post(path, headers=old, json={'identity': 'host'})
+    api.query("UPDATE app_users SET device_id='bound-device' WHERE user_id=42")
+    response = client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
     assert response.status_code == 200, response.text
     session = response.json()['data']
     assert session['user']['user_id'] == host_uid
     assert session['user']['balance'] == 0 and session['user']['follow_count'] == 0
-    assert session['user']['alternate_identity'] == 'user'
+    assert session['user']['has_legacy_linked_profile'] is True
     assert api.query('SELECT login_session_id, firebase_token FROM app_users WHERE user_id=42') == [(None, None)]
     assert client.get('/api/user/info', headers=old).status_code == 401
     assert asyncio.run(reserve('late', ('fixture', 'fixture'))) is False
@@ -2089,23 +2112,16 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     assert client.post('/api/host/exit', headers=host).json()['data']['status'] == 'exiting'
     api.query("UPDATE host_applications SET status='exited'")
     assert client.get('/api/host/income', headers=host).json()['data']['awaiting_payment_cents'] == 1200
-    result = client.post(path, headers=host, json={'identity': 'user'})
-    assert result.status_code == 200, result.text
-    user = result.json()['data']
-    assert user['user']['user_id'] == 42 and user['user']['balance'] == 10000
-    assert user['user']['is_anchor'] is False
-    assert client.get('/api/user/info', headers=host).status_code == 401
-    assert client.get('/api/host/income', headers={'Authorization': user['accessToken']}).status_code == 403
-
-    new_host = client.post(path, headers={'Authorization': user['accessToken']}, json={'identity': 'host'}).json()['data']
-    switched = {'Authorization': new_host['accessToken']}
-    assert client.post('/api/user/setPassword', headers=switched, json={'password': 'owner-test-password'}).status_code == 200
+    assert client.post(path, headers=host, json={'identity': 'user'}).status_code == 410
+    assert client.get('/api/host/income', headers=host).status_code == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id=42') == [(10000,)]
+    assert client.post('/api/user/setPassword', headers=host, json={'password': 'owner-test-password'}).status_code == 200
     assert api.query('SELECT password FROM app_users WHERE user_id=?', (host_uid,)) == [(None,)]
     logged_in = client.post('/api/auth/loginPassword', headers=_login_headers('bound-device'),
                             json={'user_id': 42, 'password': 'owner-test-password'})
     assert logged_in.status_code == 200, logged_in.text
     assert logged_in.json()['data']['user']['user_id'] == host_uid
-    assert client.get('/api/user/info', headers=switched).status_code == 401
+    assert client.get('/api/user/info', headers=host).status_code == 401
 
 
 def test_aib_user_excludes_real_and_managed_hosts(activity_api):

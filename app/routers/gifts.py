@@ -118,7 +118,9 @@ async def send_gift(
     user.balance = (user.balance or 0) - total_cost
     debit = await add_transaction(user, -total_cost, asset_type=ASSET_DIAMOND,
                                   transaction_type=TRANSACTION_GIFT, db=db, notify=False)
-    if receiver.is_anchor and not managed:
+    receiver_is_ai = is_ai_anchor(receiver)
+    credits_receiver = receiver_is_ai and not managed
+    if credits_receiver:
         receiver.balance = (receiver.balance or 0) + total_cost
         await add_transaction(receiver, total_cost, asset_type=ASSET_DIAMOND,
                               transaction_type=TRANSACTION_GIFT, db=db, notify=False)
@@ -130,7 +132,6 @@ async def send_gift(
         receiver_id=receiver.user_id,
     )
     db.add(record)
-    receiver_is_ai = is_ai_anchor(receiver)
     should_auto_reply = receiver_is_ai and not user.is_review
     message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
@@ -151,15 +152,14 @@ async def send_gift(
     sender_assets = userinfo_assets_payload(user)
     anchor_id = receiver.user_id
     gift_id = gift.id
-    receiver_is_anchor = bool(receiver.is_anchor) and not managed
-    receiver_assets = userinfo_assets_payload(receiver) if receiver_is_anchor else None
+    receiver_assets = userinfo_assets_payload(receiver) if credits_receiver else None
 
     await db.commit()
     # AsyncSession expires ORM instances on commit by default. Keep the scalar
     # ID before committing so logging does not trigger an implicit lazy refresh.
     log_event(logger, logging.INFO, "gift.sent", user_id=gift_sender_id, amount=total_cost, gift_id=gift_id)
     background_tasks.add_task(ws_manager.send_to_user, gift_sender_id, WS_EVENT_USER_ASSETS_CHANGED, sender_assets)
-    if receiver_is_anchor:
+    if credits_receiver:
         background_tasks.add_task(ws_manager.send_to_user, anchor_id, WS_EVENT_USER_ASSETS_CHANGED, receiver_assets)
 
     if should_auto_reply:

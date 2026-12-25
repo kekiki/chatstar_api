@@ -25,6 +25,8 @@ class RealtimeBilling(Base):
     first_asset = Column(Integer)
     first_amount = Column(Integer)
     host_usd_managed = Column(Boolean, nullable=False, server_default=false())
+    # Snapshot at first charge; existing calls can still reverse credits already made.
+    host_wallet_income_disabled = Column(Boolean, nullable=False, server_default=false())
     guild_membership_id = Column(Integer)  # Frozen at the first successful charge.
     # Snapshot the settlement switch and client capability at first charge.
     # Existing calls must not change behavior when the admin flips the switch.
@@ -33,3 +35,7 @@ class RealtimeBilling(Base):
     opened = Column(Boolean, nullable=False, default=False)
     finished = Column(Boolean, nullable=False, default=False)
     room_closed = Column(Boolean, nullable=False, default=False, index=True)
+
+    @property
+    def credits_host_wallet(self):
+        return not self.host_usd_managed and not self.host_wallet_income_disabled

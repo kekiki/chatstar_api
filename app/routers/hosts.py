@@ -95,7 +95,7 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
     return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
                'status': app.status if app else None,
                'rejection_reason': rejection_reason,
-               'alternate_identity': ('user' if on_host else 'host') if linked and not user.is_review else None,
+               'has_host_income': bool(app and (not linked or on_host) and app.status in HOST_INCOME_STATES),
                'agreement': agreement_data(agreement) if agreement else None,
                'agreement_acceptance': acceptance_data(accepted),
                'paypal_on_file': has_paypal})
@@ -168,7 +168,7 @@ async def apply(data: Apply, user: User = Depends(current_user),
     if not data.agreement.accepted:
         raise HTTPException(422, 'Active acceptance is required')
     app = await owned_application(db, user)
-    if user.is_anchor or user.is_review:
+    if user.is_anchor or user.is_review or (app and app.host_account_id is not None):
         raise HTTPException(409, 'This account cannot apply for hosting')
     if app and app.status == 'pending':
         return ok({'status': 'pending'})

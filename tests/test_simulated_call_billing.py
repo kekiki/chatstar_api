@@ -89,6 +89,31 @@ def playback_api(tmp_path, monkeypatch):
                               query=query, wallet=wallet, ledger=ledger, records=records)
 
 
+@pytest.mark.parametrize('prepared', [False, True])
+@pytest.mark.parametrize('short_failure', [False, True])
+def test_real_host_playback_has_no_wallet_credit_or_reversal(playback_api, prepared, short_failure):
+    api = playback_api
+    api.query('UPDATE app_users SET is_real = 1, balance = 13 WHERE user_id = 43')
+    api.query('UPDATE app_users SET call_card_num = 0 WHERE user_id = 42')
+    if prepared:
+        call_id = api.prepare()
+        assert api.post('start', call_id=call_id).json()['code'] == 200
+    else:
+        call_id = api.post('create', call_type=0, peer_id=43).json()['data']['call_id']
+    assert api.wallet()[0] == 900
+    if not short_failure:
+        api.advance(60)
+        params = {'billing_period': 1} if prepared else {}
+        assert api.post('renew', call_id=call_id, **params).json()['code'] == 200
+        assert api.wallet()[0] == 300
+    api.advance(15)
+    assert api.post('end', call_id=call_id, user_hangup=not short_failure).json()['code'] == 200
+    assert api.wallet()[0] == (1500 if short_failure else 300)
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(13,)]
+    assert api.query('SELECT amount FROM app_transactions WHERE user_id = 43') == []
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+
+
 def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api):
     api = playback_api
     call_id = api.prepare()

@@ -151,13 +151,15 @@ def _income_target(price: int, is_match: bool, duration: float, periods: int, fi
 
 
 def _simulated_income_baseline(call: Call, billing: SimulatedBilling) -> int:
+    if call.host_wallet_income_disabled:
+        return 0
     first_income = 0 if call.call_type == CALL_TYPE_MATCH else billing.call_price
     return first_income + max(0, billing.billing_period - 1) * billing.call_price
 
 
 def _legacy_income_baseline(call: Call) -> int:
-    if call.call_type == CALL_TYPE_LIVE:
-        return 0  # A live ticket's saved quote is not host income.
+    if call.call_type == CALL_TYPE_LIVE or call.host_wallet_income_disabled:
+        return 0
     # New legacy calls persist this exact total. The fallback supports rows
     # created before the field was introduced without changing their debit.
     if call.legacy_income_credited:
@@ -418,6 +420,7 @@ async def createCall(
             call_type=data.call_type,
             is_paid=is_paid,
             legacy_first_diamond_charge=0 if used_card else debit.amount,
+            host_wallet_income_disabled=bool(anchor.is_real),
             legacy_call_price=call_price,
             created_time=_call_now(),
             updated_time=_call_now(),
@@ -426,7 +429,8 @@ async def createCall(
         await db.flush()
         audit = _record_simulated_dial(db, call, call.created_time)
         await apply_call_debit(db, user, debit, False, notify=False, audit=audit)
-        income = anchor_income(debit, call_price, is_match=False, first=True)
+        income = (anchor_income(debit, call_price, is_match=False, first=True)
+                  if not call.host_wallet_income_disabled else 0)
         await change_anchor_income(db, anchor, income, False)
         call.legacy_income_credited = income
         _notify_assets_after_commit(background, user)
@@ -474,14 +478,15 @@ async def renewCall(
         debit = CallDebit(ASSET_DIAMOND, billing.call_price, 60)
         is_match = call.call_type == CALL_TYPE_MATCH
         await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=audit)
-        await change_anchor_income(db, anchor, debit.amount, is_match)
+        income = 0 if call.host_wallet_income_disabled else debit.amount
+        await change_anchor_income(db, anchor, income, is_match)
         now = _call_now()
         billing.billing_period += 1
         billing.paid_until = now + datetime.timedelta(seconds=debit.seconds)
         call.updated_time = now
         call.is_paid = True
         _notify_assets_after_commit(background, wallet)
-        if debit.amount:
+        if income:
             _notify_assets_after_commit(background, anchor)
         return _simulated_payment_state(billing, now)
 
@@ -528,10 +533,12 @@ async def renewCall(
             is_match = call.call_type == CALL_TYPE_MATCH
             await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match,
                                    notify=False, audit=await _simulated_audit(db, call))
-            await change_anchor_income(db, anchor, price, is_match)
-            call.legacy_income_credited = _legacy_income_baseline(call) + price
+            income = 0 if call.host_wallet_income_disabled else price
+            await change_anchor_income(db, anchor, income, is_match)
+            call.legacy_income_credited = _legacy_income_baseline(call) + income
             if price:
                 _notify_assets_after_commit(background, user)
+            if income:
                 _notify_assets_after_commit(background, anchor)
             call.updated_time = _call_now()
             call.legacy_paid_until = call.updated_time + datetime.timedelta(seconds=60)
@@ -578,7 +585,9 @@ async def startCall(
         if is_match:
             await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
         await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=await _simulated_audit(db, call))
-        income = anchor_income(debit, billing.call_price, is_match=is_match, first=True)
+        call.host_wallet_income_disabled = bool(anchor.is_real)
+        income = (anchor_income(debit, billing.call_price, is_match=is_match, first=True)
+                  if not call.host_wallet_income_disabled else 0)
         await change_anchor_income(db, anchor, income, is_match)
         billing.first_income_credited = income > 0
         now = _call_now()
@@ -657,7 +666,7 @@ async def endCall(
         else:
             if billing is None:
                 refund_price = call.legacy_first_diamond_charge
-                reverse_income = refund_price > 0
+                reverse_income = refund_price > 0 and not call.host_wallet_income_disabled
             else:
                 refund_price = billing.call_price if billing.billing_period == 1 and not billing.used_card else 0
                 reverse_income = billing.first_income_credited

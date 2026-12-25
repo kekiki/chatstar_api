@@ -7,15 +7,19 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db, get_db_readonly
+from app.database import get_db
+from app.host_settlement import record_earning
+from app.host_task_timezone import host_task_zone, initialize_host_task_zone, pending_host_task_zone
 from app.models import Task, TaskRecord, User
 from app.models.task import (
     CATEGORY_SIGNIN, CATEGORY_DAILY, CATEGORY_NEWCOMER,
-    STATUS_DOING, STATUS_CLAIMABLE, STATUS_CLAIMED, TYPE_RATE_APP,
+    AUDIENCE_HOST, STATUS_DOING, STATUS_CLAIMABLE, STATUS_CLAIMED,
+    TYPE_ONLINE_DURATION, TYPE_RATE_APP, task_audience,
 )
 from app.models.transaction import ASSET_DIAMOND, ASSET_CALL_CARD, ASSET_MATCH_CARD, ASSET_CHAT_CARD, TRANSACTION_TASK
 from app.schemas import TaskReportRequest, TaskReceiveRequest
-from app.security import current_user, current_user_readonly
+from app.security import current_user
+from app.task_online_time import epoch_ms, now, online_minutes, task_day
 from app.tools import add_transaction
 from app.wallet import locked_wallet
 
@@ -41,10 +45,20 @@ def _reward_dict(task: Task) -> dict:
         "call_card_num": task.call_card_num or 0,
         "match_card_num": task.match_card_num or 0,
         "chat_card_num": task.chat_card_num or 0,
+        "credited_to_host_income": task.audience == AUDIENCE_HOST,
     }
 
-async def _grant_reward(db: AsyncSession, user: User, task: Task) -> None:
-    reward_diamonds = (task.reward_diamonds or 0)
+
+async def _grant_reward(db: AsyncSession, user: User, task: Task, task_date: datetime.date | None) -> None:
+    reward_diamonds = task.reward_diamonds or 0
+    if task.audience == AUDIENCE_HOST:
+        earning = await record_earning(
+            db, user, kind="task", source_key=f"task:{user.id}:{task.id}:{task_date or 'once'}",
+            diamonds=reward_diamonds, recognized=True,
+        )
+        if earning is None:
+            raise HTTPException(status_code=409, detail="主播收益暂不可入账，请确认主播状态和结算配置")
+        return
     if reward_diamonds > 0:
         user.balance = (user.balance or 0) + reward_diamonds
         await add_transaction(user, reward_diamonds, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_TASK, db=db)
@@ -65,7 +79,7 @@ async def _grant_reward(db: AsyncSession, user: User, task: Task) -> None:
         await add_transaction(user, chat_card_num, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_TASK, db=db)
 
 
-async def _get_record(db: AsyncSession, user_id: int, task: Task, today: datetime.date) -> TaskRecord | None:
+async def _get_record(db: AsyncSession, user_id: int, task: Task, today: datetime.date | None) -> TaskRecord | None:
     query = select(TaskRecord).where(TaskRecord.user_id == user_id, TaskRecord.task_id == task.id)
     if task.category == CATEGORY_DAILY:
         query = query.where(TaskRecord.task_date == today)
@@ -75,36 +89,71 @@ async def _get_record(db: AsyncSession, user_id: int, task: Task, today: datetim
     return result.scalar_one_or_none()
 
 
-async def add_task_progress(db: AsyncSession, user_id: int, event_type: str, num: int = 1) -> list:
-    """Increment progress for daily/newcomer tasks matching the event type.
+def _daily_task_dates(user):
+    """Return the event and online days without changing legacy user calendars."""
+    instant = now()
+    if user.is_anchor:
+        zone = host_task_zone(user)
+        if zone is None or epoch_ms(instant) < user.host_task_timezone_set_at_ms:
+            return None, None
+        day = task_day(instant, zone)
+        return day, day
+    return datetime.date.today(), task_day(instant)
 
-    Returns the list of updated records. Signin tasks are not affected.
-    """
-    today = datetime.date.today()
+
+def _daily_record(record, user):
+    # Keep a legacy claim as a duplicate-claim guard, but don't carry legacy
+    # unclaimed progress into the new account-local calendar.
+    if (record and user.is_anchor and record.status != STATUS_CLAIMED
+            and record.host_task_timezone != user.host_task_timezone):
+        return None
+    return record
+
+
+async def add_task_progress(db: AsyncSession, user_id: int, event_type: str, num: int = 1) -> list:
+    """Increment progress for daily/newcomer tasks matching the event type."""
+    if event_type == TYPE_ONLINE_DURATION:
+        return []
+    user = (await db.execute(select(User.is_anchor, User.is_real, User.host_task_timezone,
+                                    User.host_task_timezone_set_at_ms, User.country)
+                             .where(User.user_id == user_id))).one_or_none()
+    if user is None:
+        return []
+    if pending_host_task_zone(user) is not None:
+        # The lock reloads the account; do not discard pending wallet/profile writes
+        # from the event that triggered progress.
+        await db.flush()
+        user = await locked_wallet(db, user_id)
+        if user is None:
+            return []
+        initialize_host_task_zone(user, epoch_ms(now()))
+    today, _ = _daily_task_dates(user)
+    categories = [CATEGORY_DAILY, CATEGORY_NEWCOMER] if today is not None else [CATEGORY_NEWCOMER]
     result = await db.execute(
         select(Task).where(
+            Task.audience == task_audience(user),
             Task.type == event_type,
-            Task.category.in_([CATEGORY_DAILY, CATEGORY_NEWCOMER]),
+            Task.category.in_(categories),
             Task.status == 1,
         )
     )
-    tasks = result.scalars().all()
     updated = []
-    for task in tasks:
+    for task in result.scalars().all():
+        daily = task.category == CATEGORY_DAILY
         record = await _get_record(db, user_id, task, today)
         if record is None:
             record = TaskRecord(
-                user_id=user_id,
-                task_id=task.id,
-                category=task.category,
-                progress=0,
-                status=STATUS_DOING,
-                task_date=today if task.category == CATEGORY_DAILY else None,
+                user_id=user_id, task_id=task.id, category=task.category,
+                progress=0, status=STATUS_DOING, task_date=today if daily else None,
             )
             db.add(record)
             await db.flush()
         if record.status == STATUS_CLAIMED:
             continue
+        if daily and user.is_anchor:
+            if _daily_record(record, user) is None:
+                record.progress, record.status = 0, STATUS_DOING
+            record.host_task_timezone = user.host_task_timezone
         target = task.num or 1
         record.progress = min((record.progress or 0) + num, target)
         if record.progress >= target:
@@ -114,20 +163,39 @@ async def add_task_progress(db: AsyncSession, user_id: int, event_type: str, num
     return updated
 
 
+def _online_progress(task, record, minutes):
+    if record and record.status == STATUS_CLAIMED:
+        return record.progress, STATUS_CLAIMED
+    target = max(1, task.num or 0)
+    return min(minutes, target), STATUS_CLAIMABLE if minutes >= target else STATUS_DOING
+
+
 @router.get("/user/tasks")
-async def get_tasks(user: User = Depends(current_user_readonly), db: AsyncSession = Depends(get_db_readonly, scope="function")):
+async def get_tasks(user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
     """Get all tasks with the current user's progress, grouped by category."""
+    if pending_host_task_zone(user) is not None:
+        session_id = user.login_session_id
+        user = await locked_wallet(db, user.user_id)
+        if user is None or user.login_session_id != session_id:
+            raise HTTPException(status_code=401, detail="Login session is no longer active")
+        initialize_host_task_zone(user, epoch_ms(now()))
     today = datetime.date.today()
+    daily_day, online_day = _daily_task_dates(user)
 
     result = await db.execute(
-        select(Task).where(Task.status == 1).order_by(Task.category.asc(), Task.sort.asc())
+        select(Task).where(Task.status == 1, Task.audience == task_audience(user))
+        .order_by(Task.category, Task.sort, Task.id)
     )
     tasks = result.scalars().all()
+    minutes = 0
+    if online_day is not None and any(t.type == TYPE_ONLINE_DURATION for t in tasks):
+        minutes = await online_minutes(db, user, online_day)
+    daily_dates = {day for day in (daily_day, online_day) if day is not None}
 
     record_result = await db.execute(
         select(TaskRecord).where(
             TaskRecord.user_id == user.user_id,
-            (TaskRecord.category != CATEGORY_DAILY) | (TaskRecord.task_date == today),
+            (TaskRecord.category != CATEGORY_DAILY) | TaskRecord.task_date.in_(daily_dates),
         )
     )
     records = record_result.scalars().all()
@@ -141,7 +209,7 @@ async def get_tasks(user: User = Depends(current_user_readonly), db: AsyncSessio
     record_map = {}
     for r in records:
         if r.category in (CATEGORY_DAILY, CATEGORY_NEWCOMER):
-            record_map[r.task_id] = r
+            record_map[r.task_id, r.task_date] = r
 
     signin_items = []
     daily_items = []
@@ -152,12 +220,18 @@ async def get_tasks(user: User = Depends(current_user_readonly), db: AsyncSessio
             item["status"] = STATUS_CLAIMED if task.num <= streak_day else (STATUS_CLAIMABLE if task.num == streak_day + 1 and not signed_today else STATUS_DOING)
             signin_items.append(item)
         elif task.category == CATEGORY_DAILY:
-            record = record_map.get(task.id)
-            item["progress"] = record.progress if record else 0
-            item["status"] = record.status if record else STATUS_DOING
+            if daily_day is None:
+                continue
+            if task.type == TYPE_ONLINE_DURATION:
+                record = _daily_record(record_map.get((task.id, online_day)), user)
+                item["progress"], item["status"] = _online_progress(task, record, minutes)
+            else:
+                record = _daily_record(record_map.get((task.id, daily_day)), user)
+                item["progress"] = record.progress if record else 0
+                item["status"] = record.status if record else STATUS_DOING
             daily_items.append(item)
         else:
-            record = record_map.get(task.id)
+            record = record_map.get((task.id, None))
             item["progress"] = record.progress if record else 0
             item["status"] = record.status if record else STATUS_DOING
             newcomer_items.append(item)
@@ -197,11 +271,12 @@ async def signin(user: User = Depends(current_user), db: AsyncSession = Depends(
     day = _signin_streak_day(latest, today) + 1
 
     task_result = await db.execute(
-        select(Task).where(Task.category == CATEGORY_SIGNIN, Task.num == day, Task.status == 1)
+        select(Task).where(Task.category == CATEGORY_SIGNIN, Task.num == day, Task.status == 1,
+                           Task.audience == task_audience(user)).order_by(Task.sort, Task.id)
     )
     task = task_result.scalars().first()
     if not task:
-        raise HTTPException(status_code=500, detail=f"第{day}天的签到任务未配置")
+        raise HTTPException(status_code=404, detail=f"第{day}天的签到任务未配置")
 
     record = TaskRecord(
         user_id=user.user_id,
@@ -212,7 +287,7 @@ async def signin(user: User = Depends(current_user), db: AsyncSession = Depends(
         task_date=today,
     )
     db.add(record)
-    await _grant_reward(db,user, task)
+    await _grant_reward(db, user, task, today)
 
     return {
         "code": 200,
@@ -237,24 +312,44 @@ async def report_task_progress(data: TaskReportRequest, user: User = Depends(cur
 @router.post("/user/task/receive")
 async def receive_task_reward(data: TaskReceiveRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
     """Claim the reward of a completed daily/newcomer task."""
+    user = await locked_wallet(db, user.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     task = await db.get(Task, data.task_id)
-    if not task or task.status != 1:
+    if not task or task.status != 1 or task.audience != task_audience(user):
         raise HTTPException(status_code=404, detail="任务不存在")
     if task.category == CATEGORY_SIGNIN:
         return {"code": 400, "msg": "签到奖励在签到时自动发放"}
 
-    user = await locked_wallet(db, user.user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
-    today = datetime.date.today()
-    record = await _get_record(db, user.user_id, task, today)
-    if not record or record.status == STATUS_DOING:
-        return {"code": 400, "msg": "任务还未完成"}
-    if record.status == STATUS_CLAIMED:
+    daily = task.category == CATEGORY_DAILY
+    online_task = daily and task.type == TYPE_ONLINE_DURATION
+    task_date = None
+    if daily:
+        initialize_host_task_zone(user, epoch_ms(now()))
+        daily_day, online_day = _daily_task_dates(user)
+        task_date = online_day if online_task else daily_day
+        if task_date is None:
+            raise HTTPException(status_code=409, detail="No task time zone is available for this host profile country")
+    record = await _get_record(db, user.user_id, task, task_date)
+    if record and record.status == STATUS_CLAIMED:
         return {"code": 400, "msg": "奖励已领取过了"}
 
+    if online_task:
+        progress, status = _online_progress(task, record, await online_minutes(db, user, task_date))
+    else:
+        current_record = _daily_record(record, user) if daily else record
+        progress, status = (current_record.progress, current_record.status) if current_record else (0, STATUS_DOING)
+    if status != STATUS_CLAIMABLE:
+        return {"code": 400, "msg": "任务还未完成"}
+
+    await _grant_reward(db, user, task, task_date)
+    if record is None:
+        record = TaskRecord(user_id=user.user_id, task_id=task.id, category=task.category, task_date=task_date)
+        db.add(record)
+    if daily and user.is_anchor:
+        record.host_task_timezone = user.host_task_timezone
+    record.progress = progress
     record.status = STATUS_CLAIMED
     record.updated_time = datetime.datetime.now()
-    await _grant_reward(db, user, task)
 
     return {"code": 200, "data": _reward_dict(task)}

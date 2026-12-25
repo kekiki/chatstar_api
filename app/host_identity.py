@@ -1,4 +1,4 @@
-"""Private binding between the original login and a separate hosting identity."""
+"""Compatibility helpers for historical links; new hosts use their original account."""
 from sqlalchemy import and_, or_, select
 
 from app.models import HostApplication, User
@@ -40,13 +40,13 @@ async def identity_flags(db, user):
     binding = await hosting_binding(db, user) if user.is_anchor else None
     if binding:
         owner = await db.get(User, binding.account_id)
-        return {'alternate_identity': 'user', 'has_host_income': True,
+        return {'has_legacy_linked_profile': True, 'has_host_income': binding.status in HOST_INCOME_STATES,
                 'has_password': bool(owner and owner.user_id == binding.user_id and owner.password)}
     app = await db.get(HostApplication, user.id)
-    if app is None or app.user_id != user.user_id:
-        return {'alternate_identity': None, 'has_host_income': False}
-    return {'alternate_identity': 'host' if app.host_account_id and not user.is_review else None,
-            'has_host_income': app.host_account_id is None and app.status in HOST_INCOME_STATES}
+    valid_app = app is not None and app.user_id == user.user_id
+    legacy = bool(valid_app and app.host_account_id is not None)
+    return {'has_legacy_linked_profile': legacy,
+            'has_host_income': bool(valid_app and not legacy and app.status in HOST_INCOME_STATES)}
 
 
 async def linked_host(db, binding, *, lock=False):

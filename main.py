@@ -24,6 +24,7 @@ from app.routers import android_restore, auth, chat, orders, paypal_checkout, us
 from app.runtime_observability import monitor_runtime
 from app.host_settlement import monitor_host_settlements
 from app.security.android_restore import PACKAGE, fingerprints
+from app.user_uploads import monitor_upload_deletions
 from app.ws_manager import ws_manager
 
 
@@ -54,7 +55,7 @@ async def lifespan(app: FastAPI):
         app.state.livekit_http = client
         tasks = [asyncio.create_task(monitor()) for monitor in (
             ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime, monitor_host_settlements,
-            monitor_online_system_messages,
+            monitor_online_system_messages, monitor_upload_deletions,
         )]
         try:
             try:

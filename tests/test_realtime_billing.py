@@ -909,19 +909,24 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
 
             columns = {col['name'] for col in inspect(db).get_columns('realtime_call_billing')}
             assert {'payer_id', 'last_renewed_at', 'previous_paid_until', 'billing_period', 'applied_period'} <= columns
-            assert db.execute(text('SELECT session_id, payer_id FROM realtime_call_billing')).one() == ('existing', None)
+            assert db.execute(text('SELECT session_id, payer_id, host_wallet_income_disabled '
+                                   'FROM realtime_call_billing')).one() == ('existing', None, False)
             assert db.execute(text('SELECT call_id, first_income_credited FROM simulated_call_billing')).one() == (1, False)
-            assert db.execute(text('SELECT id, legacy_first_diamond_charge FROM app_calls')).one() == (1, None)
+            assert db.execute(text('SELECT id, legacy_first_diamond_charge, host_wallet_income_disabled '
+                                   'FROM app_calls')).one() == (1, None, False)
             assert db.execute(text('SELECT id, is_match, tracks_assets FROM call_audits')).one() == (1, None, False)
     finally:
         engine.dispose()
 
 
 @pytest.mark.parametrize('pending_phase', ['first', 'renewal', 'none'])
-def test_restart_reconciles_using_persisted_payment_acknowledgement(environment, tmp_path, monkeypatch, pending_phase):
+@pytest.mark.parametrize('is_real', [False, True])
+def test_restart_reconciles_using_persisted_payment_acknowledgement(
+    environment, tmp_path, monkeypatch, pending_phase, is_real,
+):
     from app import realtime_billing as billing
     from app.database import Base
-    from app.models import Call, CallAudit, Transaction, User
+    from app.models import Call, CallAudit, HostEarning, Transaction, User
     from app.realtime_calls import RealtimeCalls
 
     clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
@@ -935,12 +940,15 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
             async with factory.begin() as db:
-                db.add_all([User(user_id=1, balance=1500), User(user_id=2, is_anchor=True)])
+                db.add_all([User(user_id=1, balance=1500), User(user_id=2, is_anchor=True, is_real=is_real, balance=7)])
             await meter.reserve(SimpleNamespace(id='rtc', caller=2, callee=1, payer_id=1, price=600, is_match=False))
             first = await meter.open('rtc')
             if pending_phase != 'first':
                 assert await meter.acknowledge('rtc', first.period)
                 clock.now = first.paid_until
+                if is_real:
+                    repeated_open = await meter.open('rtc')
+                    assert repeated_open.host_current_income(600, False) == 0
                 second = await meter.debit('rtc')
                 assert second.period == 2
                 if pending_phase == 'none':
@@ -953,9 +961,9 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
             for _ in range(2):
                 await restarted._cleanup('rtc', config, clock.now)
             debited = {'first': 0, 'renewal': 600, 'none': 1200}[pending_phase]
-            earned = {'first': 0, 'renewal': 600, 'none': 600}[pending_phase]
+            earned = 0 if is_real or pending_phase == 'first' else 600
             async with factory() as db:
-                assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - debited, earned]
+                assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - debited, 7 + earned]
                 audit = await db.scalar(select(CallAudit))
                 assert (audit.user_id, audit.anchor_id, audit.dialed_by) == (1, 2, 'anchor')
                 assert (audit.end_reason, audit.ended_at, audit.ended_by) == ('service_restart', None, None)
@@ -966,6 +974,9 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
                 rows = (await db.scalars(select(Transaction))).all()
                 assert sum(row.amount for row in rows if row.user_id == 1) == -debited
                 assert sum(row.amount for row in rows if row.user_id == 2) == earned
+                if is_real:
+                    assert not any(row.user_id == 2 for row in rows)
+                    assert await db.scalar(select(HostEarning)) is None
         finally:
             await engine.dispose()
 

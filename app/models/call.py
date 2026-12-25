@@ -28,6 +28,8 @@ class Call(Base):
     legacy_call_price = Column(Integer)
     legacy_paid_until = Column(DateTime)
     legacy_income_credited = Column(Integer, nullable=False, default=0, server_default="0")
+    # Snapshot at first charge; existing calls can still reverse credits already made.
+    host_wallet_income_disabled = Column(Boolean, nullable=False, server_default=false())
     created_time = Column(DateTime, default=lambda: datetime.datetime.now())
     updated_time = Column(DateTime, default=lambda: datetime.datetime.now(), onupdate=lambda: datetime.datetime.now())
 

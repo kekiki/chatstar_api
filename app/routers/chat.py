@@ -30,6 +30,7 @@ from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_C
 from app.schemas import SendMessageRequest
 from app.security import current_user
 from app.security.jwt import LOGIN_REQUIRED_DETAIL, decode_login_token
+from app.task_online_time import OnlineTaskClock
 from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
 from app.wallet import locked_wallet
 from app.welcome_rewards import take_welcome_reward_notice
@@ -215,7 +216,7 @@ async def send_message(
                 await add_transaction(user, -CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_CHAT, db=db)
             else:
                 return {"code": 2001, "msg": "Insufficient balance"}
-            if receiver.is_anchor:
+            if is_ai_anchor(receiver):
                 receiver.balance = (receiver.balance or 0) + CHAT_MESSAGE_DIAMOND_COST
                 await add_transaction(receiver, CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND,
                                       transaction_type=TRANSACTION_CHAT, db=db, notify=False)
@@ -535,7 +536,7 @@ async def solicit_chat_task(user_id: int):
 
 
 async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None = None,
-                            session_id: str = "") -> dict | None:
+                            session_id: str = "", online_clock: OnlineTaskClock | None = None) -> dict | None:
     """Handle client actions, including replacement of the visible presence set."""
     from app.presence_subscriptions import MAX_PRESENCE_IDS, presence_subscriptions
 
@@ -546,6 +547,12 @@ async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None 
     if not isinstance(frame, dict):
         return {"event": "error", "data": {"msg": "invalid action frame"}}
     action = frame.get("action")
+    if action == "task_online" and online_clock is not None:
+        data = frame.get("data")
+        phase = data.get("phase") if isinstance(data, dict) else None
+        if phase in ("start", "pulse", "stop"):
+            await online_clock.observe(user_id, session_id, phase)
+        return None
     if action == "subscribe_presence" and websocket is not None:
         data = frame.get("data")
         if not isinstance(data, dict):
@@ -654,6 +661,7 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         # Uvicorn handles protocol Ping/Pong and detects dead connections.
         # Text frames are only application actions: an idle client must still
         # stay registered to receive pushes (e.g. an incoming video call).
+        online_clock = OnlineTaskClock()
         while True:
             raw = await websocket.receive_text()
             async with AsyncSessionLocal() as db:
@@ -661,7 +669,7 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
             if current_session != session_id:
                 await ws_manager.revoke_session(user_id, session_id)
                 return
-            ack = await _handle_ws_action(user_id, raw, websocket, session_id)
+            ack = await _handle_ws_action(user_id, raw, websocket, session_id, online_clock)
             if activity_user is not None:
                 await track_user_activity(*activity_user)
             if ack is not None:

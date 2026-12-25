@@ -4,7 +4,7 @@ User information routes.
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, select, delete, update, or_
+from sqlalchemy import func, select, delete, or_
 from sqlalchemy.orm import load_only
 from pydantic import BaseModel, StrictInt
 from starlette.datastructures import UploadFile
@@ -16,15 +16,16 @@ import re
 from hashlib import blake2b
 from time import time
 from typing import Literal, Optional
+from uuid import uuid4
 
+from app.account_deletion import remove_account
 from app.activity import schedule_user_activity
 from app.call_fees import call_price, initial_debit
 from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import host_party, identity_flags, paired_user_filter
-from app.host_guild import active_membership
-from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, not_managed_host, utcnow
+from app.host_settlement import host_status_not_in, not_managed_host
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
@@ -33,16 +34,18 @@ from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
 from app.presence import get_user_online_statuses
 from app.profile_album import (
     ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
-    reorder_album, store_album_upload,
+    lock_album_owner, remember_existing_album_item, reorder_album, store_album_upload,
 )
 from app.profile_languages import PROFILE_LANGUAGES
-from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
+from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, UserUpload
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
 from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
-from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
+from app.security.identity_session import lock_identity_session, lock_login_pair
 from app.translator import Translator
 from app.r2_client import get_r2_client
+from app.user_uploads import DIRECT_UPLOAD_GRACE_SECONDS
+from app.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["users"])
@@ -175,8 +178,7 @@ async def upload_album(request: Request, response: Response, is_video: bool, is_
         file = form.get('file')
         if not isinstance(file, UploadFile):
             raise HTTPException(status_code=422, detail='An album file is required')
-        media = await store_album_upload(file, user_id=user.user_id, is_video=is_video, is_vip=is_vip)
-    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
+        media = await store_album_upload(db, file, user=user, is_video=is_video, is_vip=is_vip)
     db.add(media)
     await db.flush()
     response.headers['Cache-Control'] = 'private, no-store'
@@ -195,23 +197,34 @@ async def save_album_order(data: AlbumOrder, response: Response,
 @router.delete("/user/album/{media_id}")
 async def delete_album_item(media_id: int, user: User = Depends(current_user),
                             db: AsyncSession = Depends(get_db, scope="function")):
-    # Coordinate with uploads and reorders, and only remove this owner's album records.
-    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
-    removed_id = await db.scalar(delete(Media).where(
+    await lock_album_owner(db, account_id=user.id, user_id=user.user_id, session_id=user.login_session_id)
+    removed = await db.scalar(delete(Media).where(
         Media.id == media_id, Media.user_id == user.user_id, album_filter(),
-    ).returning(Media.id))
-    if removed_id is None:
+    ).returning(Media))
+    if removed is None:
         raise HTTPException(status_code=404, detail='Profile album item not found')
-    # Historical media can reference shared assets; don't delete the storage object.
+    # Preserve ownership for account cleanup even after the album entry has been hidden.
+    await remember_existing_album_item(db, user.id, removed)
     return {"code": 200}
 
 
 @router.get("/user/uploadUrl")
-async def get_upload_url(user: User = Depends(current_user_readonly), suffix: str = "png"):
-    """Get upload URL for user avatar."""
+async def get_upload_url(response: Response, background_tasks: BackgroundTasks,
+                         authorization: str | None = Header(None),
+                         suffix: str = Query('png', pattern=r'^[A-Za-z0-9]{1,16}$'),
+                         db: AsyncSession = Depends(get_db, scope="function")):
+    """Issue a PUT for an avatar or chat attachment and record ownership before returning it."""
+    user = await lock_current_session(db, authorization)
     r2_client = get_r2_client()
-    resp = await r2_client.get_r2_upload_url(suffix)
-    return {"code": 200, "data": resp}
+    key = f'users/{uuid4()}.{suffix}'
+    expires_in = 3600
+    result = r2_client.presign_user_upload(key, expires_in)
+    db.add(UserUpload(owner_account_id=user.id, bucket=r2_client.bucket_name, object_key=key,
+                      private_storage=False, delete_after=int(time()) + expires_in + DIRECT_UPLOAD_GRACE_SECONDS))
+    response.headers['Cache-Control'] = 'private, no-store'
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor, user.is_real)
+    return {"code": 200, "data": result}
+
 
 @router.post("/user/googleAttribution")
 async def set_user_attribution(
@@ -238,71 +251,36 @@ async def set_password(data: SetPasswordRequest, authorization: str | None = Hea
     user.password = get_hash(data.password)
     return {"code": 200, "data": {"message": "Password set successfully"}}
 
-async def _delete_user_related_records(db: AsyncSession, user: User, host: User | None = None):
-    """Delete records related to the user, including Android restore credentials."""
-    user_id = user.user_id
-    actor_ids = [user_id, host.user_id] if host else [user_id]
-    await revoke_restore_key(db, user.id)
-    application_filter = (HostApplication.account_id == user.id, HostApplication.user_id == user_id)
-    if (await host_status(db, host or user)) in HOST_INCOME_STATES:
-        if any([await has_unfinished_call(db, actor_id) for actor_id in actor_ids]):
-            raise HTTPException(409, 'End the current call before deleting your account')
-        await lock_host_close(db)
-        membership = await active_membership(db, host or user)
-        if membership:
-            membership.ended_at, membership.ended_by = utcnow(), 'account_deleted'
-    await db.execute(delete(HostApplication).where(*application_filter,
-                                                 ~HostApplication.status.in_((*HOST_INCOME_STATES, 'closed'))))
-    await db.execute(update(HostApplication).where(*application_filter).values(
-        status=case((HostApplication.status.in_(('active', 'paused')), 'exiting'), else_=HostApplication.status),
-        exit_requested_at=case((HostApplication.status.in_(('active', 'paused')), utcnow()),
-                               else_=HostApplication.exit_requested_at),
-        contact_email=None,
-    ))
-    await db.execute(delete(ChatMessage).where(
-        (ChatMessage.sender_id.in_(actor_ids)) | (ChatMessage.receiver_id.in_(actor_ids))
-    ))
-    await db.execute(delete(Call).where(
-        (Call.user_id.in_(actor_ids)) | (Call.anchor_id.in_(actor_ids))
-    ))
-    await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))
-    await db.execute(delete(UserReport).where(
-        (UserReport.user_id.in_(actor_ids)) | (UserReport.report_user_id.in_(actor_ids))
-    ))
+async def _finish_account_deletion(db, user, host, background_tasks, login_method):
+    for user_id, session_id in await remove_account(db, user, host):
+        background_tasks.add_task(ws_manager.revoke_session, user_id, session_id)
+    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method=login_method)
+    return {"code": 200, "data": {"message": "Account deleted successfully"}}
 
 
 @router.post("/user/deleteAccount")
-async def delete_account(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
+async def delete_account(background_tasks: BackgroundTasks, authorization: str | None = Header(None),
+                         db: AsyncSession = Depends(get_db, scope="function")):
     """Delete the current user's account."""
     user, host, _, _ = await lock_identity_session(db, authorization)
-    await _delete_user_related_records(db, user, host)
-    clear_identity_sessions(user, host)
-    if host:
-        await db.delete(host)
-    await db.delete(user)
-    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="session")
-    return {"code": 200, "data": {"message": "Account deleted successfully"}}
+    return await _finish_account_deletion(db, user, host, background_tasks, 'session')
+
 
 @router.post("/user/deleteAccountWithAccountPassword")
-async def delete_account_with_account_password(data: DeleteAccountWithAccountPasswordRequest, db: AsyncSession = Depends(get_db, scope="function")):
+async def delete_account_with_account_password(data: DeleteAccountWithAccountPasswordRequest,
+                                               background_tasks: BackgroundTasks,
+                                               db: AsyncSession = Depends(get_db, scope="function")):
     """Delete account with user_id and password."""
     await begin_auth_write(db)
     result = await db.execute(select(User).where(User.user_id == data.username).with_for_update())
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
     if not user.password or not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
-    
     user, host, _ = await lock_login_pair(db, user)
-    await _delete_user_related_records(db, user, host)
-    clear_identity_sessions(user, host)
-    if host:
-        await db.delete(host)
-    await db.delete(user)
-    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="password")
-    return {"code": 200, "data": {"message": "Account deleted successfully"}}
+    return await _finish_account_deletion(db, user, host, background_tasks, 'password')
+
 
 @router.post("/user/updateFirebaseToken")
 async def update_firebase_token(data: UpdateFirebaseTokenRequest, background_tasks: BackgroundTasks,

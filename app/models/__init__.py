@@ -9,6 +9,7 @@ from .black_white import BlackWhiteUser, BlackWhiteIp, BlackWhiteDevice
 from .user_follows import UserFollow
 from .user_likes import UserLike
 from .media import Media
+from .user_upload import UserUpload
 from .app_review import AppReview
 from .gift import Gift, GiftCharge, GiftRecord, GiftRefund
 from .task import Task, TaskRecord
@@ -28,4 +29,4 @@ from .host_settlement import HostAgreement, HostAgreementAcceptance, HostApplica
 
 from .host_guild import GuildSettlementStatement, HostEarningAllocation, HostGuild, HostGuildMembership, HostPersonalReactivation
 
-__all__ = ["AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]
+__all__ = ["AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]

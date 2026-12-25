@@ -220,7 +220,6 @@ def test_chat_to_real_anchor_delivers_original_message_without_ai_reply(billing_
             assert (content["gift_id"], content["count"]) == (message["gift_id"], message["gift_count"])
         else:
             assert content == message["content"]
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         assert ws.receive_json() == {
             "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 10},
         }
@@ -239,7 +238,6 @@ def test_chat_text_is_redacted_in_response_storage_delivery_and_history(billing_
         })
         assert response.status_code == 200
         assert response.json()["data"]["content"] == expected
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         event = ws.receive_json()
         assert event["event"] == "ws_event_send_chat_message"
         assert event["data"]["content"] == expected
@@ -328,7 +326,7 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     sent = response.json()
     assert sent["code"] == 200
     assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 0)]
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30)]
     api.query("UPDATE app_gifts SET gift_name='New name', gift_price=99 WHERE id=1")
     assert api.query("""SELECT r.sender_id, r.receiver_id, c.gift_name, c.quantity, c.unit_diamonds,
             t.user_id, t.amount, t.asset_type, t.transaction_type
@@ -351,7 +349,7 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     with api.connect(30) as ws:
         ws.send_json({"action": "ping"})
         assert ws.receive_json()["event"] == "error"  # Delivered messages are not replayed again.
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30)]
     api.gift_reply.assert_not_awaited()
 
 
@@ -414,7 +412,6 @@ def test_paid_gift_to_online_real_anchor_only_delivers_after_success(billing_api
         gift = {"user_id": 30, "gift_id": 1}
         assert api.client.post("/api/user/sendGift", json=gift | {"num": 2}).json()["code"] == 2001
         assert api.client.post("/api/user/sendGift", json=gift).json()["code"] == 200
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         push = ws.receive_json()
         assert push["event"] == "ws_event_send_chat_message"
         assert push["data"]["type"] == "gift"
@@ -491,7 +488,7 @@ def test_real_anchor_solicitation_is_live_only(billing_api, monkeypatch, anchor_
 def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(billing_api):
     api = billing_api
     session_id = "a0a00000000000000000000000000001"
-    api.query("UPDATE app_users SET is_review = 1 WHERE user_id = 30")
+    api.query("UPDATE app_users SET is_review = 1, balance = 30 WHERE user_id = 30")
     api.query("UPDATE app_users SET balance = 50, chat_card_num = 0 WHERE user_id = 10")
     api.query(f"""INSERT INTO realtime_call_billing
         (session_id, caller_id, callee_id, is_match, price, paid_until, opened, finished, room_closed)
@@ -518,8 +515,6 @@ def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(bill
             })
             assert response.json()["code"] == 200
             assert source.receive_json()["event"] == "ws_event_user_assets_changed"
-            if receiver_id == 30:
-                assert socket.receive_json()["event"] == "ws_event_user_assets_changed"
             push = socket.receive_json()
             assert push["event"] == "ws_event_send_chat_message"
             assert push["data"]["type"] == "gift"
@@ -527,7 +522,7 @@ def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(bill
             assert push["data"]["content"]["count"] == 2
 
     assert api.query("SELECT COUNT(*) FROM chat_messages WHERE is_delivered = 1") == [(4,)]
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30), (30, -30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, -30)]
     api.chat_reply.assert_not_awaited()
     api.gift_reply.assert_not_awaited()
 
@@ -611,6 +606,43 @@ def test_completed_gift_updates_task_progress(billing_api):
 
     assert response.json()["code"] == 200
     assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
+
+
+@pytest.mark.parametrize('chat_cards', [0, 1])
+@pytest.mark.parametrize('managed', [False, True])
+def test_chat_to_real_host_charges_sender_without_creating_host_income(billing_api, chat_cards, managed):
+    api = billing_api
+    api.query('UPDATE app_users SET chat_card_num = ? WHERE user_id = 10', (chat_cards,))
+    api.query('UPDATE app_users SET balance = 9 WHERE user_id = 30')
+    if managed:
+        api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+            SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id = 30""")
+        api.query('INSERT INTO host_settlement_config (id, diamonds_per_usd) VALUES (1, 1000)')
+
+    response = api.client.post('/api/chat/send', json={'receiver_id': 30, 'content': 'hello'})
+
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id = 10') == [
+        (20 if chat_cards else 10, 0),
+    ]
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 30') == [(9,)]
+    assert api.query('SELECT user_id, amount FROM app_transactions') == [(10, -1 if chat_cards else -10)]
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM chat_messages') == [(1,)]
+
+
+def test_gift_to_real_host_without_settlement_only_charges_sender(billing_api):
+    api = billing_api
+    api.query('UPDATE app_users SET balance = 9 WHERE user_id = 30')
+
+    response = api.client.post('/api/user/sendGift', json={'user_id': 30, 'gift_id': 1, 'num': 1})
+
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 10') == [(5,)]
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 30') == [(9,)]
+    assert api.query('SELECT user_id, amount FROM app_transactions') == [(10, -15)]
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM app_gift_records') == [(1,)]
 
 
 def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):

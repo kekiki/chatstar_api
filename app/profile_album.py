@@ -1,6 +1,7 @@
 """Profile album selection, authorization and storage shared by user routes."""
 
 import logging
+import re
 from functools import lru_cache
 from uuid import uuid4
 
@@ -11,10 +12,12 @@ from sqlalchemy import case, or_, select
 from starlette.concurrency import run_in_threadpool
 
 from app import config
-from app.media_playback import r2_public_url
-from app.models import Media, User
+from app.media_playback import managed_object_key, r2_public_url
+from app.models import Media, User, UserUpload
 from app.private_playback import sign_private_playback_url, validate_private_playback_settings
 from app.r2_client import get_r2_client
+from app.security.android_restore import begin_auth_write
+from app.user_uploads import remember_legacy_upload
 
 logger = logging.getLogger(__name__)
 PHOTO_LIMIT = 10 * 1024 * 1024
@@ -88,12 +91,34 @@ def _album_writer():
     )
 
 
-async def store_album_upload(file, *, user_id: int, is_video: bool, is_vip: bool):
+async def lock_album_owner(db, *, account_id, user_id, session_id):
+    await begin_auth_write(db)
+    owner = await db.scalar(select(User.id).where(
+        User.id == account_id, User.user_id == user_id, User.login_session_id == session_id,
+    ).with_for_update())
+    if owner is None:
+        raise HTTPException(401, 'Login session is no longer active')
+
+
+async def remember_existing_album_item(db, account_id, media):
+    """Backfill only the server-generated album layout, not arbitrary legacy URLs."""
+    if media.private_storage:
+        bucket, key = config.PRIVATE_PLAYBACK_R2_BUCKET, media.object_key
+    else:
+        bucket, key = config.R2_BUCKET_NAME, managed_object_key(media.url)
+    pattern = rf'profile-album/{media.user_id}/[a-f0-9]{{8}}-[a-f0-9]{{4}}-4[a-f0-9]{{3}}-[89ab][a-f0-9]{{3}}-[a-f0-9]{{12}}\.(jpg|mp4|mov)'
+    if bucket and key and re.fullmatch(pattern, key):
+        await remember_legacy_upload(db, owner_id=account_id, bucket=bucket, key=key,
+                                     private_storage=bool(media.private_storage))
+
+
+async def store_album_upload(db, file, *, user: User, is_video: bool, is_vip: bool):
     limit = VIDEO_LIMIT if is_video else PHOTO_LIMIT
     if not file.size or file.size > limit:
         raise HTTPException(status_code=413, detail='Profile album file is too large or empty')
     suffix, content_type = album_file_type(await file.read(32), is_video)
     await file.seek(0)
+    account_id, user_id, session_id = user.id, user.user_id, user.login_session_id
     key = f'profile-album/{user_id}/{uuid4()}.{suffix}'
     try:
         if is_vip:
@@ -101,6 +126,17 @@ async def store_album_upload(file, *, user_id: int, is_video: bool, is_vip: bool
         else:
             public = get_r2_client()
             client, bucket = public.r2_client, public.bucket_name
+    except Exception as error:
+        logger.warning('Profile album storage unavailable (%s)', type(error).__name__)
+        raise HTTPException(status_code=503, detail='Profile album storage is unavailable') from None
+
+    await lock_album_owner(db, account_id=account_id, user_id=user_id, session_id=session_id)
+    db.add(UserUpload(owner_account_id=account_id, bucket=bucket, object_key=key, private_storage=is_vip))
+    # Commit ownership first so a crash or a failed media-row insert cannot lose the storage pointer.
+    await db.commit()
+    # A deletion between the two transactions owns the cleanup job and prevents this PUT.
+    await lock_album_owner(db, account_id=account_id, user_id=user_id, session_id=session_id)
+    try:
         await run_in_threadpool(client.upload_fileobj, file.file, bucket, key,
                                ExtraArgs={'ContentType': content_type})
     except Exception as error:

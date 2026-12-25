@@ -33,32 +33,20 @@ class R2Client:
         content_type, _ = mimetypes.guess_type(file_path, strict=False)
         return content_type
     
-    async def get_r2_upload_url(self, suffix: str):
+    def presign_user_upload(self, object_key: str, expires_in: int):
         try:
-            file_name = self.generate_filename(suffix)
-            object_key = f'users/{self.generate_filename(file_name.split(".")[-1])}'
-            # content_type = self.get_content_type(file_name)
-
-            # 生成PUT预签名URL
-            upload_url = self.r2_client.generate_presigned_url(
-                ClientMethod="put_object",
-                Params={
-                    "Bucket": self.bucket_name,
-                    "Key": object_key,
-                    # ⚠️ 重要：这里不要写ContentType！
-                    # 如果在这里写content_type，前端PUT请求必须严格带上一模一样的Content‑Type，否则签名不匹配
-                },
-                ExpiresIn=3600,
-            )
-            public_url = r2_public_url(object_key)
-
             return {
-                "upload_url": upload_url,
-                "public_url": public_url
+                "upload_url": self.r2_client.generate_presigned_url(
+                    ClientMethod="put_object",
+                    # The client may send a Content-Type; don't constrain it in the signature.
+                    Params={"Bucket": self.bucket_name, "Key": object_key},
+                    ExpiresIn=expires_in,
+                ),
+                "public_url": r2_public_url(object_key),
             }
-        except Exception as e:
+        except Exception:
             log_event(logger, logging.ERROR, "storage.r2.failed", operation="presign_upload", exc_info=True)
-            raise HTTPException(status_code=500, detail=f"生成预签名失败:{str(e)}")
+            raise HTTPException(status_code=503, detail="Upload storage is unavailable") from None
 
     async def put_file_to_r2(self, upload_url, file_bytes, content_type):
         client = await get_http_client()

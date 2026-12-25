@@ -85,12 +85,21 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     status = await host_status(db, anchor)
     if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
-    share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
-    config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
-                               .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
-    if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
-        raise RuntimeError('An active host has no settlement conversion rate')
-    rate, share_bps, net_revenue_bps = config
+    if kind == 'task':
+        # Platform-funded rewards go directly to the host, independently of
+        # call/gift, net revenue and guild sharing. Snapshot the settlement rate.
+        rate = await db.scalar(select(HostSettlementConfig.diamonds_per_usd)
+                               .where(HostSettlementConfig.id == 1).with_for_update(read=True))
+        if not rate or rate <= 0:
+            return
+        share_bps = net_revenue_bps = 10_000
+    else:
+        share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
+        config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
+                                   .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
+        if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
+            raise RuntimeError('An active host has no settlement conversion rate')
+        rate, share_bps, net_revenue_bps = config
     membership = await active_membership(db, anchor) if kind == 'gift' else None
     earning = HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
                           guild_membership_id=membership.id if membership else guild_membership_id,
@@ -102,6 +111,7 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     if membership and recognized:
         await db.flush([earning])
         allocate(db, earning, membership, earning.recognized_at)
+    return earning
 
 
 async def adjust_call_earnings(db, session_id, first_seconds, duration_seconds):

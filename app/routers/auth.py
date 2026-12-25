@@ -6,23 +6,21 @@ import asyncio
 import hashlib
 import logging
 import random
-from typing import Literal
 from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from faker import Faker
-from pydantic import BaseModel, ConfigDict
 
 from app.activity import schedule_user_activity
 from app.client_app_version import record_client_app_version
 from app.database import get_db
 from app.host_identity import hosting_binding, identity_flags
-from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call
+from app.host_settlement import HOST_INCOME_STATES
 from app.logging_config import log_event
 from app.media_playback import r2_public_url
 from app.ip_location import IPLocationResult, ip_location
@@ -224,6 +222,7 @@ async def _create_user(request: Request, db: AsyncSession, source: LoginSource, 
         language_code=language_code,
         is_review=is_review,
         is_real=True,
+        is_anchor=False,
     )
     db.add(user)
     await grant_welcome_reward(db, user)
@@ -309,7 +308,7 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
     user_dict["do_not_disturb_until"] = (target.do_not_disturb_until or 0
                                          if registered else target.do_not_disturb_until)
     user_dict.update(await _get_user_counts(db, user_id))
-    user_dict.update({'alternate_identity': None, 'has_host_income': False}
+    user_dict.update({'has_legacy_linked_profile': False, 'has_host_income': False}
                      if registered else await identity_flags(db, target))
     if registered:
         enroll_acquisition(db, request, target, method)
@@ -421,39 +420,10 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
     return await _login_response(request, db, source, user, background_tasks, "password")
 
 
-class SwitchIdentity(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    identity: Literal['user', 'host']
-
-
-@router.post('/auth/switchIdentity')
-async def switch_identity(data: SwitchIdentity, response: Response, background_tasks: BackgroundTasks,
-                          authorization: str | None = Header(None),
-                          db: AsyncSession = Depends(get_db, scope='function')):
-    owner, host, binding, actor = await lock_identity_session(db, authorization)
-    if not binding or not host or binding.status not in HOST_INCOME_STATES:
-        raise HTTPException(409, 'No linked hosting identity')
-    target = host if data.identity == 'host' else owner
-    if target.id == actor.id:
-        raise HTTPException(409, 'This identity is already active')
-    if data.identity == 'host' and (owner.is_anchor or owner.is_review or host.is_review):
-        raise HTTPException(403, 'Hosting identity unavailable')
-    # Neither identity may be used to evade account blocking on the other.
-    await _check_login_user(db, owner.user_id)
-    if target is host:
-        await _check_login_user(db, host.user_id)
-    if (await has_unfinished_call(db, actor.user_id) or await has_unfinished_call(db, target.user_id)):
-        raise HTTPException(409, 'End the current call before switching identities')
-    revoked = clear_identity_sessions(owner, host)
-    target.login_session_id = uuid4().hex
-    token = create_token({'sub': str(target.user_id), 'sid': target.login_session_id})
-    profile = target.to_dict() | await identity_flags(db, target)
-    profile['do_not_disturb_until'] = target.do_not_disturb_until
-    response.headers['Cache-Control'] = 'no-store'
-    await db.commit()
-    for uid, sid in revoked:
-        background_tasks.add_task(ws_manager.revoke_session, uid, sid)
-    return {'code': 200, 'data': {'accessToken': token, 'user': profile}}
+@router.post('/auth/switchIdentity', include_in_schema=False)
+async def switch_identity():
+    # Older clients may still show a cached switch button. Never rotate their session.
+    raise HTTPException(410, 'Account identity switching has been retired')
 
 
 @router.post("/auth/logout")

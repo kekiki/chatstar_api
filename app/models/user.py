@@ -51,6 +51,8 @@ class User(Base):
     like_count = Column(Integer, default=0)
     call_price = Column(Integer, default=3600)
     is_real = Column(Boolean, nullable=False, default=False, server_default=false())
+    host_task_timezone = Column(String(64))
+    host_task_timezone_set_at_ms = Column(BigInteger)
     do_not_disturb_until = Column(Integer, nullable=False, default=0, server_default="0")
     tags = Column(String)
     info = Column(String)
