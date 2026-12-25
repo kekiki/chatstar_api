@@ -63,6 +63,10 @@ class MeterUpdate:
             return max(0, int(price or 0))
 
         income = sum(segment_income(period) for period in range(1, self.applied_period + 1))
+        if is_match and self.period > 1:
+            # A completed match-card segment covers only its initial match window.
+            first = segment_income(1)
+            income += prorated_income(first, self.free_seconds) - first
         if self.applied_period == self.period:
             segment_seconds = self.free_seconds if self.period == 1 and self.free_seconds else 60
             remaining = max(0.0, (self.paid_until - now()).total_seconds())
@@ -119,7 +123,7 @@ class RealtimeMeter:
         payer = row.payer_id if row.payer_id is not None else row.caller_id
         return payer, row.callee_id if payer == row.caller_id else row.caller_id
 
-    async def open(self, session_id: str) -> MeterUpdate | None:
+    async def open(self, session_id: str, *, card_income_supported: bool | None = None) -> MeterUpdate | None:
         """Charge and credit the first segment together after both clients confirm reception."""
         wallets = []
         async with self.factory(expire_on_commit=False) as db, db.begin():
@@ -137,7 +141,10 @@ class RealtimeMeter:
             if debit is None:
                 return None
             started = now()
-            card_income_supported = bool(row.card_income_supported)
+            # For a host answering a call, the capability is learned after
+            # reservation. Snapshot it atomically with the first debit.
+            if card_income_supported is not None:
+                row.card_income_supported = card_income_supported
             call = Call(user_id=payer_id, anchor_id=anchor_id, url='',
                         call_type=CALL_TYPE_RTC_MATCH if row.is_match else CALL_TYPE_RTC,
                         created_time=started, updated_time=started, is_paid=not row.is_match and not debit.used_card)
@@ -166,7 +173,7 @@ class RealtimeMeter:
             # card/match-card segments do not create host USD income.
             row.card_income_enabled = bool(
                 row.host_usd_managed and settlement_card_income and
-                card_income_supported
+                row.card_income_supported
             )
             income = (anchor_income(debit, row.price, is_match=row.is_match, first=True)
                       if row.credits_host_wallet else 0)

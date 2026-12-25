@@ -402,7 +402,7 @@ def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeyp
             await allow_verify.wait()
             return {'1': participant('1'), '2': participant('2')}
 
-        async def debit(_call_id):
+        async def debit(_call_id, *, card_income_supported):
             debiting.set()
             await allow_debit.wait()
             return MeterUpdate(now() + timedelta(seconds=60), True, 60, True)
@@ -469,7 +469,7 @@ def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeyp
                 assert payer['media_open'] and peer['media_open']
                 assert payer['payment']['billing_period'] == 1 and 'payment' not in peer
                 assert all('token' not in data and 'media_receipt' not in data for data in (payer, peer))
-                store.meter.open.assert_awaited_once_with(call.id)
+                store.meter.open.assert_awaited_once_with(call.id, card_income_supported=False)
                 assert not call.payment_ack.is_set()
                 assert (await update(caller, 'paymentApplied', billing_period=1))['payment_applied']
             finally:

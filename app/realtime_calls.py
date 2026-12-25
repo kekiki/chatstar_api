@@ -334,7 +334,7 @@ class RealtimeCalls:
                     if (call.is_match and call.caller == call.payer
                             and call.payment.period == 1 and call.payment.free_seconds > 0
                             and (not call.payment.used_card or not call.payment.card_income_enabled)):
-                        # Match admission (card or diamonds) does not pay the host.
+                        # Diamond match admission and legacy card usage do not pay the host.
                         data['host_free_match_seconds'] = call.payment.free_seconds
                     elif call.payment.host_free_call_card:
                         data['host_free_call_card'] = True
@@ -784,7 +784,7 @@ class RealtimeCalls:
                                        for user, participant in zip(users, confirmed))
             # Both authenticated clients must receive media before the first debit.
             advance('first_debit')
-            payment = await self.meter.open(call.id)
+            payment = await self.meter.open(call.id, card_income_supported=call.card_income_supported)
             if call.state != 'accepted':
                 return
             if payment is None:

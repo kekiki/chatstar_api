@@ -58,6 +58,19 @@ def test_realtime_host_current_income_is_cumulative_and_ten_second_rounded(envir
     assert pending.host_current_income(3600, False) == 0
 
 
+@pytest.mark.parametrize('applied_period,elapsed,expected', [(1, 0, 1200), (2, 10, 1800)])
+def test_realtime_income_keeps_only_twenty_seconds_of_match_card_after_renewal(
+    environment, monkeypatch, applied_period, elapsed, expected,
+):
+    from app import realtime_billing as billing
+
+    renewed_at = datetime(2026, 11, 25, 12)
+    monkeypatch.setattr(billing, 'now', lambda: renewed_at + timedelta(seconds=elapsed))
+    payment = billing.MeterUpdate(renewed_at + timedelta(seconds=60), True, 20, True,
+                                  period=2, card_income_enabled=True, applied_period=applied_period)
+    assert payment.host_current_income(3600, True) == expected
+
+
 def test_partial_realtime_host_income_does_not_change_user_debit(environment, tmp_path, monkeypatch):
     from app.database import Base
     from app.models import Transaction, User
@@ -228,6 +241,82 @@ def test_first_segment_notices_use_committed_billing_and_are_host_only(
             call.payment = await meter.debit(call.id)
             assert call.payment.period == 2
             assert notice_keys.isdisjoint(calls.snapshot(call, 2, 'host'))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('match,with_card,supported,switch_on,earns', [
+    (True, True, True, True, True),
+    (True, True, False, True, False),
+    (True, True, True, False, False),
+    (True, False, True, True, False),
+    (False, True, True, True, True),
+    (False, True, False, True, False),
+])
+def test_user_initiated_card_income_uses_the_answering_host_capability(
+    environment, monkeypatch, match, with_card, supported, switch_on, earns,
+):
+    from app import realtime_billing as billing, realtime_calls as service
+    from app.database import Base
+    from app.models import HostApplication, HostEarning, HostSettlementConfig, RealtimeBilling, User
+
+    clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+    monkeypatch.setattr(service, 'now', lambda: clock.now)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        factory = async_sessionmaker(engine)
+        calls = service.RealtimeCalls(AsyncMock(return_value=1), billing.RealtimeMeter(factory))
+        pair = {str(user): {'sid': f'participant-{user}', 'identity': str(user),
+                           'permission': {'canSubscribe': True}, 'tracks': [
+            {'source': 'CAMERA', 'sid': f'video-{user}'},
+            {'source': 'MICROPHONE', 'sid': f'audio-{user}'},
+        ]} for user in (1, 2)}
+        config = SimpleNamespace(permission_first=False, subscribe_on_accept=True,
+                                 participants=AsyncMock(return_value=pair), delete_room=AsyncMock())
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(id=1, user_id=1, balance=5000, call_card_num=int(with_card and not match),
+                                 match_card_num=int(with_card and match)),
+                            User(id=2, user_id=2, is_anchor=True, is_real=True),
+                            HostApplication(account_id=2, user_id=2, status='active', country='US',
+                                            languages='English', updated_at=clock.now),
+                            HostSettlementConfig(id=1, diamonds_per_usd=1200, card_income_enabled=switch_on)])
+            invitation = await calls.create(1, 2, '', '', 'payer', config, payer_id=1, price=3600,
+                                            is_match=match, caller_media_receipt=True)
+            call = calls.calls[invitation['call_id']]
+            try:
+                calls.accept(call, 2, 'host', config, callee_media_receipt=True, card_income_supported=supported)
+                for user, device, peer in ((1, 'payer', 2), (2, 'host', 1)):
+                    assert calls.confirm_media(call, user, device, service.MediaReceipt(
+                        f'participant-{user}', f'participant-{peer}', f'video-{peer}', f'audio-{peer}'))
+                async with asyncio.timeout(2):
+                    await call.media_setup_resolved.wait()
+                payer = calls.snapshot(call, 1, 'payer')['payment']
+                assert (payer['used_card'], payer['free_seconds']) == (with_card, 20 if match else 60)
+                host = calls.snapshot(call, 2, 'host')
+                notice = 'host_free_match_seconds' if match else 'host_free_call_card'
+                assert (notice in host) == (not earns)
+                assert await calls.acknowledge_payment(call, 1, 'payer', 1)
+                clock.now += timedelta(seconds=10)
+                assert calls.snapshot(call, 2, 'host')['host_current_income'] == (600 if earns else 0)
+            finally:
+                calls.end(call, 1, 'payer', config)
+                await asyncio.gather(*tuple(calls.tasks), return_exceptions=True)
+
+            async with factory() as db:
+                row = await db.get(RealtimeBilling, call.id)
+                assert row.card_income_supported is supported
+                payer = await db.get(User, 1)
+                assert payer.balance == (5000 if with_card else 4600)
+                assert payer.call_card_num == payer.match_card_num == 0
+                earning = await db.scalar(select(HostEarning))
+                assert (earning.diamonds if earning else None) == (600 if earns else None)
         finally:
             await engine.dispose()
 
