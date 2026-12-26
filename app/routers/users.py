@@ -25,7 +25,7 @@ from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
 from app.host_identity import host_party, identity_flags, paired_user_filter
-from app.host_settlement import host_status_not_in, not_managed_host
+from app.host_settlement import HOST_EXIT_STATES, host_status_not_in, not_managed_host
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
@@ -315,8 +315,8 @@ async def get_users(
 ):
     conds = [User.is_anchor == False] if user.is_anchor else [User.is_anchor == True]
     conds.append(~paired_user_filter(user.user_id, User.user_id))
-    if not user.is_anchor:
-        conds.append(host_status_not_in(User, ('exiting', 'exited', 'closed')))
+    # Final settlement may clear is_anchor; don't rediscover the account as a regular user.
+    conds.append(host_status_not_in(User, HOST_EXIT_STATES))
     if user.is_review:
         conds.append(User.is_review == True)
     if country:

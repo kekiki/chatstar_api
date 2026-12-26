@@ -50,6 +50,7 @@ def test_public_presence_uses_app_statuses_and_omits_missing_users(presence_api,
             User(user_id=5, is_anchor=False, firebase_token='device-token', login_session_id='session'),
         ],
         [3],  # AI anchor with a live preview
+        [],  # No accounts ending their hosting cooperation
     ]
     response = client.post(PATH, json={'user_ids': [1, 2, 3, 4, 5, 6, 1]})
     assert response.status_code == 200

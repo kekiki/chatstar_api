@@ -41,6 +41,11 @@ def call_price(value) -> int:
     return int(value)
 
 
+def live_call_price(base_price: int) -> int:
+    """Live replay quote and charge: 1.2 times the base price, in whole diamonds."""
+    return call_price(base_price) * 6 // 5
+
+
 async def call_wallets(db, payer_id, anchor_id):
     # Different calls can share wallets. Always acquire locks in the same order.
     if payer_id == anchor_id:

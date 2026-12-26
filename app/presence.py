@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import android_push
 from app.call_fees import SIMULATED_CALL_TYPES
 from app.chat_delivery import is_ai_anchor
+from app.host_settlement import HOST_EXIT_STATES, host_status_in
 from app.models import Call, Media, SimulatedBilling, User
 from app.online_status import BUSY, OFFLINE, ONLINE, PUSH_REACHABLE, get_online_status
 from app.ws_manager import ws_manager
@@ -61,4 +62,13 @@ async def get_user_online_statuses(
             rtc = sessions.active.get(uid)
             busy = uid in in_playback or (rtc is not None and rtc.state == 'accepted')
             statuses[uid] = BUSY if busy or (user.do_not_disturb_until or 0) > now_ts else ONLINE
+
+    # Ending hosting changes published presence, not the account's socket session.
+    non_offline_ids = {uid for uid, status in statuses.items() if status != OFFLINE}
+    if non_offline_ids:
+        exited_ids = await db.scalars(select(User.user_id).where(
+            User.user_id.in_(non_offline_ids), host_status_in(User, HOST_EXIT_STATES),
+        ))
+        for uid in exited_ids:
+            statuses[uid] = OFFLINE
     return statuses

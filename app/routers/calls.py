@@ -10,7 +10,7 @@ from app.call_fees import (
     CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH,
     MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
-    initial_debit, prorated_income, refund_call_debit,
+    initial_debit, live_call_price, prorated_income, refund_call_debit,
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
@@ -351,10 +351,9 @@ async def createCall(
         if call:
             if call.legacy_call_price is None:
                 call.legacy_call_price = anchor.call_price
-            #直播价格暂时用通话价格的1.2倍
             return {
                 "code": 200,
-                "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 1.2}, 
+                "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price)},
             }
 
         free_seconds = 30
@@ -382,10 +381,9 @@ async def createCall(
         await db.flush()
         log_event(logger, logging.INFO, "call.created", user_id=user.user_id, call_id=call.id, call_type=call.call_type)
 
-        #直播价格暂时用通话价格的1.2倍
         return {
             "code": 200,
-            "data": _playback_data(call, response) | {'call_price': call.legacy_call_price * 1.2, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price), 'free_seconds': free_seconds},
         }
     
     else:
@@ -500,7 +498,7 @@ async def renewCall(
         if (call.updated_time - call.created_time).total_seconds() < 30:
             if call.legacy_call_price is None:
                 call.legacy_call_price = anchor.call_price
-            live_price = int(call.legacy_call_price * 3)
+            live_price = live_call_price(call.legacy_call_price)
             if (user.balance or 0) >= live_price:
                 user.balance = (user.balance or 0) - live_price
                 await add_transaction(user, -live_price, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_LIVE, db=db)

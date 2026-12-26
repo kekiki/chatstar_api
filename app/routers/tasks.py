@@ -3,7 +3,7 @@ Task routes: task list with progress, signin, progress report, reward claim.
 """
 import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -171,8 +171,14 @@ def _online_progress(task, record, minutes):
 
 
 @router.get("/user/tasks")
-async def get_tasks(user: User = Depends(current_user), db: AsyncSession = Depends(get_db, scope="function")):
+async def get_tasks(
+    response: Response,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db, scope="function"),
+    online_task_support: str | None = Header(None, alias="X-ChatStar-Online-Task"),
+):
     """Get all tasks with the current user's progress, grouped by category."""
+    response.headers["Cache-Control"] = "private, no-store"
     if pending_host_task_zone(user) is not None:
         session_id = user.login_session_id
         user = await locked_wallet(db, user.user_id)
@@ -182,11 +188,12 @@ async def get_tasks(user: User = Depends(current_user), db: AsyncSession = Depen
     today = datetime.date.today()
     daily_day, online_day = _daily_task_dates(user)
 
-    result = await db.execute(
-        select(Task).where(Task.status == 1, Task.audience == task_audience(user))
-        .order_by(Task.category, Task.sort, Task.id)
-    )
-    tasks = result.scalars().all()
+    query = select(Task).where(Task.status == 1, Task.audience == task_audience(user))
+    if online_task_support != "1":
+        # Legacy clients render unknown task types without a title or action.
+        # Keep tasks with a null type (e.g. legacy sign-in configurations).
+        query = query.where(Task.type.is_distinct_from(TYPE_ONLINE_DURATION))
+    tasks = (await db.scalars(query.order_by(Task.category, Task.sort, Task.id))).all()
     minutes = 0
     if online_day is not None and any(t.type == TYPE_ONLINE_DURATION for t in tasks):
         minutes = await online_minutes(db, user, online_day)

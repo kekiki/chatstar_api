@@ -17,7 +17,8 @@ TZ = ZoneInfo('Asia/Shanghai')
 MICROS_PER_CENT = 10_000
 MIN_PAYOUT_CENTS = 1_000
 HOST_INCOME_STATES = ('active', 'paused', 'exiting', 'exited')
-HOST_BLOCKED_STATES = ('paused', 'exiting', 'exited', 'closed')
+HOST_EXIT_STATES = ('exiting', 'exited', 'closed')
+HOST_BLOCKED_STATES = ('paused', *HOST_EXIT_STATES)
 logger = logging.getLogger(__name__)
 
 
@@ -49,11 +50,15 @@ async def host_status(db: AsyncSession, user: User) -> str | None:
     return await db.scalar(select(HostApplication.status).where(host_party(user)))
 
 
-def host_status_not_in(user, states):
-    return ~select(HostApplication.account_id).where(
+def host_status_in(user, states):
+    return select(HostApplication.account_id).where(
         host_party(user),
         HostApplication.status.in_(states)
     ).correlate(user).exists()
+
+
+def host_status_not_in(user, states):
+    return ~host_status_in(user, states)
 
 
 def not_paused(user):

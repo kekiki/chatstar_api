@@ -325,7 +325,7 @@ def test_old_create_and_live_keep_their_existing_contract(playback_api):
     assert api.post("prepare", call_type=3, peer_id=43).status_code == 400
     live = api.post("create", call_type=3, peer_id=43).json()["data"]
     assert live["free_seconds"] == 30
-    assert live["call_price"] == 1800
+    assert live["call_price"] == 720
     assert "billing_pending" not in live
 
 
@@ -333,14 +333,32 @@ def test_legacy_live_ticket_uses_the_existing_quote_after_a_price_edit(playback_
     api = playback_api
     api.query('UPDATE app_users SET balance=3000 WHERE user_id=42')
     live = api.post('create', call_type=3, peer_id=43).json()['data']
-    assert live['call_price'] == 1800
+    assert live['call_price'] == 720
     api.query('UPDATE app_users SET call_price=900 WHERE user_id=43')
     reused = api.post('create', call_type=3, peer_id=43).json()['data']
-    assert (reused['call_id'], reused['call_price']) == (live['call_id'], 1800)
+    assert (reused['call_id'], reused['call_price']) == (live['call_id'], 720)
     assert api.post('renew', call_id=live['call_id']).json()['code'] == 200
-    assert api.wallet()[0] == 1200
+    assert api.wallet()[0] == 2280
     assert api.post('end', call_id=live['call_id'], user_hangup=True).json()['code'] == 200
     assert api.query('SELECT balance FROM app_users WHERE user_id=43') == [(0,)]
+
+
+def test_legacy_live_renew_checks_and_debits_the_quoted_whole_diamonds(playback_api):
+    from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE
+
+    api = playback_api
+    api.query('UPDATE app_users SET call_price=601 WHERE user_id=43')
+    api.query('UPDATE app_users SET balance=720 WHERE user_id=42')
+    live = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert type(live['call_price']) is int and live['call_price'] == 721
+    assert api.post('renew', call_id=live['call_id']).json()['code'] == 2001
+    assert api.wallet()[0] == 720
+    assert api.ledger() == []
+
+    api.query('UPDATE app_users SET balance=721 WHERE user_id=42')
+    assert api.post('renew', call_id=live['call_id']).json()['code'] == 200
+    assert api.wallet()[0] == 0
+    assert api.ledger() == [(-721, ASSET_DIAMOND, TRANSACTION_LIVE)]
 
 
 def test_parallel_start_and_renew_debit_once(playback_api):

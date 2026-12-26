@@ -1301,6 +1301,102 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
     assert detail(44) == OFFLINE
 
 
+def test_exiting_host_disappears_from_discovery_but_remains_offline_in_social_lists(activity_api, monkeypatch):
+    from app import android_push
+    from app.models import HostApplication, User, UserFollow
+    from app.online_status import OFFLINE, ONLINE, PUSH_REACHABLE
+    from app.presence_subscriptions import presence_subscriptions
+
+    api = activity_api
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(id=44, user_id=44, is_anchor=True, is_real=True, is_reward_received=True,
+                     login_session_id='fixture', firebase_token='device'),
+                HostApplication(account_id=44, user_id=44, status='active', country='Laos', languages='English',
+                                updated_at=api.clock.now.replace(tzinfo=None)),
+                UserFollow(user_id=42, follow_user_id=44),
+                UserFollow(user_id=44, follow_user_id=42),
+            ])
+
+    api.client.portal.call(seed)
+
+    def headers(uid):
+        return {'Authorization': f'Bearer {api.token(uid)}'}
+
+    def check_social(expected):
+        for route in ('/api/user/follows', '/api/user/fans'):
+            data = api.client.get(route, headers=api.headers).json()['data']
+            assert data['total'] == 1
+            item, = data['items']
+            assert (item['user_id'], item['online_status']) == (44, expected)
+        detail = api.client.get('/api/user/getUserDetail', params={'user_id': 44}, headers=api.headers)
+        assert detail.json()['data']['online_status'] == expected
+
+    def discovery(viewer_id):
+        data = api.client.get('/api/user/getUsers', headers=headers(viewer_id)).json()['data']
+        assert data['total'] == len(data['items'])
+        return {item['user_id'] for item in data['items']}
+
+    def receive_status(socket):
+        packet = socket.receive_json()
+        assert packet['event'] == 'ws_event_presence'
+        return packet['data']['items']
+
+    check_social(PUSH_REACHABLE)
+    assert discovery(42) == {43, 44}
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as viewer:
+        with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as host:
+            host.send_json({'action': 'ping'})
+            host.receive_json()
+            viewer.send_json({'action': 'subscribe_presence', 'data': {'user_ids': [44], 'subscription_id': 1}})
+            assert receive_status(viewer) == [{'user_id': 44, 'online_status': ONLINE}]
+            check_social(ONLINE)
+
+            response = api.client.post('/api/host/exit', headers=headers(44))
+            assert response.status_code == 200, response.text
+            assert discovery(42) == {43}
+            check_social(OFFLINE)
+            api.client.portal.call(presence_subscriptions.refresh)
+            assert receive_status(viewer) == [{'user_id': 44, 'online_status': OFFLINE}]
+
+            # Finalization demotes in-place hosts without removing their existing social links.
+            api.query("UPDATE host_applications SET status='exited' WHERE account_id=44")
+            api.query('UPDATE app_users SET is_anchor=0 WHERE id=44')
+            assert discovery(43) == {42}
+            check_social(OFFLINE)
+            host.send_json({'action': 'ping'})
+            host.receive_json()  # The account can still connect normally.
+        check_social(OFFLINE)  # Push reachability cannot override the public offline state.
+
+
+def test_closed_linked_host_is_offline_without_marking_its_login_account_offline(activity_api, monkeypatch):
+    from app import presence
+    from app.models import HostApplication, User, UserFollow
+    from app.online_status import OFFLINE, ONLINE
+
+    api = activity_api
+    monkeypatch.setattr(presence.ws_manager, 'is_online', lambda uid: uid in {44, 45})
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(id=44, user_id=44),
+                User(id=45, user_id=45, is_anchor=True, is_real=True),
+                HostApplication(account_id=44, user_id=44, host_account_id=45, host_user_id=45,
+                                status='closed', country='Laos', languages='English',
+                                updated_at=api.clock.now.replace(tzinfo=None)),
+                UserFollow(user_id=42, follow_user_id=44),
+                UserFollow(user_id=42, follow_user_id=45),
+            ])
+
+    api.client.portal.call(seed)
+    data = api.client.get('/api/user/follows', headers=api.headers).json()['data']
+    assert {item['user_id']: item['online_status'] for item in data['items']} == {44: ONLINE, 45: OFFLINE}
+
+
 def test_legacy_regular_user_can_be_reached_by_push(activity_api, monkeypatch):
     from app import android_push
     from app.online_status import OFFLINE, PUSH_REACHABLE

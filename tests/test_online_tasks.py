@@ -2,8 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import null
 
 from test_user_activity import activity_api  # noqa: F401 - shared authenticated API fixture
+
+
+ONLINE_TASK_SUPPORT = {'X-ChatStar-Online-Task': '1'}
 
 
 def send_phase(socket, phase):
@@ -45,7 +49,7 @@ def test_online_milestones_are_independent_and_rewards_follow_audience(activity_
     api.client.portal.call(seed)
 
     def tasks(headers):
-        result = api.client.get('/api/user/tasks', headers=headers)
+        result = api.client.get('/api/user/tasks', headers={**headers, **ONLINE_TASK_SUPPORT})
         assert result.status_code == 200, result.text
         return [(item['id'], item['progress'], item['status']) for item in result.json()['data']['daily']]
 
@@ -160,7 +164,7 @@ def test_host_daily_tasks_auto_use_the_account_local_day(activity_api, monkeypat
     api.client.portal.call(seed)
 
     def tasks():
-        result = api.client.get('/api/user/tasks', headers=headers)
+        result = api.client.get('/api/user/tasks', headers={**headers, **ONLINE_TASK_SUPPORT})
         assert result.status_code == 200, result.text
         return [(item['id'], item['progress'], item['status']) for item in result.json()['data']['daily']]
 
@@ -328,3 +332,30 @@ def test_daily_task_actions_initialize_calendar_without_task_list(activity_api, 
     assert api.query('SELECT task_date, progress, status FROM app_task_records') == (
         [('2026-01-01', 1, 1)] if first_action == 'report' else []
     )
+
+
+@pytest.mark.parametrize(('user_id', 'audience'), [(42, 'user'), (43, 'host')])
+def test_online_tasks_are_hidden_from_clients_without_explicit_support(activity_api, user_id, audience):
+    from app.models import Task
+
+    api = activity_api
+    if audience == 'host':
+        api.query("UPDATE app_users SET is_real=1, country='VN' WHERE user_id=43")
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                Task(id=10, category=0, type=null(), num=1, audience=audience, reward_diamonds=100),
+                Task(id=20, category=1, type='rate_app', num=1, audience=audience, reward_diamonds=200),
+                Task(id=30, category=1, type='online_duration', num=30, audience=audience, reward_diamonds=1000),
+            ])
+
+    api.client.portal.call(seed)
+    headers = {'Authorization': f'Bearer {api.token(user_id)}'}
+    for capability in ({}, {'X-ChatStar-Online-Task': '0'}, ONLINE_TASK_SUPPORT):
+        response = api.client.get('/api/user/tasks', headers={**headers, **capability})
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        payload = response.json()['data']
+        assert [(item['id'], item['type']) for item in payload['signin']['items']] == [(10, None)]
+        assert [item['id'] for item in payload['daily']] == ([20, 30] if capability == ONLINE_TASK_SUPPORT else [20])
