@@ -361,6 +361,48 @@ def test_legacy_live_renew_checks_and_debits_the_quoted_whole_diamonds(playback_
     assert api.ledger() == [(-721, ASSET_DIAMOND, TRANSACTION_LIVE)]
 
 
+def test_retired_live_sales_block_preview_and_renew_without_touching_wallet(playback_api, monkeypatch):
+    from app import config
+
+    api = playback_api
+    unpaid = api.post('create', call_type=3, peer_id=43).json()['data']['call_id']
+    monkeypatch.setattr(config, 'LEGACY_LIVE_TICKET_SALES_ENABLED', False)
+    assert api.post('create', call_type=3, peer_id=43).status_code == 410
+    assert api.post('start', call_id=unpaid).status_code == 410
+    assert api.post('renew', call_id=unpaid).status_code == 410
+    assert api.wallet()[0] == 1500
+    assert api.ledger() == []
+    assert api.post('end', call_id=unpaid, user_hangup=True).json()['code'] == 200
+
+    direct = api.prepare()
+    assert api.post('start', call_id=direct).json()['code'] == 200
+
+
+def test_retired_live_sales_honor_paid_reentry_without_new_debit_or_extension(playback_api, monkeypatch):
+    from app import config
+    from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE
+
+    api = playback_api
+    call_id = api.post('create', call_type=3, peer_id=43).json()['data']['call_id']
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.ledger() == [(-720, ASSET_DIAMOND, TRANSACTION_LIVE)]
+    original_window = api.query('SELECT created_time FROM app_calls WHERE id = ?', call_id)
+    monkeypatch.setattr(config, 'LEGACY_LIVE_TICKET_SALES_ENABLED', False)
+    resumed = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert resumed['is_paid'] is True
+    assert resumed['call_id'] == call_id
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.query('SELECT created_time FROM app_calls WHERE id = ?', call_id) == original_window
+
+    expired_time = (datetime.now() - timedelta(hours=7)).isoformat(sep=' ')
+    api.query('UPDATE app_calls SET created_time = ? WHERE id = ?', expired_time, call_id)
+    assert api.post('create', call_type=3, peer_id=43).status_code == 410
+    assert api.post('renew', call_id=call_id).status_code == 410
+    assert api.wallet()[0] == 780
+    assert api.ledger() == [(-720, ASSET_DIAMOND, TRANSACTION_LIVE)]
+
+
 def test_parallel_start_and_renew_debit_once(playback_api):
     from concurrent.futures import ThreadPoolExecutor
 

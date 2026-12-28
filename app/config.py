@@ -48,6 +48,8 @@ MEDIA_LEGACY_BASE_URLS = tuple(
 PRIVATE_PLAYBACK_OBJECT_KEYS = frozenset(
     key.strip() for key in os.getenv('PRIVATE_PLAYBACK_OBJECT_KEYS', '').split(',') if key.strip()
 )
+# Set to 0 at V2 rollout to stop selling legacy live tickets.
+LEGACY_LIVE_TICKET_SALES_ENABLED = os.getenv('LEGACY_LIVE_TICKET_SALES_ENABLED', '1') != '0'
 # Explicitly allow selected private call clips to retain their legacy live preview.
 PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS = frozenset(
     int(value.strip()) for value in os.getenv('PRIVATE_PLAYBACK_LIVE_PREVIEW_MEDIA_IDS', '').split(',') if value.strip()

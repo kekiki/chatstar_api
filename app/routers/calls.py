@@ -38,6 +38,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["calls"])
 
 SIMULATED_START_WINDOW = datetime.timedelta(minutes=2)
+LEGACY_LIVE_REENTRY_WINDOW = datetime.timedelta(hours=6)
+
+
+def _legacy_live_cutoff():
+    return datetime.datetime.now() - LEGACY_LIVE_REENTRY_WINDOW
+
+
+def _legacy_live_retired():
+    return HTTPException(status_code=410, detail="Legacy live ticket sales have ended")
+
+
+def _legacy_live_paid_access(call):
+    if not call.is_paid or call.created_time <= _legacy_live_cutoff():
+        raise _legacy_live_retired()
+    return {"code": 200, "data": {}}
 
 
 def _video_available():
@@ -326,18 +341,16 @@ async def createCall(
         if not anchor:
             raise HTTPException(status_code=404, detail="User not found")
 
-        recent_call_time = datetime.datetime.now() - datetime.timedelta(hours=6)
-        result = await db.execute(
-            select(Call)
-            .where(
-                Call.user_id == user.user_id,
-                Call.anchor_id == data.peer_id,
-                Call.call_type == data.call_type,
-                Call.created_time > recent_call_time,
-            )
-            .order_by(Call.created_time.desc())
-            .limit(1)
+        sales_enabled = config.LEGACY_LIVE_TICKET_SALES_ENABLED
+        recent_calls = select(Call).where(
+            Call.user_id == user.user_id,
+            Call.anchor_id == data.peer_id,
+            Call.call_type == CALL_TYPE_LIVE,
+            Call.created_time > _legacy_live_cutoff(),
         )
+        if not sales_enabled:
+            recent_calls = recent_calls.where(Call.is_paid.is_(True))
+        result = await db.execute(recent_calls.order_by(Call.created_time.desc()).limit(1))
         call = result.scalar_one_or_none()
         if call and (snapshot_key := call.protected_object_key):
             if user.is_anchor or not anchor.is_anchor or user.user_id == anchor.user_id:
@@ -355,6 +368,9 @@ async def createCall(
                 "code": 200,
                 "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price)},
             }
+
+        if not sales_enabled:
+            raise _legacy_live_retired()
 
         free_seconds = 30
         media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
@@ -451,6 +467,9 @@ async def renewCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
+    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
+        # Honor paid access without another charge or extending its window.
+        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended or billing.billing_period == 0:
@@ -560,6 +579,9 @@ async def startCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
+    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
+        # Honor paid access without another charge or extending its window.
+        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended:
