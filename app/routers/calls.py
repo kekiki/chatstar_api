@@ -14,6 +14,7 @@ from app.call_fees import (
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
+from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import managed_object_key, protected_video_key
 from app.private_playback import sign_private_playback_url
 from app.presence import get_user_online_statuses
@@ -241,6 +242,8 @@ async def prepare_call(
         query = query.where(User.is_real.is_(False))
     else:
         query = query.where(Media.user_id == data.peer_id)
+    if is_match:
+        query = query.where(User.user_id.not_in(recent_skipped_match_peers(user.user_id, _call_now())))
     candidates = (await db.execute(query)).all()
     if not candidates:
         raise HTTPException(status_code=400, detail="No call video available")

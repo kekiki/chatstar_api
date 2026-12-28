@@ -12,6 +12,7 @@ import httpx
 from jose import jwt
 
 from app.logging_config import log_event
+from app.match_rotation import MATCH_SKIP_WINDOW
 from app.ws_manager import ws_manager
 from app.realtime_billing import MeterUpdate, RealtimeMeter, now
 
@@ -223,7 +224,27 @@ class RealtimeCalls:
         self.push_cancel = push_cancel
         self.tasks: set[asyncio.Task] = set()
         self._finalizing: set[str] = set()
+        # Close the race between acknowledging a hangup and async audit settlement.
+        self._match_skips: dict[int, dict[int, float]] = {}
         self.meter = meter or RealtimeMeter()
+
+    def recent_match_skips(self, caller: int) -> set[int]:
+        now_mono = asyncio.get_running_loop().time()
+        return {peer for peer, deadline in self._match_skips.get(caller, {}).items()
+                if deadline > now_mono}
+
+    def _remember_match_skip(self, caller: int, peer: int) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + MATCH_SKIP_WINDOW.total_seconds()
+        self._match_skips.setdefault(caller, {})[peer] = deadline
+        loop.call_at(deadline, self._expire_match_skip, caller, peer, deadline)
+
+    def _expire_match_skip(self, caller: int, peer: int, deadline: float) -> None:
+        skips = self._match_skips.get(caller)
+        if skips is not None and skips.get(peer) == deadline:
+            skips.pop(peer)
+            if not skips:
+                self._match_skips.pop(caller)
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -427,6 +448,8 @@ class RealtimeCalls:
         is_caller = user == call.caller
         ended_by = 'user' if user == call.payer else 'anchor'
         audit_reason = f'{ended_by}_manual' if end_reason == 'manual' else (end_reason or 'client_end_unclassified')
+        if call.is_match and is_caller and user == call.payer and end_reason == 'manual':
+            self._remember_match_skip(user, call.callee)
         if state == 'accepted':
             self.finish(call, 'ended', config, reason='caller_ended' if is_caller else 'callee_ended',
                         audit_reason=audit_reason, ended_by=ended_by)

@@ -18,10 +18,12 @@ from app.host_settlement import is_paused, not_paused
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
+from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import public_asset_url
 from app.models import Call, User
 from app.models.user_block import UserBlock
 from app.presence import active_simulated_viewers
+from app.realtime_billing import now as utc_now
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
 from app.security import current_user_readonly
@@ -180,7 +182,8 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         return ok({'state': 'payer_balance_insufficient'})
     query = query.where(User.do_not_disturb_until <= int(time()))
     if caller_price is None:
-        query = query.where(User.call_price >= 0)
+        query = query.where(User.call_price >= 0,
+                            User.user_id.not_in(recent_skipped_match_peers(caller_id, utc_now())))
     else:
         # Match initial_debit's ordinary call-card or diamond eligibility.
         in_playback = active_simulated_viewers().where(Call.user_id == User.user_id).correlate(User).exists()
@@ -203,12 +206,16 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             )
         else:
             candidates = online - excluded
+            if match_billing:
+                candidates -= sessions.recent_match_skips(caller_id)
             if not candidates:
                 continue
             tier = query.where(User.user_id.in_(candidates))
         for peer in await db.scalars(tier):
             if caller_id in sessions.active:
                 return ok({'state': 'busy'})
+            if match_billing and not ws_manager.is_session_online(peer.user_id, peer.login_session_id):
+                continue
             try:
                 price = caller_price if caller_price is not None else call_price(peer.call_price)
             except (ValueError, OverflowError):

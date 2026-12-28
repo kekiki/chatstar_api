@@ -1362,6 +1362,121 @@ def test_real_host_direct_invite_follows_current_websocket_without_charging_unti
     assert api.query('SELECT opened, billing_period FROM realtime_call_billing') == [(0, 0)]
 
 
+def test_rematch_rotates_real_hosts_even_before_end_audit_commits(activity_api, monkeypatch):
+    from sqlalchemy import select
+    from app.call_fees import CALL_TYPE_MATCH
+    from app.models import Media, User
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    # Do not write any audits: the immediate next request must use the in-flight skip.
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    online = {44}
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: set(online))
+    monkeypatch.setattr(realtime_calls.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid in online and sid == 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.match_card_num = 1
+            for uid in (44, 45):
+                db.add(User(user_id=uid, is_anchor=True, is_real=True, call_price=600,
+                            login_session_id='fixture'))
+            db.add(Media(user_id=43, is_video=True, video_type=1, url='https://example.test/call.mp4'))
+
+    api.client.portal.call(seed)
+    path = '/api/call/realtime'
+    headers = api.headers | {'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def match():
+        return api.client.post(path, headers=headers, json={'mode': 'match', 'billing_version': 3}).json()['data']
+
+    def end(call, reason):
+        result = api.client.post(f"{path}/{call['call_id']}", headers=headers,
+                                 json={'action': 'end', 'billing_version': 3, 'end_reason': reason})
+        assert result.json()['data']['state'] == 'canceled'
+
+    first = match()
+    assert first['peer_id'] == 44
+    end(first, 'client_disconnected')
+    retry = match()
+    assert retry['peer_id'] == 44  # A disconnect is not a dislike.
+    end(retry, 'manual')
+
+    online.add(45)
+    next_call = match()
+    assert next_call['peer_id'] == 45
+    end(next_call, 'manual')
+    assert match() == {'state': 'no_match'}  # Does not ping-pong to either host.
+    assert api.query('SELECT COUNT(*) FROM call_audits') == [(0,)]
+
+    fallback = api.client.post('/api/call/prepare', headers=headers, json={'call_type': CALL_TYPE_MATCH}).json()['data']
+    assert fallback['peer_id'] == 43 and fallback['billing_pending'] is True
+    assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(1,)]
+    paid = api.client.post('/api/call/start', headers=headers, json={'call_id': fallback['call_id']}).json()['data']
+    assert paid['used_card'] is True and paid['free_seconds'] == 20
+    assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(0,)]
+
+
+def test_rematch_uses_persisted_skips_after_restart_and_only_for_its_caller(activity_api, monkeypatch):
+    from app.models import CallAudit, User
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: {44})
+    monkeypatch.setattr(realtime_calls.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid == 44 and sid == 'fixture')
+    ended_at = api.clock.now.replace(tzinfo=None)
+    clock = [ended_at + timedelta(seconds=599)]
+    monkeypatch.setattr(realtime_calls, 'utc_now', lambda: clock[0])
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True, call_price=600, login_session_id='fixture'),
+                User(user_id=45, match_card_num=1, login_session_id='fixture'),
+                CallAudit(user_id=42, anchor_id=44, call_type='real', is_match=True,
+                          dialed_by='user', dialed_at=ended_at - timedelta(seconds=45),
+                          ended_by='user', end_reason='user_manual', ended_at=ended_at),
+            ])
+
+    api.client.portal.call(seed)
+    api.query('UPDATE app_users SET balance=1000 WHERE user_id=42')
+    path = '/api/call/realtime'
+
+    def sign(user_id):
+        return {'Authorization': api.token(user_id), 'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def invite(user_id, **data):
+        return api.client.post(path, headers=sign(user_id), json=data | {'billing_version': 3}).json()['data']
+
+    def end(user_id, call):
+        api.client.post(f"{path}/{call['call_id']}", headers=sign(user_id),
+                        json={'action': 'end', 'billing_version': 3})
+
+    assert invite(42, mode='match') == {'state': 'no_match'}
+    direct = invite(42, peer_id=44)
+    assert direct['state'] == 'ringing'  # Explicit direct dialing is not blocked.
+    end(42, direct)
+    other_user = invite(45, mode='match')
+    assert other_user['peer_id'] == 44
+    end(45, other_user)
+    clock[0] += timedelta(seconds=1)
+    expired = invite(42, mode='match')
+    assert expired['peer_id'] == 44
+    end(42, expired)
+
+
 def test_exiting_host_disappears_from_discovery_but_remains_offline_in_social_lists(activity_api, monkeypatch):
     from app import android_push
     from app.models import HostApplication, User, UserFollow

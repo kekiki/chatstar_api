@@ -264,6 +264,32 @@ def test_simulated_matching_only_uses_ai_anchor_videos(playback_api, action):
     assert result['code'] == 200 and result['data']['peer_id'] == 44
 
 
+def test_ai_fallback_rotates_after_manual_hangup_without_charging_failed_search(playback_api):
+    api = playback_api
+    api.query('UPDATE app_users SET match_card_num = 0 WHERE user_id = 42')
+    first = api.post('prepare', call_type=2).json()['data']
+    assert first['peer_id'] == 43 and api.ledger() == []
+    assert api.post('start', call_id=first['call_id']).json()['data']['free_seconds'] == 20
+    assert api.ledger() == [(-400, 0, 5)]
+    assert api.post('end', call_id=first['call_id'], user_hangup=True, end_reason='manual').json()['code'] == 200
+
+    assert api.post('prepare', call_type=2).status_code == 400
+    assert api.ledger() == [(-400, 0, 5)]
+
+    api.query('INSERT INTO app_users (user_id, is_anchor, is_real, call_price) VALUES (44, 1, 0, 600)')
+    api.query("INSERT INTO app_medias (user_id, is_video, video_type, url) VALUES "
+              "(44, 1, 1, 'https://example.test/other-call.mp4')")
+    second = api.post('prepare', call_type=2).json()['data']
+    assert second['peer_id'] == 44
+    # Playback failure is not a manual skip and does not debit the prepared call.
+    api.post('end', call_id=second['call_id'], user_hangup=False, end_reason='playback_failed')
+    assert api.post('prepare', call_type=2).json()['data']['peer_id'] == 44
+    assert api.ledger() == [(-400, 0, 5)]
+    api.advance(600)
+    api.query('DELETE FROM app_medias WHERE user_id=44')
+    assert api.post('prepare', call_type=2).json()['data']['peer_id'] == 43
+
+
 def test_ordinary_diamond_start_locks_price_and_rechecks_wallet(playback_api):
     api = playback_api
     api.query("UPDATE app_users SET call_card_num = 0 WHERE user_id = 42")
