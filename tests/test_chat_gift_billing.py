@@ -895,3 +895,76 @@ def test_gifts_still_debit_diamonds_when_free_chat_is_enabled(billing_api):
     assert response.json()['code'] == 200
     assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id=10') == [(5, 1)]
     assert api.query('SELECT amount FROM app_transactions WHERE user_id=10') == [(-15,)]
+
+
+def test_chat_clear_survives_history_restore_and_preserves_other_viewer(billing_api):
+    api = billing_api
+    sender, peer, unrelated = 10, 30, 20
+    path = '/api/chat/history/preferences'
+    old_incoming = 'a' * 32
+    new_incoming = 'b' * 32
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content,
+                  is_delivered, is_read, created_time) VALUES
+        (1, 'old-outgoing', 10, 30, 'text', 'old outgoing', 1, 0, 100),
+        (2, ?, 30, 10, 'text', 'old incoming', 0, 0, 100),
+        (3, 'other-chat', 20, 10, 'text', 'another chat', 1, 0, 100)
+    ''', (old_incoming,))
+    changed = api.client.post(path, json={'peer_id': peer, 'action': 'clear'})
+    assert changed.status_code == 200
+    assert changed.headers['cache-control'] == 'private, no-store'
+    rules = changed.json()['data']['rules']
+    assert [(r['peer_id'], r['through_id'], r['keep_conversation']) for r in rules] == [(peer, 2, True)]
+    assert api.client.get(path).json()['data']['rules'] == rules
+    for other in (peer, unrelated):
+        assert api.client.get(path, headers={'user-id': str(other)}).json()['data']['rules'] == []
+    assert api.client.get(f'/api/chat/incoming/{old_incoming}').status_code == 404
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content,
+                  is_delivered, is_read, created_time) VALUES
+        (4, ?, 30, 10, 'text', 'new incoming', 0, 0, 100)
+    ''', (new_incoming,))
+    assert api.client.get(f'/api/chat/incoming/{new_incoming}').status_code == 200
+    # Reconnect cannot replay the older unseen message that the viewer cleared.
+    with api.connect(sender) as ws:
+        assert ws.receive_json()['data']['id'] == new_incoming
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] == 'error'
+    assert api.query('SELECT is_delivered FROM chat_messages WHERE id = 2') == [(0,)]
+
+    def restored(user_id, **params):
+        page = api.client.get('/api/chat/history', headers={'user-id': str(user_id)}, params=params).json()['data']
+        return [m['id'] for m in page['messages']], page['next_before_id']
+
+    assert restored(sender, limit=1) == ([new_incoming], 4)
+    assert restored(sender, limit=1, before_id=4) == (['other-chat'], None)
+    assert restored(peer) == ([new_incoming, old_incoming, 'old-outgoing'], None)
+
+    removed = api.client.post(path, json={'peer_id': peer, 'action': 'delete'}).json()['data']['rules']
+    assert [(r['through_id'], r['revision'], r['keep_conversation']) for r in removed] == [(4, 2, False)]
+    assert restored(sender) == (['other-chat'], None)
+    assert restored(peer) == ([new_incoming, old_incoming, 'old-outgoing'], None)
+    assert api.query('SELECT count(*) FROM chat_messages') == [(4,)]
+
+
+def test_clear_all_has_its_own_cutoff_and_rejects_invalid_scope(billing_api):
+    api = billing_api
+    path = '/api/chat/history/preferences'
+    for body in ({'peer_id': 10, 'action': 'clear'}, {'peer_id': 0, 'action': 'clear'},
+                 {'peer_id': -1, 'action': 'delete'}, {'peer_id': 30, 'action': 'invalid'},
+                 {'peer_id': 30, 'action': 'delete', 'viewer_id': 20}):
+        assert api.client.post(path, json=body).status_code == 422
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content) VALUES
+        (11, 'system-before', 999999, 10, 'text', 'old system'),
+        (12, 'peer-before', 30, 10, 'text', 'old peer'),
+        (13, 'other-account', 30, 20, 'text', 'private')
+    ''')
+    api.client.post(path, json={'peer_id': 30, 'action': 'clear'}).raise_for_status()
+    data = api.client.post(path, json={'peer_id': 0, 'action': 'delete'}).json()['data']
+    assert [(r['peer_id'], r['through_id'], r['revision']) for r in data['rules']] == [(0, 12, 2)]
+    assert api.client.get('/api/chat/history').json()['data']['messages'] == []
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content) VALUES
+        (14, 'system-after', 999999, 10, 'text', 'new system'),
+        (15, 'peer-after', 30, 10, 'text', 'new peer')
+    ''')
+    data = api.client.post(path, json={'peer_id': 30, 'action': 'clear'}).json()['data']
+    assert [(r['peer_id'], r['through_id'], r['revision']) for r in data['rules']] == [(0, 12, 2), (30, 15, 3)]
+    assert [m['id'] for m in api.client.get('/api/chat/history').json()['data']['messages']] == ['system-after']

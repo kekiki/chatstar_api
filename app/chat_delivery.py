@@ -10,6 +10,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import android_push, database
+from app.chat_history import visible_chat_message
 from app.logging_config import log_event
 from app.models import ChatMessage, Gift, User
 from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
@@ -80,6 +81,7 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                 User, User.user_id == ChatMessage.sender_id,
             ).where(
                 ChatMessage.receiver_id == receiver_id, ChatMessage.is_delivered.is_(False),
+                visible_chat_message(ChatMessage.sender_id),
             )
             if message_id is not None:
                 query = query.where(ChatMessage.id == message_id)
@@ -157,6 +159,7 @@ async def deliver_online_system_messages() -> None:
                     ChatMessage.is_delivered.is_(False),
                     ChatMessage.sender_id == SYSTEM_USER_ID,
                     ChatMessage.replay_on_reconnect.is_(True),
+                    visible_chat_message(ChatMessage.sender_id),
                 ).order_by(ChatMessage.id).limit(REPLAY_BATCH_SIZE)
             )).all()
         for message_id, receiver_id in pending:

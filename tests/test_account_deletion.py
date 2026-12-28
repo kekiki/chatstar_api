@@ -133,7 +133,7 @@ def deletion_api(tmp_path, monkeypatch):
 @pytest.mark.parametrize('entry', ['app_host_session', 'web_password'])
 def test_deletion_removes_both_profiles_and_only_cleans_owned_media(deletion_api, entry):
     from app.models import (
-        AndroidAcquisition, ChatMessage, DailyUserActivity, DeviceWelcomeReward, HostApplication, Media,
+        AndroidAcquisition, ChatHistoryRule, ChatMessage, DailyUserActivity, DeviceWelcomeReward, HostApplication, Media,
         Order, Transaction, User, UserBlock, UserFollow, UserLike, UserUpload,
     )
 
@@ -178,6 +178,9 @@ def test_deletion_removes_both_profiles_and_only_cleans_owned_media(deletion_api
         UserBlock(user_id=30, block_user_id=40),
         ChatMessage(sender_id=30, receiver_id=11), ChatMessage(sender_id=10, receiver_id=30),
         ChatMessage(sender_id=30, receiver_id=40), AndroidAcquisition(account_id=1, signup_method='guest'),
+        ChatHistoryRule(account_id=1, peer_id=30, through_id=1, revision=1, cleared_at=100, keep_conversation=True),
+        ChatHistoryRule(account_id=2, peer_id=30, through_id=1, revision=1, cleared_at=100, keep_conversation=False),
+        ChatHistoryRule(account_id=3, peer_id=40, through_id=1, revision=1, cleared_at=100, keep_conversation=False),
         Order(user_id=10), Transaction(user_id=10), DeviceWelcomeReward(device_key='device-claim'),
     )
 
@@ -193,6 +196,7 @@ def test_deletion_removes_both_profiles_and_only_cleans_owned_media(deletion_api
     assert sorted(api.query(User.user_id)) == [(30,), (40,)]
     assert api.query(Media.user_id) == [(30,)]
     assert api.query(ChatMessage.sender_id, ChatMessage.receiver_id) == [(30, 40)]
+    assert api.query(ChatHistoryRule.account_id, ChatHistoryRule.peer_id) == [(3, 40)]
     assert api.query(UserFollow.user_id, UserFollow.follow_user_id) == [(30, 40)]
     assert api.query(UserBlock.user_id, UserBlock.block_user_id) == [(30, 40)]
     assert api.query(UserLike.id) == []

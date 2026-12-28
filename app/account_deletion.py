@@ -5,7 +5,7 @@ from sqlalchemy import case, delete, func, select, update
 from app.host_guild import active_membership
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, lock_host_close, utcnow
 from app.models import (
-    AndroidAcquisition, Call, ChatMessage, DailyUserActivity, HostApplication, Media, TaskRecord,
+    AndroidAcquisition, Call, ChatHistoryRule, ChatMessage, DailyUserActivity, HostApplication, Media, TaskRecord,
     User, UserBlock, UserFollow, UserLike, UserReport,
 )
 from app.models.task import DailyTaskOnlineTime
@@ -70,6 +70,7 @@ async def remove_account(db, user, host):
     await _remove_social_relationships(db, actor_ids)
     await db.execute(delete(DailyTaskOnlineTime).where(DailyTaskOnlineTime.user_id.in_(actor_ids)))
     await db.execute(delete(DailyUserActivity).where(DailyUserActivity.user_id.in_(actor_ids)))
+    await db.execute(delete(ChatHistoryRule).where(ChatHistoryRule.account_id.in_(account_ids.values())))
     await db.execute(delete(ChatMessage).where(ChatMessage.sender_id.in_(actor_ids) | ChatMessage.receiver_id.in_(actor_ids)))
     await db.execute(delete(Call).where(Call.user_id.in_(actor_ids) | Call.anchor_id.in_(actor_ids)))
     await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))

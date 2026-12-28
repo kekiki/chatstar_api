@@ -8,9 +8,10 @@ import logging
 import re
 import uuid
 import random
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +26,7 @@ from app.chat_delivery import (
     SYSTEM_USER_ID, deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
     send_live_chat_text, store_chat_message,
 )
+from app.chat_history import ALL_PEERS, history_rules, update_history_rule, visible_chat_message
 from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
@@ -108,7 +110,8 @@ async def get_chat_history(
     query = (
         select(ChatMessage, User.nickname, User.avatar)
         .outerjoin(User, User.user_id == peer_id)
-        .where(or_(ChatMessage.sender_id == user_id, ChatMessage.receiver_id == user_id), ~blocked)
+        .where(or_(ChatMessage.sender_id == user_id, ChatMessage.receiver_id == user_id), ~blocked,
+               visible_chat_message(peer_id, account_id=user.id))
         .order_by(ChatMessage.id.desc())
         .limit(limit + 1)
     )
@@ -128,6 +131,40 @@ async def get_chat_history(
     }}
 
 
+class ChatHistoryChange(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    peer_id: int = Field(strict=True, ge=ALL_PEERS, le=2**31 - 1)
+    action: Literal['clear', 'delete']
+
+
+@router.get('/chat/history/preferences')
+async def get_chat_history_preferences(
+    response: Response,
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope='function'),
+):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'code': 200, 'data': await history_rules(db, user, SYSTEM_USER_ID)}
+
+
+@router.post('/chat/history/preferences')
+async def change_chat_history_preferences(
+    data: ChatHistoryChange,
+    response: Response,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db, scope='function'),
+):
+    response.headers['Cache-Control'] = 'private, no-store'
+    if data.peer_id == user.user_id or (data.peer_id == ALL_PEERS and data.action != 'delete'):
+        raise HTTPException(422, 'Invalid chat scope')
+    if data.peer_id not in (ALL_PEERS, SYSTEM_USER_ID) and data.action == 'clear':
+        if await db.scalar(select(User.id).where(User.user_id == data.peer_id)) is None:
+            raise HTTPException(404, 'Conversation not found')
+    await update_history_rule(db, user, data.peer_id, keep=data.action == 'clear')
+    return {'code': 200, 'data': await history_rules(db, user, SYSTEM_USER_ID)}
+
+
 @router.get("/chat/incoming/{message_id}")
 async def get_incoming_message(
     message_id: str,
@@ -140,6 +177,7 @@ async def get_incoming_message(
     message = await db.scalar(select(ChatMessage).where(
         ChatMessage.msg_no == message_id,
         ChatMessage.receiver_id == user.user_id,
+        visible_chat_message(ChatMessage.sender_id, account_id=user.id),
     ))
     if message is None:
         raise HTTPException(404, "message not found")
