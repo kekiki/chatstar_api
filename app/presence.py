@@ -31,7 +31,10 @@ async def get_user_online_statuses(
 
     ai_ids = {user.user_id for user in users if is_ai_anchor(user)}
     connected_ids = {user.user_id for user in users
-                     if user.user_id not in ai_ids and ws_manager.is_online(user.user_id)}
+                     if user.user_id not in ai_ids and (
+                         ws_manager.is_session_online(user.user_id, user.login_session_id)
+                         if user.is_anchor else ws_manager.is_online(user.user_id)
+                     )}
     if live_media_user_ids is None:
         live_media_user_ids = set()
         if ai_ids:
@@ -54,13 +57,15 @@ async def get_user_online_statuses(
         if uid in ai_ids:
             statuses[uid] = get_online_status(uid in live_media_user_ids, user.fans_count)
         elif uid not in connected_ids:
-            if push_enabled and user.firebase_token and user.login_session_id:
+            # Publish push reachability only for regular users. Old clients also
+            # read these statuses and would otherwise offer a dead host dial.
+            if not user.is_anchor and push_enabled and user.firebase_token and user.login_session_id:
                 statuses[uid] = BUSY if uid in sessions.active or (user.do_not_disturb_until or 0) > now_ts else PUSH_REACHABLE
             else:
                 statuses[uid] = OFFLINE
         else:
             rtc = sessions.active.get(uid)
-            busy = uid in in_playback or (rtc is not None and rtc.state == 'accepted')
+            busy = uid in in_playback or (rtc is not None and (user.is_anchor or rtc.state == 'accepted'))
             statuses[uid] = BUSY if busy or (user.do_not_disturb_until or 0) > now_ts else ONLINE
 
     # Ending hosting changes published presence, not the account's socket session.

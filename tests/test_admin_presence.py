@@ -39,14 +39,16 @@ def test_public_presence_uses_app_statuses_and_omits_missing_users(presence_api,
     from app.models import User
 
     client, db = presence_api
-    monkeypatch.setattr(presence.ws_manager, 'is_online', lambda uid: uid in {1, 4})
+    monkeypatch.setattr(presence.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid in {1, 4} and sid == 'session')
     monkeypatch.setattr(presence.android_push, 'project_id', lambda: 'test-push')
     db.scalars.side_effect = [
         [
-            User(user_id=1, is_anchor=True, is_real=True),
+            User(user_id=1, is_anchor=True, is_real=True, login_session_id='session'),
             User(user_id=2, is_anchor=False),
             User(user_id=3, is_anchor=True, is_real=False, fans_count=2),
-            User(user_id=4, is_anchor=True, is_real=True, do_not_disturb_until=int(time()) + 60),
+            User(user_id=4, is_anchor=True, is_real=True, login_session_id='session',
+                 do_not_disturb_until=int(time()) + 60),
             User(user_id=5, is_anchor=False, firebase_token='device-token', login_session_id='session'),
         ],
         [3],  # AI anchor with a live preview

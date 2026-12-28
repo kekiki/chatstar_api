@@ -61,6 +61,7 @@ class Invite(BaseModel):
     mode: Literal['direct', 'match'] = 'direct'
     media_receipts: bool = False
     card_income_supported: bool = False
+    expected_call_price: int | None = Field(default=None, ge=0)
 
 
 MediaSid = Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_\-]+$')]
@@ -158,13 +159,22 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             return invite_unavailable('peer_ineligible')
         if (peer.do_not_disturb_until or 0) > int(time()):
             return ok({'state': 'busy'})
+        if not caller_is_anchor:
+            if not ws_manager.is_session_online(peer.user_id, peer.login_session_id):
+                return invite_unavailable('host_socket_unavailable')
+            if caller_id in sessions.active or peer.user_id in sessions.active:
+                return ok({'state': 'busy'})
         try:
             price = caller_price if caller_price is not None else call_price(peer.call_price)
         except (ValueError, OverflowError):
             return invite_unavailable('invalid_call_price')
+        if not caller_is_anchor and data.expected_call_price is not None and data.expected_call_price != price:
+            return ok({'state': 'price_changed', 'quoted_call_price': price})
         if not caller_is_anchor and initial_debit(user, price, False) is None:
             return ok({'state': 'payer_balance_insufficient'})
-        return ok(await dial(peer, price, allow_push=True))
+        # A host may still call regular users via push; a regular user dialing a
+        # host must reach the current session over WebSocket or fail unbilled.
+        return ok(await dial(peer, price, allow_push=caller_is_anchor))
 
     if caller_price is None and initial_debit(user, 0, True) is None:
         return ok({'state': 'payer_balance_insufficient'})

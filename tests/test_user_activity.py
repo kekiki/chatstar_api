@@ -144,14 +144,16 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         assert {user["user_id"] for user in data["items"]} == expected
 
 
-def test_get_users_prioritizes_online_and_busy_anchors_before_push(activity_api, monkeypatch):
+def test_get_users_prioritizes_connected_anchors_and_does_not_advertise_push_only(activity_api, monkeypatch):
     from app import android_push, presence
     from app.models import Media, User
-    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
+    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE
     from app.routers import users
 
     api = activity_api
-    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 45, 51, 52, 53}.__contains__)
+    connected_sessions = {uid: 'current' for uid in (44, 45, 51, 52, 53)} | {54: 'old'}
+    monkeypatch.setattr(presence.ws_manager, "is_session_online",
+                        lambda uid, sid: bool(sid and connected_sessions.get(uid) == sid))
     monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
     monkeypatch.setattr(presence, "time", lambda: 1_800_000_000)
     monkeypatch.setattr(users, "time", lambda: 1_800_000_000)
@@ -159,16 +161,17 @@ def test_get_users_prioritizes_online_and_busy_anchors_before_push(activity_api,
     async def seed():
         async with api.sessions.begin() as db:
             db.add_all([
-                User(user_id=44, is_anchor=True, is_real=True),
-                User(user_id=45, is_anchor=True, is_real=True, do_not_disturb_until=1_800_000_001),
+                User(user_id=44, is_anchor=True, is_real=True, login_session_id='current'),
+                User(user_id=45, is_anchor=True, is_real=True, login_session_id='current',
+                     do_not_disturb_until=1_800_000_001),
                 User(user_id=46, is_anchor=True, is_real=True, firebase_token="push", login_session_id="fixture"),
                 User(user_id=47, is_anchor=True, is_real=True, like_count=1000, fans_count=1000),
                 User(user_id=48, is_anchor=True, is_real=True, follow_count=1000),
                 User(user_id=49, is_anchor=True),
                 User(user_id=50, is_anchor=True, fans_count=1),
-                User(user_id=51, is_anchor=True, is_real=True, country="Canada"),
-                User(user_id=52, is_anchor=True, is_real=True, language_code="th"),
-                User(user_id=53, is_anchor=True, is_real=True),
+                User(user_id=51, is_anchor=True, is_real=True, login_session_id='current', country="Canada"),
+                User(user_id=52, is_anchor=True, is_real=True, login_session_id='current', language_code="th"),
+                User(user_id=53, is_anchor=True, is_real=True, login_session_id='current'),
                 User(user_id=54, is_anchor=True, is_real=True, firebase_token="push", login_session_id="fixture"),
                 *(Media(user_id=uid, is_video=True, video_type=1) for uid in (43, 49, 50)),
             ])
@@ -184,8 +187,8 @@ def test_get_users_prioritizes_online_and_busy_anchors_before_push(activity_api,
         return data, [(item["user_id"], item["online_status"]) for item in data["items"]]
 
     expected = {
-        43: LIVE, 44: ONLINE, 45: BUSY, 46: PUSH_REACHABLE, 47: OFFLINE,
-        48: OFFLINE, 49: LIVE, 50: ONLINE, 53: ONLINE, 54: PUSH_REACHABLE,
+        43: LIVE, 44: ONLINE, 45: BUSY, 46: OFFLINE, 47: OFFLINE,
+        48: OFFLINE, 49: LIVE, 50: ONLINE, 53: ONLINE, 54: OFFLINE,
     }
     for sort_by in ("like_count", "created_time", "follow_count", "fans_count"):
         data, first = get_page(sort_by=sort_by, page_size=3)
@@ -193,7 +196,7 @@ def test_get_users_prioritizes_online_and_busy_anchors_before_push(activity_api,
         assert data["total"] == 10 and data["total_pages"] == 4
         assert len(first) == len(second) == 3
         assert dict(first) == {44: ONLINE, 45: BUSY, 53: ONLINE}
-        assert dict(second[:2]) == {46: PUSH_REACHABLE, 54: PUSH_REACHABLE}
+        assert dict(second) == {43: LIVE, 49: LIVE, 50: ONLINE}
 
     # Reverse each group deterministically to verify that shuffling a page
     # changes its internal order without undoing the presence priority.
@@ -201,11 +204,11 @@ def test_get_users_prioritizes_online_and_busy_anchors_before_push(activity_api,
     _, original = get_page(is_live=False)
     assert len(original) == 10 and dict(original) == expected
     assert {uid for uid, _ in original[:3]} == {44, 45, 53}
-    assert {uid for uid, _ in original[3:5]} == {46, 54}
-    assert [status == OFFLINE for _, status in original] == [False] * 8 + [True] * 2
+    assert {uid for uid, _ in original[-4:]} == {46, 47, 48, 54}
+    assert [status == OFFLINE for _, status in original] == [False] * 6 + [True] * 4
     monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=list.reverse))
     _, shuffled = get_page(is_live=False)
-    assert shuffled == original[:3][::-1] + original[3:5][::-1] + original[5:8][::-1] + original[8:][::-1]
+    assert shuffled == original[:3][::-1] + original[3:6][::-1] + original[6:][::-1]
 
     data, first_live = get_page(is_live=True, page_size=1)
     _, second_live = get_page(is_live=True, page_size=1, page=2)
@@ -1278,7 +1281,7 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
         assert detail(42) == detail(44) == ONLINE
         call = SimpleNamespace(state="ringing")
         realtime_calls.sessions.active.update({42: call, 44: call})
-        assert detail(44) == ONLINE
+        assert detail(42) == ONLINE and detail(44) == BUSY
         call.state = "accepted"
         assert detail(42) == detail(44) == BUSY
 
@@ -1301,10 +1304,68 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
     assert detail(44) == OFFLINE
 
 
+def test_real_host_direct_invite_follows_current_websocket_without_charging_until_media(activity_api, monkeypatch):
+    from sqlalchemy import select
+    from app import android_push
+    from app.models import User
+    from app.online_status import OFFLINE, ONLINE
+    from app.realtime_calls import EVENT, LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    push = AsyncMock(return_value=True)
+    store = RealtimeCalls(push_invite=push)
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.balance = 1000
+            db.add(User(user_id=44, is_anchor=True, is_real=True, balance=0,
+                        is_reward_received=True, call_price=600, firebase_token='push',
+                        login_session_id='fixture'))
+
+    api.client.portal.call(seed)
+    path = '/api/call/realtime'
+    headers = api.headers | {'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def invite():
+        # Legacy request without an expected quote still follows the server gate.
+        return api.client.post(path, headers=headers, json={'peer_id': 44, 'billing_version': 3}).json()['data']
+
+    def host_status():
+        return api.client.get('/api/user/getUserDetail', headers=headers,
+                              params={'user_id': 44}).json()['data']['online_status']
+
+    assert host_status() == OFFLINE
+    assert invite() == {'state': 'unavailable'}
+    assert api.query('SELECT COUNT(*) FROM realtime_call_billing') == [(0,)]
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as host:
+        host.send_json({'action': 'ping'})
+        host.receive_json()
+        assert host_status() == ONLINE
+        ringing = invite()
+        packet = host.receive_json()
+        assert packet['event'] == EVENT
+        assert packet['data']['call_id'] == ringing['call_id'] and ringing['state'] == 'ringing'
+        canceled = api.client.post(f"{path}/{ringing['call_id']}", headers=headers,
+                                   json={'action': 'end', 'billing_version': 3}).json()['data']
+        assert canceled['state'] == 'canceled'
+
+    assert host_status() == OFFLINE
+    assert invite() == {'state': 'unavailable'}
+    push.assert_not_awaited()
+    assert api.query('SELECT balance FROM app_users WHERE user_id IN (42, 44) ORDER BY user_id') == [(1000,), (0,)]
+    assert api.query('SELECT opened, billing_period FROM realtime_call_billing') == [(0, 0)]
+
+
 def test_exiting_host_disappears_from_discovery_but_remains_offline_in_social_lists(activity_api, monkeypatch):
     from app import android_push
     from app.models import HostApplication, User, UserFollow
-    from app.online_status import OFFLINE, ONLINE, PUSH_REACHABLE
+    from app.online_status import OFFLINE, ONLINE
     from app.presence_subscriptions import presence_subscriptions
 
     api = activity_api
@@ -1345,7 +1406,7 @@ def test_exiting_host_disappears_from_discovery_but_remains_offline_in_social_li
         assert packet['event'] == 'ws_event_presence'
         return packet['data']['items']
 
-    check_social(PUSH_REACHABLE)
+    check_social(OFFLINE)
     assert discovery(42) == {43, 44}
     with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as viewer:
         with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as host:

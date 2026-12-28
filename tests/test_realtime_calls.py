@@ -28,6 +28,8 @@ def signaling(monkeypatch):
     monkeypatch.setattr(LiveKitConfig, 'participants', AsyncMock(return_value={}))
     store = RealtimeCalls(delivered, meter=AsyncMock())
     monkeypatch.setattr(routes, 'sessions', store)
+    monkeypatch.setattr(routes.ws_manager, 'is_session_online',
+                        lambda uid, sid: (uid, sid) == (2, 'callee'))
     db = SimpleNamespace(
         close=AsyncMock(),
         scalar=AsyncMock(return_value=SimpleNamespace(user_id=2, login_session_id='callee', call_price=600, is_anchor=True,
@@ -489,8 +491,84 @@ def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeyp
                for record in replies)
 
 
-def test_direct_call_uses_fcm_if_socket_unreachable_and_cancels_push(signaling):
+@pytest.mark.parametrize('socket_online', [False, True], ids=['push-only', 'disconnect-race'])
+def test_user_direct_call_never_pushes_host_or_opens_billing(signaling, monkeypatch, socket_online):
+    from app.routers import realtime_calls as routes
+
+    app, store, socket, _, db = signaling
+    db.scalar.return_value.firebase_token = 'host-push'
+    monkeypatch.setattr(routes.ws_manager, 'is_session_online', lambda uid, sid: socket_online)
+    socket.return_value = 0
+    store.push_invite = AsyncMock(return_value=True)
+    store.push_cancel = AsyncMock(return_value=True)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            invite = await client.post('/api/call/realtime', headers=headers(1),
+                                       json={'peer_id': 2, 'billing_version': 3})
+            data = invite.json()['data']
+            assert data['state'] == 'unavailable'
+            assert not store.active
+            if socket_online:
+                assert data['call_id']
+                socket.assert_any_await(2, 'ws_event_realtime_call', dict(
+                    call_id=data['call_id'], state='ringing', caller_id=1, caller_name='Caller',
+                    caller_avatar='', billing_version=3,
+                ))
+            else:
+                assert 'call_id' not in data
+                socket.assert_not_awaited()
+                store.meter.reserve.assert_not_awaited()
+            store.push_invite.assert_not_awaited()
+            store.push_cancel.assert_not_awaited()
+            store.meter.open.assert_not_awaited()
+            await asyncio.gather(*store.tasks)
+
+    asyncio.run(scenario())
+
+
+def test_user_direct_call_requires_new_quote_before_ringing(signaling):
+    app, store, socket, _, db = signaling
+    db.scalar.return_value.call_price = 750
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller = headers(1)
+            path = '/api/call/realtime'
+            payload = {'peer_id': 2, 'billing_version': 3}
+            rejected = await client.post(path, headers=caller, json=payload | {'expected_call_price': 600})
+            assert rejected.json()['data'] == {'state': 'price_changed', 'quoted_call_price': 750}
+            assert not store.active
+            socket.assert_not_awaited()
+            store.meter.reserve.assert_not_awaited()
+
+            accepted = await client.post(path, headers=caller, json=payload | {'expected_call_price': 750})
+            data = accepted.json()['data']
+            assert data['state'] == 'ringing' and store.calls[data['call_id']].price == 750
+            competing = await client.post(path, headers=headers(3), json=payload)
+            assert competing.json()['data'] == {'state': 'busy'}
+            store.meter.reserve.assert_awaited_once()
+            store.meter.open.assert_not_awaited()
+            await client.post(f"{path}/{data['call_id']}", headers=caller,
+                              json={'action': 'end', 'billing_version': 3})
+            await asyncio.gather(*store.tasks)
+
+    asyncio.run(scenario())
+
+
+def test_host_direct_call_still_uses_fcm_to_regular_user_and_cancels_push(signaling, monkeypatch):
+    from app.routers import realtime_calls as routes
+
     app, store, socket, _, _ = signaling
+    db = app.dependency_overrides[routes.get_db_readonly]()
+    db.scalar.return_value.is_anchor = False
+
+    async def test_user(x_test_user: int = Header(...)):
+        return SimpleNamespace(user_id=x_test_user, is_anchor=x_test_user == 1, is_real=True,
+                               call_price=600, nickname='Caller', avatar='', login_session_id='caller')
+
+    app.dependency_overrides[routes.current_user_readonly] = test_user
+    monkeypatch.setattr(routes, 'is_paused', AsyncMock(return_value=False))
     socket.return_value = 0
     store.push_invite = AsyncMock(return_value=True)
     store.push_cancel = AsyncMock(return_value=True)
@@ -509,6 +587,7 @@ def test_direct_call_uses_fcm_if_socket_unreachable_and_cancels_push(signaling):
             status = await client.post(f'{path}/{call_id}', headers=callee, json={'action': 'status', 'billing_version': 3})
             assert status.json()['data'] == {
                 'call_id': call_id, 'state': 'ringing', 'peer_id': 1, 'peer_name': 'Caller', 'peer_avatar': '',
+                'quoted_call_price': 600,
             }
             canceled = await client.post(f'{path}/{call_id}', headers=caller, json={'action': 'end', 'billing_version': 3})
             assert canceled.json()['data']['state'] == 'canceled'
@@ -644,14 +723,16 @@ def test_rename_preserves_old_pilot_realtime_flags(signaling):
         assert rows == [(2, True), (3, False)]
 
 
-def test_invitation_checks_recipients_realtime_capability(signaling):
+def test_invitation_checks_recipients_realtime_capability(signaling, monkeypatch):
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
     from app.database import Base
     from app.models import User
-    from app.routers.realtime_calls import get_db_readonly
+    from app.routers.realtime_calls import get_db_readonly, ws_manager
 
     app, store, delivered, _, _ = signaling
+    monkeypatch.setattr(ws_manager, 'is_session_online',
+                        lambda uid, sid: (uid, sid) == (3, 'current'))
 
     async def scenario():
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -660,7 +741,8 @@ def test_invitation_checks_recipients_realtime_capability(signaling):
                 await connection.run_sync(Base.metadata.create_all)
             async with AsyncSession(engine, expire_on_commit=False) as db:
                 legacy = User(user_id=2)
-                realtime = User(user_id=3, is_real=True, is_anchor=True, call_price=600)
+                realtime = User(user_id=3, is_real=True, is_anchor=True, call_price=600,
+                                login_session_id='current')
                 db.add_all([legacy, realtime])
                 await db.commit()
                 assert legacy.to_dict()['is_real'] is False
