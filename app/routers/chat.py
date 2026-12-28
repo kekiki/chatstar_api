@@ -10,25 +10,29 @@ import uuid
 import random
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
 from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
 from app.host_settlement import HOST_EXIT_STATES, host_status, host_status_not_in
 from app.activity import track_user_activity
+from app.chat_access import (
+    CHAT_TYPES, UNAVAILABLE, can_continue_chat, free_host_chat_limit,
+    free_message_rejection, pair_is_blocked,
+)
 from app.chat_delivery import (
-    deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
+    SYSTEM_USER_ID, deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
     send_live_chat_text, store_chat_message,
 )
 from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
-from app.database import AsyncSessionLocal, get_db
+from app.database import AsyncSessionLocal, get_db, get_db_readonly
 from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling, HostSettlementConfig
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
-from app.security import current_user
+from app.security import current_user_readonly, current_user
 from app.security.jwt import LOGIN_REQUIRED_DETAIL, decode_login_token
 from app.task_online_time import OnlineTaskClock
 from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
@@ -45,7 +49,7 @@ router = APIRouter(prefix="/api", tags=["chat"])
 async def _build_content(db: AsyncSession, data: SendMessageRequest, sender: User) -> str:
     """Build the stored content string for each message type."""
     if data.msg_type == "text":
-        if not data.content:
+        if not data.content or not data.content.strip():
             raise HTTPException(400, "content is required for text message")
         return redact_chat_text(data.content)
     if data.msg_type in ("image", "video"):
@@ -142,19 +146,41 @@ async def get_incoming_message(
     return {"code": 200, "data": message.to_dict() | {"user_id": message.sender_id}}
 
 
+@router.get("/chat/policy/{peer_id}")
+async def chat_policy(peer_id: int, response: Response,
+                      user: User = Depends(current_user_readonly),
+                      db: AsyncSession = Depends(get_db_readonly, scope="function")):
+    response.headers['Cache-Control'] = 'no-store'
+    peer = await db.scalar(select(User).where(User.user_id == peer_id))
+    free = bool(peer and peer_id not in (user.user_id, SYSTEM_USER_ID)
+                and await free_host_chat_limit(db, user, peer) is not None)
+    media = free and not await pair_is_blocked(db, user.user_id, peer_id) and (
+        await can_continue_chat(db, user.user_id, peer_id, for_media=True))
+    return {'code': 200, 'data': {'free_chat': free, 'media_allowed': media}}
+
+
+@router.post("/chat/send-free")
 @router.post("/chat/send")
 async def send_message(
     data: SendMessageRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Send a one-to-one chat message (text/image/video/gift/gift_request)."""
+    require_free = request.url.path.endswith('/send-free')
+    if require_free and (data.call_id is not None or data.msg_type not in CHAT_TYPES):
+        return {'code': UNAVAILABLE}
     if data.receiver_id == user.user_id:
         raise HTTPException(400, "cannot send message to yourself")
+    if data.receiver_id == SYSTEM_USER_ID:
+        return {'code': UNAVAILABLE}
 
     if await are_paired(db, user.user_id, data.receiver_id):
         raise HTTPException(400, 'Cannot message your own identities')
+    if await pair_is_blocked(db, user.user_id, data.receiver_id):
+        return {'code': UNAVAILABLE}
     content = await _build_content(db, data, user)
     if data.msg_type == "gift_request":
         recipient = await db.scalar(select(User).where(User.user_id == data.receiver_id))
@@ -197,6 +223,8 @@ async def send_message(
     receiver_id = data.receiver_id
     receiver = None
     anchor_income = 0
+    if require_free and user.is_review:
+        return {'code': UNAVAILABLE}
     if not call_active and not user.is_review:
         # Lock both wallets in a stable order; only ordinary users pay to message.
         wallets = {}
@@ -207,7 +235,15 @@ async def send_message(
             wallets[wallet_id] = wallet
         user = wallets[sender_id]
         receiver = wallets[receiver_id]
-        if not user.is_anchor:
+        limit = (await free_host_chat_limit(db, user, receiver)
+                 if data.msg_type in CHAT_TYPES else None)
+        if require_free and limit is None:
+            return {'code': UNAVAILABLE}
+        if limit is not None:
+            code = await free_message_rejection(db, sender_id, receiver_id, data.msg_type, limit)
+            if code is not None:
+                return {'code': code}
+        elif not user.is_anchor:
             if (user.chat_card_num or 0) > 0:
                 user.chat_card_num -= 1
                 await add_transaction(user, -1, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_CHAT, db=db)

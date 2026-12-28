@@ -52,3 +52,11 @@ class ChatMessage(Base):
             "content": content,
             "timestamp": self.created_time,
         }
+
+
+class ChatIntroduction(Base):
+    """A free first-contact allowance consumed once for an ordered user pair."""
+    __tablename__ = 'chat_introductions'
+    sender_id = Column(Integer, primary_key=True)
+    receiver_id = Column(Integer, primary_key=True)
+    created_time = Column(Integer, nullable=False, index=True)
