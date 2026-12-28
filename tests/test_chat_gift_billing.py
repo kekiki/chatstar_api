@@ -779,10 +779,10 @@ def test_paid_gift_to_ai_anchor_returns_same_message_as_history(billing_api):
     api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)
 
 
-def _enable_free_chat(api, limit=3):
+def _enable_free_chat(api, value='1'):
     api.query("UPDATE app_users SET package_name='com.chatstar.kekiki', balance=0 WHERE user_id=10")
     api.query("INSERT INTO app_config (package_name, key, value) VALUES (?, ?, ?)",
-              ('com.chatstar.kekiki', 'free_host_chat_daily_limit_v2', str(limit)))
+              ('com.chatstar.kekiki', 'free_host_chat_enabled_v2', value))
 
 
 def _send_chat(api, to, sender=10, *, kind='text', protected=True):
@@ -794,46 +794,63 @@ def _send_chat(api, to, sender=10, *, kind='text', protected=True):
 
 
 @pytest.mark.parametrize('cards', [0, 1])
-def test_free_real_chat_first_contact_reply_and_wallet(billing_api, cards):
+def test_real_chat_text_is_free_without_reply_or_daily_contact_cap(billing_api, cards):
     api = billing_api
     _enable_free_chat(api)
     api.query('UPDATE app_users SET chat_card_num=? WHERE user_id=10', (cards,))
+    for peer in range(31, 35):
+        api.query('INSERT INTO app_users (user_id, is_anchor, is_real) VALUES (?, 1, 1)', (peer,))
     policy = api.client.get('/api/chat/policy/30')
     assert policy.headers['cache-control'] == 'no-store'
     assert policy.json()['data'] == {'free_chat': True, 'media_allowed': False}
-    assert _send_chat(api, 30, kind='image') == 2412
-    assert _send_chat(api, 30) == 200
-    assert _send_chat(api, 30, protected=False) == 2410  # legacy route cannot bypass
-    assert _send_chat(api, 10, sender=30, kind='image') == 2412
-    assert _send_chat(api, 10, sender=30) == 200
-    assert api.client.get('/api/chat/policy/30').json()['data']['media_allowed'] is True
-    assert _send_chat(api, 30) == 200
-    assert _send_chat(api, 30, kind='image') == 200
+    for peer in range(30, 35):
+        assert _send_chat(api, peer) == 200
+    for protected in (True, False):
+        assert _send_chat(api, 30, protected=protected) == 200
+    assert api.query('SELECT COUNT(*) FROM chat_messages WHERE sender_id=10') == [(7,)]
     assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id=10') == [(0, cards)]
     assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
-    assert api.query('SELECT sender_id, receiver_id FROM chat_introductions') == [(10, 30)]
     api.chat_reply.assert_not_awaited()
 
 
-def test_free_chat_daily_limit_mutual_follow_and_blocks(billing_api):
+@pytest.mark.parametrize('consent', ['mutual_follow', 'reply'])
+def test_free_chat_images_require_vip_or_host_and_contact_consent_video_disabled(billing_api, consent):
     api = billing_api
     _enable_free_chat(api)
-    for host in (31, 32, 33, 34):
-        api.query('INSERT INTO app_users (user_id, is_anchor, is_real) VALUES (?, 1, 1)', (host,))
-    for peer in (30, 31, 32):
-        assert _send_chat(api, peer) == 200
-    assert _send_chat(api, 33) == 2411
-    # One-way or duplicate follow does not bypass the limit.
-    api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (10,33), (10,33)')
-    assert _send_chat(api, 33) == 2411
-    api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (33,10)')
-    assert _send_chat(api, 33) == 200
-    api.query('INSERT INTO app_user_blocks (user_id, block_user_id) VALUES (33,10)')
-    assert _send_chat(api, 33) == 2414
-    # A new UTC day restores the new-contact quota, not another unpaid greeting.
-    api.query('UPDATE chat_introductions SET created_time = created_time - 86400')
-    assert _send_chat(api, 30) == 2410
-    assert _send_chat(api, 34) == 200
+    assert _send_chat(api, 30, kind='image') == 2412
+    assert _send_chat(api, 30) == 200
+    assert _send_chat(api, 10, sender=30, kind='image') == 2412
+    if consent == 'reply':
+        api.query("""INSERT INTO chat_messages (sender_id, receiver_id, msg_type, content, replay_on_reconnect)
+                      VALUES (30, 10, 'text', 'auto response', 1)""")
+        assert _send_chat(api, 30, kind='image') == 2412
+        assert _send_chat(api, 10, sender=30) == 200
+    else:
+        api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (10,30), (10,30)')
+        assert _send_chat(api, 30, kind='image') == 2412  # duplicates are not mutual
+        api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (30,10)')
+    assert api.client.get('/api/chat/policy/30').json()['data']['media_allowed'] is True
+    for protected in (True, False):
+        assert _send_chat(api, 30, kind='image', protected=protected) == 2415
+        assert _send_chat(api, 10, sender=30, kind='video', protected=protected) == 2414
+    api.query("UPDATE app_users SET vip_expire_time=unixepoch()+3600 WHERE user_id=10")
+    assert _send_chat(api, 30, kind='image') == 200
+    assert _send_chat(api, 10, sender=30, kind='image') == 200
+    assert _send_chat(api, 30, kind='video') == 2414
+    api.query("UPDATE app_users SET vip_expire_time=unixepoch()-1 WHERE user_id=10")
+    assert _send_chat(api, 30, kind='image') == 2415
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+
+
+@pytest.mark.parametrize('blocker, blocked', [(10, 30), (30, 10)])
+def test_free_text_respects_blocks_in_both_directions(billing_api, blocker, blocked):
+    api = billing_api
+    _enable_free_chat(api)
+    api.query('INSERT INTO app_user_blocks (user_id, block_user_id) VALUES (?,?)', (blocker, blocked))
+    assert _send_chat(api, 30) == 2414
+    assert _send_chat(api, 10, sender=30, protected=False) == 2414
+    assert api.query('SELECT COUNT(*) FROM chat_messages') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
 
 
 def test_free_chat_fail_closed_legacy_and_ai_unchanged(billing_api):
@@ -845,33 +862,28 @@ def test_free_chat_fail_closed_legacy_and_ai_unchanged(billing_api):
     assert api.query('SELECT chat_card_num FROM app_users WHERE user_id=10') == [(1,)]
     assert _send_chat(api, 20, protected=False) == 200  # AI chat is a separate legacy flow
     assert api.query('SELECT chat_card_num FROM app_users WHERE user_id=10') == [(0,)]
-    assert api.query('SELECT COUNT(*) FROM chat_introductions') == [(0,)]
     api.chat_reply.assert_awaited_once()
+    api.query("UPDATE app_config SET value='0'")
+    assert _send_chat(api, 30) == 2414  # a stale free composer cannot charge by accident
+    assert api.client.get('/api/chat/policy/30').json()['data']['free_chat'] is False
+    assert api.query('SELECT COUNT(*) FROM app_transactions WHERE user_id=10') == [(1,)]
 
 
-def test_free_chat_ignores_automated_replies_and_limits_message_bursts(billing_api):
-    api = billing_api
-    _enable_free_chat(api)
-    assert _send_chat(api, 30) == 200
-    api.query("""INSERT INTO chat_messages (sender_id, receiver_id, msg_type, content, replay_on_reconnect)
-                  VALUES (30, 10, 'text', 'auto response', 1)""")
-    assert _send_chat(api, 30) == 2410
-    assert _send_chat(api, 10, sender=30) == 200
-    for _ in range(19):
-        assert _send_chat(api, 30) == 200
-    assert _send_chat(api, 30) == 2413
-
-
-def test_parallel_first_contacts_cannot_overspend_the_allowance(billing_api):
+def test_parallel_free_text_cannot_bypass_burst_guard_and_window_reopens(billing_api):
     from concurrent.futures import ThreadPoolExecutor
 
     api = billing_api
-    _enable_free_chat(api, limit=1)
+    _enable_free_chat(api)
     api.query('INSERT INTO app_users (user_id, is_anchor, is_real) VALUES (31,1,1)')
+    for _ in range(19):
+        assert _send_chat(api, 30) == 200
     with ThreadPoolExecutor(max_workers=2) as pool:
         codes = sorted(pool.map(lambda host: _send_chat(api, host), (30, 31)))
-    assert codes == [200, 2411]
-    assert api.query('SELECT COUNT(*) FROM chat_introductions') == [(1,)]
+    assert codes == [200, 2413]
+    assert _send_chat(api, 30, protected=False) == 2413
+    assert api.query('SELECT COUNT(*) FROM chat_messages WHERE sender_id=10') == [(20,)]
+    api.query('UPDATE chat_messages SET created_time = created_time - 61')
+    assert _send_chat(api, 31) == 200
     assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
 
 
@@ -883,4 +895,3 @@ def test_gifts_still_debit_diamonds_when_free_chat_is_enabled(billing_api):
     assert response.json()['code'] == 200
     assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id=10') == [(5, 1)]
     assert api.query('SELECT amount FROM app_transactions WHERE user_id=10') == [(-15,)]
-    assert api.query('SELECT COUNT(*) FROM chat_introductions') == [(0,)]

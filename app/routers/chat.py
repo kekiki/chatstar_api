@@ -18,7 +18,7 @@ from app.host_identity import are_paired
 from app.host_settlement import HOST_EXIT_STATES, host_status, host_status_not_in
 from app.activity import track_user_activity
 from app.chat_access import (
-    CHAT_TYPES, UNAVAILABLE, can_continue_chat, free_host_chat_limit,
+    CHAT_TYPES, UNAVAILABLE, can_send_chat_media, free_host_chat_enabled,
     free_message_rejection, pair_is_blocked,
 )
 from app.chat_delivery import (
@@ -153,9 +153,9 @@ async def chat_policy(peer_id: int, response: Response,
     response.headers['Cache-Control'] = 'no-store'
     peer = await db.scalar(select(User).where(User.user_id == peer_id))
     free = bool(peer and peer_id not in (user.user_id, SYSTEM_USER_ID)
-                and await free_host_chat_limit(db, user, peer) is not None)
+                and await free_host_chat_enabled(db, user, peer))
     media = free and not await pair_is_blocked(db, user.user_id, peer_id) and (
-        await can_continue_chat(db, user.user_id, peer_id, for_media=True))
+        await can_send_chat_media(db, user.user_id, peer_id))
     return {'code': 200, 'data': {'free_chat': free, 'media_allowed': media}}
 
 
@@ -226,7 +226,7 @@ async def send_message(
     if require_free and user.is_review:
         return {'code': UNAVAILABLE}
     if not call_active and not user.is_review:
-        # Lock both wallets in a stable order; only ordinary users pay to message.
+        # Stable row locking serializes legacy billing and the free-chat burst guard.
         wallets = {}
         for wallet_id in sorted((sender_id, receiver_id)):
             wallet = await locked_wallet(db, wallet_id)
@@ -235,12 +235,11 @@ async def send_message(
             wallets[wallet_id] = wallet
         user = wallets[sender_id]
         receiver = wallets[receiver_id]
-        limit = (await free_host_chat_limit(db, user, receiver)
-                 if data.msg_type in CHAT_TYPES else None)
-        if require_free and limit is None:
+        free_chat = data.msg_type in CHAT_TYPES and await free_host_chat_enabled(db, user, receiver)
+        if require_free and not free_chat:
             return {'code': UNAVAILABLE}
-        if limit is not None:
-            code = await free_message_rejection(db, sender_id, receiver_id, data.msg_type, limit)
+        if free_chat:
+            code = await free_message_rejection(db, user, receiver_id, data.msg_type)
             if code is not None:
                 return {'code': code}
         elif not user.is_anchor:

@@ -8,7 +8,6 @@ from app.models import (
     AndroidAcquisition, Call, ChatMessage, DailyUserActivity, HostApplication, Media, TaskRecord,
     User, UserBlock, UserFollow, UserLike, UserReport,
 )
-from app.models.message import ChatIntroduction
 from app.models.task import DailyTaskOnlineTime
 from app.profile_album import album_filter, remember_existing_album_item
 from app.security.android_restore import revoke_restore_key
@@ -72,8 +71,6 @@ async def remove_account(db, user, host):
     await db.execute(delete(DailyTaskOnlineTime).where(DailyTaskOnlineTime.user_id.in_(actor_ids)))
     await db.execute(delete(DailyUserActivity).where(DailyUserActivity.user_id.in_(actor_ids)))
     await db.execute(delete(ChatMessage).where(ChatMessage.sender_id.in_(actor_ids) | ChatMessage.receiver_id.in_(actor_ids)))
-    await db.execute(delete(ChatIntroduction).where(
-        ChatIntroduction.sender_id.in_(actor_ids) | ChatIntroduction.receiver_id.in_(actor_ids)))
     await db.execute(delete(Call).where(Call.user_id.in_(actor_ids) | Call.anchor_id.in_(actor_ids)))
     await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))
     await db.execute(delete(UserReport).where(UserReport.user_id.in_(actor_ids) | UserReport.report_user_id.in_(actor_ids)))
