@@ -428,39 +428,104 @@ def test_ai_anchor_keeps_chat_and_paid_gift_auto_replies(billing_api):
     api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)
 
 
-def test_solicitation_can_select_real_anchor(billing_api):
+def test_solicitation_excludes_offline_real_anchor_even_with_push(billing_api, monkeypatch):
+    from app import android_push
     from app.routers.chat import _pick_random_anchor
 
-    async def pick_with_ai_anchor_excluded():
-        async with billing_api.sessions() as db:
-            return await _pick_random_anchor(db, 10, {20})
+    api = billing_api
+    monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
+    api.query("UPDATE app_users SET firebase_token = 'device-token' WHERE user_id = 30")
 
-    anchor = billing_api.client.portal.call(pick_with_ai_anchor_excluded)
-    assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+    async def pick(recent=()):
+        async with api.sessions() as db:
+            return await _pick_random_anchor(db, 10, set(recent))
+
+    assert api.client.portal.call(pick).user_id == 20
+    assert api.client.portal.call(pick, {20}) is None
+
+    with api.connect(30) as anchor_socket:
+        anchor_socket.send_json({"action": "ping"})
+        assert anchor_socket.receive_json()["event"] == "error"
+        anchor = api.client.portal.call(pick, {20})
+        assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+        api.query("UPDATE app_users SET login_session_id = 'replaced' WHERE user_id = 30")
+        assert api.client.portal.call(pick, {20}) is None  # A superseded socket is not online.
+        assert api.client.portal.call(pick).user_id == 20
+        api.query("UPDATE app_users SET login_session_id = 'fixture' WHERE user_id = 30")
+        api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+            SELECT id, user_id, 'US', 'English', 'exiting', '2026-12-26 00:00:00' FROM app_users WHERE user_id = 30""")
+        assert api.client.portal.call(pick, {20}) is None  # Exit overrides a live socket.
 
 
-@pytest.mark.parametrize("anchor_id, online", [(30, True), (30, False), (20, True)])
-def test_real_anchor_solicitation_is_live_only(billing_api, monkeypatch, anchor_id, online):
+@pytest.mark.parametrize("changed", ["disconnect", "exiting"])
+def test_real_anchor_opener_is_dropped_if_eligibility_changes_during_generation(billing_api, monkeypatch, changed):
+    from app.models import User
+    from app.routers import chat
+
+    api = billing_api
+    sender_online = True
+    monkeypatch.setattr(chat.ws_manager, "is_session_online", lambda uid, sid: sender_online)
+    send = AsyncMock()
+    monkeypatch.setattr(chat, "send_live_chat_text", send)
+
+    async def generate(**_):
+        nonlocal sender_online
+        if changed == "disconnect":
+            sender_online = False
+        else:
+            api.query("UPDATE host_applications SET status = 'exiting' WHERE user_id = 30")
+        return "Hello!"
+
+    ai = AsyncMock(side_effect=generate)
+    monkeypatch.setattr(chat.ai_client, "chat_endpoint", ai)
+    api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+        SELECT id, user_id, 'US', 'English', 'active', '2026-12-26 00:00:00' FROM app_users WHERE user_id = 30""")
+
+    async def send_opener():
+        async with api.sessions() as db:
+            anchor = await db.scalar(select(User).where(User.user_id == 30))
+            return await chat._send_solicit_message(db, anchor, 10)
+
+    assert api.client.portal.call(send_opener) is False
+    ai.assert_awaited_once()
+    send.assert_not_awaited()
+    assert api.query("SELECT id FROM chat_messages") == []
+
+
+@pytest.mark.parametrize("anchor_id, sender_online, online", [(30, True, True), (30, True, False),
+                                                           (30, False, True), (20, False, True)])
+def test_real_anchor_solicitation_is_live_only(billing_api, monkeypatch, anchor_id, sender_online, online):
     from app.models import User
     from app.routers import chat
 
     api = billing_api
     text = "Hello, want to chat?"
     api.query("UPDATE app_users SET nickname = 'Host' WHERE user_id = ?", (anchor_id,))
-    monkeypatch.setattr(chat.ai_client, "chat_endpoint", AsyncMock(return_value=text))
+    ai = AsyncMock(return_value=text)
+    monkeypatch.setattr(chat.ai_client, "chat_endpoint", ai)
 
     async def send_opener():
         async with api.sessions() as db:
             anchor = await db.scalar(select(User).where(User.user_id == anchor_id))
             return await chat._send_solicit_message(db, anchor, 10)
 
-    with api.connect(10) if online else nullcontext() as ws:
+    with (
+        api.connect(30) if sender_online else nullcontext() as anchor_socket,
+        api.connect(10) if online else nullcontext() as ws,
+    ):
+        if anchor_socket is not None:
+            anchor_socket.send_json({"action": "ping"})
+            assert anchor_socket.receive_json()["event"] == "error"
         if ws is not None:
             ws.send_json({"action": "ping"})
             assert ws.receive_json()["event"] == "error"
 
-        assert api.client.portal.call(send_opener) is online
-        if ws is not None:
+        if anchor_id == 30 and not sender_online:
+            assert api.client.portal.call(send_opener) is False
+            ai.assert_not_awaited()
+        else:
+            assert api.client.portal.call(send_opener) is online
+        if ws is not None and (anchor_id == 20 or sender_online):
             push = ws.receive_json()
             assert push["event"] == "ws_event_send_chat_message"
             data = push["data"]

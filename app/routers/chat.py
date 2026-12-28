@@ -15,7 +15,7 @@ from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
-from app.host_settlement import host_status
+from app.host_settlement import HOST_EXIT_STATES, host_status, host_status_not_in
 from app.activity import track_user_activity
 from app.chat_delivery import (
     deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
@@ -404,25 +404,27 @@ async def _user_replied_today(db: AsyncSession, user_id: int) -> bool:
 
 
 async def _pick_random_anchor(db: AsyncSession, user_id: int, recent_anchor_ids: set) -> Optional[User]:
-    """随机选取一位主播（含真人主播），避开近期已发过的。"""
-    conds = [User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id]
+    """随机选取 AI 主播或当前在线的真人主播，避开近期已发过的。"""
+    query = select(User).where(
+        User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id,
+        host_status_not_in(User, HOST_EXIT_STATES),
+        or_(User.is_real.is_(False), User.user_id.in_(ws_manager.online_user_ids())),
+    ).order_by(func.random()).limit(1)
     if recent_anchor_ids:
-        conds.append(User.user_id.not_in(recent_anchor_ids))
-    result = await db.execute(select(User).where(*conds).order_by(func.random()).limit(1))
-    anchor = result.scalars().first()
-    if anchor or not recent_anchor_ids:
-        return anchor
-    # # 候选不足时放宽"近期已发"限制
-    # result = await db.execute(
-    #     select(User)
-    #     .where(User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id)
-    #     .order_by(func.random())
-    #     .limit(1)
-    # )
-    # return result.scalars().first()
+        query = query.where(User.user_id.not_in(recent_anchor_ids))
+    while True:
+        anchor = await db.scalar(query)
+        if anchor is None or not anchor.is_real:
+            return anchor
+        if ws_manager.is_session_online(anchor.user_id, anchor.login_session_id):
+            return anchor
+        # A stale or disconnected socket should not prevent picking another candidate.
+        query = query.where(User.user_id != anchor.user_id)
 
 
 async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) -> bool:
+    if anchor.is_real and not ws_manager.is_session_online(anchor.user_id, anchor.login_session_id):
+        return False
     text = await ai_client.chat_endpoint(
         content=random.choice(SOLICIT_OPENERS),
         lang_code=anchor.language_code,
@@ -433,6 +435,14 @@ async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) ->
         return False
 
     if anchor.is_real:
+        # Generation takes time: recheck both eligibility and the original login before sending.
+        eligible_session = await db.scalar(select(User.login_session_id).where(
+            User.id == anchor.id, User.user_id == anchor.user_id,
+            User.is_anchor.is_(True), User.is_real.is_(True), User.is_review.is_(False),
+            host_status_not_in(User, HOST_EXIT_STATES),
+        ))
+        if eligible_session != anchor.login_session_id or not ws_manager.is_session_online(anchor.user_id, eligible_session):
+            return False
         return await send_live_chat_text(anchor.user_id, user_id, text, sender_nickname=anchor.nickname)
 
     await send_chat_message(db=db, sender_id=anchor.user_id, receiver_id=user_id, msg_type='text', content=text)
