@@ -7,7 +7,7 @@ from app.database import Base
 class HostBookingSlot(Base):
     __tablename__ = 'host_booking_slots'
     __table_args__ = (
-        CheckConstraint('minutes IN (5, 10)', name='ck_host_booking_slot_minutes'),
+        CheckConstraint('minutes IN (3, 5, 10)', name='ck_host_booking_slot_minutes'),
         CheckConstraint("status IN ('open', 'closed', 'reserved')", name='ck_host_booking_slot_status'),
         Index('ix_host_booking_slots_owner_start', 'host_id', 'starts_at'),
         Index('ix_host_booking_slots_status_start', 'status', 'starts_at'),

@@ -67,6 +67,45 @@ AsyncSessionLocal = async_sessionmaker(
 Base = declarative_base()
 
 
+def _upgrade_host_booking_slot_duration(sync_conn) -> None:
+    """Allow the 3-minute pilot duration on an existing schedule table."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    if not inspector.has_table('host_booking_slots'):
+        return
+    constraints = inspector.get_check_constraints('host_booking_slots')
+    old = next((item for item in constraints
+                if item.get('name') == 'ck_host_booking_slot_minutes'
+                and '5, 10' in (item.get('sqltext') or '')), None)
+    if old is None:
+        return
+    if sync_conn.dialect.name == 'postgresql':
+        sync_conn.execute(text('ALTER TABLE host_booking_slots DROP CONSTRAINT IF EXISTS ck_host_booking_slot_minutes'))
+        sync_conn.execute(text(
+            'ALTER TABLE host_booking_slots ADD CONSTRAINT ck_host_booking_slot_minutes '
+            'CHECK (minutes IN (3, 5, 10))'
+        ))
+        return
+    if sync_conn.dialect.name != 'sqlite':
+        return
+    # SQLite cannot alter a CHECK constraint. Rebuild this additive table while
+    # preserving existing rows and the same named indexes.
+    from app.models.host_booking_slot import HostBookingSlot
+
+    for index in inspector.get_indexes('host_booking_slots'):
+        name = index.get('name')
+        if name:
+            sync_conn.execute(text(f' DROP INDEX IF EXISTS "{name}"'.lstrip()))
+    sync_conn.execute(text('ALTER TABLE host_booking_slots RENAME TO host_booking_slots_old'))
+    HostBookingSlot.__table__.create(sync_conn)
+    sync_conn.execute(text(
+        'INSERT INTO host_booking_slots (id, host_id, starts_at, minutes, status, source) '
+        'SELECT id, host_id, starts_at, minutes, status, source FROM host_booking_slots_old'
+    ))
+    sync_conn.execute(text('DROP TABLE host_booking_slots_old'))
+
+
 def _upgrade_pay_orders(sync_conn) -> None:
     """Lightweight startup migration: add Google Play columns to existing tables.
 
@@ -410,6 +449,7 @@ async def init_db_tables():
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_host_booking_slot_duration)
         await conn.run_sync(_upgrade_task_audience)
         await conn.run_sync(_upgrade_host_task_timezone)
         await conn.run_sync(_upgrade_package_payment_channels)

@@ -32,7 +32,7 @@ def eligible_host():
 class SlotTime(BaseModel):
     model_config = ConfigDict(extra='forbid')
     starts_at: AwareDatetime
-    minutes: Literal[5, 10]
+    minutes: Literal[3, 5, 10]
 
 
 class Batch(BaseModel):

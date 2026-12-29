@@ -74,10 +74,10 @@ def test_defaults_and_unbookable_inventory_do_not_display_a_booking_banner(opera
 
 def test_booking_banner_is_first_only_when_the_reservation_adapter_returns_inventory(operations_api):
     api = operations_api
-    api.state.slots = (api.slot('late', 200), api.slot('too-soon', 30), api.slot('first', 120))
+    api.state.slots = (api.slot('late', 200), api.slot('three', 160, 3, 10800), api.slot('too-soon', 30), api.slot('first', 120))
     data = api.get()
     assert data['cards'] == ['booking', 'recruitment']
-    assert [item['id'] for item in data['slots']] == ['first', 'late']
+    assert [item['id'] for item in data['slots']] == ['first', 'three', 'late']
     assert data['slots'][0]['price_diamonds'] == 18000
     api.configure({'booking_enabled': True, 'recruitment_enabled': False})
     assert api.get()['cards'] == ['booking']

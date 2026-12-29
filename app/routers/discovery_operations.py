@@ -98,7 +98,7 @@ async def discovery_operations(response: Response, db: DB, viewer: Viewer,
         cutoff = datetime.now(timezone.utc) + LEAD
         for slot in sorted((item for item in inventory if item.starts_at.tzinfo is not None),
                            key=lambda item: item.starts_at):
-            if (slot.starts_at < cutoff or slot.minutes not in (5, 10) or slot.price_diamonds <= 0
+            if (slot.starts_at < cutoff or slot.minutes not in (3, 5, 10) or slot.price_diamonds <= 0
                     or not slot.id or not slot.host_name.strip()):
                 continue
             slots.append({'id': slot.id, 'host_name': slot.host_name,

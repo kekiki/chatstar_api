@@ -93,12 +93,12 @@ def data(result):
 def test_schedule_updates_public_inventory_and_uses_hosts_current_price(schedule):
     s = schedule
     assert 'booking' not in banner(s)['cards']
-    first, = data(s.client.post(s.own, json=slot()))['slots']
+    first, = data(s.client.post(s.own, json=slot(duration=3)))['slots']
     assert first['source'] == 'host'
     public = banner(s)
     assert public['cards'] == ['booking', 'recruitment']
     assert public['slots'][0] == {'id': first['id'], 'host_name': 'Luna',
-                                  'starts_at': first['starts_at'], 'minutes': 5, 'price_diamonds': 24000}
+                                  'starts_at': first['starts_at'], 'minutes': 3, 'price_diamonds': 14400}
     for account in (1, 4, 6):
         assert 'booking' not in banner(s, account)['cards']
 
@@ -135,7 +135,7 @@ def test_ownership_eligibility_reservations_and_disabled_rollout(schedule, monke
     assert s.client.get(s.admin, headers=s.token, params={'package': 'other-app'}).status_code == 404
     for account in (3, 4, 5, 7):
         assert s.client.post(s.own, headers=s.auth(account), json=slot()).status_code == 403
-    for params in [slot(30), slot(120, 7), {'starts_at': slot()['starts_at'][:-6], 'minutes': 5}]:
+    for params in [slot(30), slot(120, 7), slot(120, 4), {'starts_at': slot()['starts_at'][:-6], 'minutes': 5}]:
         assert s.client.post(s.own, json=params).status_code == 422
     first, = data(s.client.post(s.own, json=slot()))['slots']
     api = s.own + '/' + first['id']
