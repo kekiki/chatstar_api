@@ -21,7 +21,10 @@ def operations_api(monkeypatch, tmp_path):
 
     engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "operations.sqlite"}')
     db_factory = async_sessionmaker(engine)
-    state = SimpleNamespace(slots=(), package='com.chatstar.kekiki')
+    state = SimpleNamespace(slots=(), package='com.chatstar.kekiki',
+                           viewer=SimpleNamespace(package_name='com.chatstar.kekiki',
+                                                  is_review=False, is_anchor=False,
+                                                  last_app_version=None))
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -43,14 +46,15 @@ def operations_api(monkeypatch, tmp_path):
     app = FastAPI(lifespan=lifespan)
     app.include_router(operations.router)
     app.dependency_overrides[operations.get_db_readonly] = db
-    app.dependency_overrides[operations.current_user_readonly] = lambda: SimpleNamespace(package_name=state.package)
+    app.dependency_overrides[operations.current_user_readonly] = lambda: state.viewer
     with TestClient(app) as client:
-        def get(*, production_inventory=False):
+        def get(*, production_inventory=False, app_version=None):
+            state.viewer.package_name = state.package
             if production_inventory:
                 app.dependency_overrides.pop(operations.bookable_slots, None)
             else:
                 app.dependency_overrides[operations.bookable_slots] = lambda: state.slots
-            result = client.get('/api/discovery/operations')
+            result = client.get('/api/discovery/operations', headers={'X-App-Version': app_version} if app_version else None)
             assert result.status_code == 200, result.text
             assert result.headers['cache-control'] == 'no-store'
             return result.json()['data']
@@ -103,3 +107,32 @@ def test_only_enabled_safe_contacts_for_the_authenticated_app_are_public(operati
 
     api.state.package = 'unconfigured-app'
     assert api.get() == {'cards': [], 'slots': [], 'contacts': []}
+
+
+def test_generic_banners_filter_by_enabled_version_host_visibility_and_review(operations_api):
+    api = operations_api
+    api.configure({'banners': [
+        {'id': 'old', 'sort': 2, 'background_url': 'https://cdn.example/old.webp',
+         'title': 'Old', 'link_url': 'https://example/old', 'enabled': True,
+         'start_version': '1.0.2', 'host_visible': True},
+        {'id': 'first', 'sort': 1, 'background_url': 'https://cdn.example/first.webp',
+         'title': 'First', 'link_url': 'https://example/first', 'enabled': True,
+         'start_version': '0', 'host_visible': False},
+        {'id': 'off', 'sort': 0, 'background_url': 'https://cdn.example/off.webp',
+         'title': 'Off', 'link_url': 'https://example/off', 'enabled': False},
+        {'id': 'bad', 'sort': 0, 'background_url': 'javascript:bad',
+         'title': 'Bad', 'link_url': 'https://example/bad', 'enabled': True},
+    ]})
+    assert [banner['id'] for banner in api.get(app_version='1.0.1')['banners']] == ['first']
+    api.state.viewer.is_anchor = True
+    assert [banner['id'] for banner in api.get(app_version='1.0.2')['banners']] == ['old']
+
+def test_generic_banner_response_is_empty_for_review_and_requires_http_urls(operations_api):
+    api = operations_api
+    api.configure({'banners': [
+        {'id': 'review', 'background_url': 'https://cdn.example/banner.webp',
+         'title': 'Review hidden', 'link_url': 'https://example.test',
+         'enabled': True, 'start_version': '0'},
+    ]})
+    api.state.viewer.is_review = True
+    assert api.get()['banners'] == []

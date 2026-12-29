@@ -1,11 +1,12 @@
-"""One operations placement, not a generic ads or booking service."""
+"""Discovery-page operations placements and configurable full-width banners."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import re
 from typing import Annotated
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Header, Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +20,9 @@ router = APIRouter(prefix='/api/discovery', tags=['discovery'])
 CONFIG_KEY = 'discovery_operations_v2'
 DEFAULT_PACKAGE = 'com.chatstar.kekiki'
 DEFAULT_EMAIL = 'nilingqi623@gmail.com'
+MAX_BANNERS = 20
+MAX_URL_LENGTH = 8192
+MAX_TITLE_LENGTH = 120
 DB = Annotated[AsyncSession, Depends(get_db_readonly, scope='function')]
 Viewer = Annotated[User, Depends(current_user_readonly)]
 CONTACT_PATTERNS = {
@@ -26,6 +30,7 @@ CONTACT_PATTERNS = {
     'whatsapp': re.compile(r'\+[1-9][0-9]{7,14}'),
     'telegram': re.compile(r'[A-Za-z][A-Za-z0-9_]{4,31}'),
 }
+VERSION_PATTERN = re.compile(r'^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,3}$')
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,42 @@ class BookableSlot:
     starts_at: datetime
     minutes: int
     price_diamonds: int
+
+
+def _http_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if len(value) > MAX_URL_LENGTH or any(ord(char) < 32 for char in value):
+        return None
+    parsed = urlsplit(value)
+    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+        return None
+    return value
+
+
+def _version(value: object) -> tuple[int, ...] | None:
+    if value is None:
+        return (0,)
+    text = str(value).strip()
+    if not text or text == '0':
+        return (0,)
+    if not VERSION_PATTERN.fullmatch(text):
+        return None
+    return tuple(int(part) for part in text.split('.'))
+
+
+def _version_at_least(current: object, start: object) -> bool:
+    required = _version(start)
+    if required is None:
+        return False
+    if required == (0,):
+        return True
+    actual = _version(current)
+    if actual is None or actual == (0,):
+        return False
+    width = max(len(actual), len(required))
+    return actual + (0,) * (width - len(actual)) >= required + (0,) * (width - len(required))
 
 
 async def bookable_slots(db: DB, viewer: Viewer) -> tuple[BookableSlot, ...]:
@@ -57,6 +98,8 @@ def operations_settings(raw: str | None, package_name: str) -> dict:
     if raw is None:
         if package_name != DEFAULT_PACKAGE:
             return {}
+        # Keep the legacy default for old app versions. The first save in the
+        # new admin Banner editor writes a `banners` key and takes over fully.
         return {'recruitment_enabled': True, 'booking_enabled': True,
                 'contacts': [{'kind': 'email', 'value': DEFAULT_EMAIL, 'enabled': True}]}
     try:
@@ -83,14 +126,55 @@ def public_contacts(settings: dict) -> list[dict]:
     return list(contacts.values())
 
 
+def public_banners(settings: dict, viewer: Viewer, app_version: str | None = None) -> list[dict]:
+    configured = settings.get('banners')
+    if not isinstance(configured, list) or getattr(viewer, 'is_review', False):
+        return []
+    result = []
+    for index, banner in enumerate(configured[:MAX_BANNERS]):
+        if not isinstance(banner, dict) or banner.get('enabled') is not True:
+            continue
+        if getattr(viewer, 'is_anchor', False) and banner.get('host_visible') is not True:
+            continue
+        title = banner.get('title')
+        background_url = _http_url(banner.get('background_url'))
+        link_url = _http_url(banner.get('link_url'))
+        if (not isinstance(title, str) or not title.strip() or len(title.strip()) > MAX_TITLE_LENGTH
+                or background_url is None or link_url is None
+                or not _version_at_least(app_version or getattr(viewer, 'last_app_version', None),
+                                      banner.get('start_version', '0'))):
+            continue
+        try:
+            sort = int(banner.get('sort', index))
+        except (TypeError, ValueError):
+            sort = index
+        result.append({'id': str(banner.get('id') or f'banner-{index + 1}'),
+                       'sort': sort, 'background_url': background_url,
+                       'title': title.strip(), 'link_url': link_url})
+    result.sort(key=lambda item: (item['sort'], item['id']))
+    for banner in result:
+        banner.pop('sort', None)
+    return result
+
+
 @router.get('/operations')
 async def discovery_operations(response: Response, db: DB, viewer: Viewer,
-                               inventory: Annotated[tuple[BookableSlot, ...], Depends(bookable_slots)]):
+                               inventory: Annotated[tuple[BookableSlot, ...], Depends(bookable_slots)],
+                               app_version: Annotated[str | None, Header(alias='X-App-Version')] = None):
     response.headers['Cache-Control'] = 'no-store'
     raw = await db.scalar(select(AppConfig.value).where(
         AppConfig.package_name == viewer.package_name, AppConfig.key == CONFIG_KEY,
     ).order_by(AppConfig.id.desc()).limit(1))
     settings = operations_settings(raw, viewer.package_name)
+
+    # A saved `banners` list is the new generic placement configuration. It
+    # intentionally disables the old hard-coded booking/recruitment cards.
+    if 'banners' in settings:
+        return {'code': 200, 'data': {'banners': public_banners(settings, viewer, app_version),
+                                      'cards': [], 'contacts': [], 'slots': []}}
+
+    # Legacy response retained for already-installed app versions until the
+    # generic Banner configuration is saved in the admin console.
     contacts = public_contacts(settings) if settings.get('recruitment_enabled') is True else []
     cards = []
     slots = []
