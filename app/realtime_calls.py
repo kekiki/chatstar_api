@@ -101,13 +101,15 @@ class LiveKitConfig:
         parsed = urlsplit(self.url)
         url = urlunsplit(('https' if parsed.scheme == 'wss' else 'http', parsed.netloc,
                           parsed.path.rstrip('/') + '/twirp/livekit.RoomService/' + method, '', ''))
-        grant = {'roomCreate': True} if method == 'DeleteRoom' else {'roomAdmin': True, 'room': room}
+        grant = ({'roomList': True} if method == 'ListRooms' else
+                 {'roomCreate': True} if method == 'DeleteRoom' else {'roomAdmin': True, 'room': room})
         headers = {'Authorization': 'Bearer ' + self._token(grant)}
         start = time.perf_counter()
         status = error_type = None
         outcome = 'ok'
         try:
-            response = await self.client.post(url, headers=headers, json={'room': room, **data})
+            payload = {'names': [room]} if method == 'ListRooms' else {'room': room, **data}
+            response = await self.client.post(url, headers=headers, json=payload)
             status = response.status_code
             if status == 404:
                 outcome = 'not_found'
@@ -183,6 +185,9 @@ class RealtimeCall:
     price: int = 0
     is_match: bool = False
     payer_id: int = field(kw_only=True)
+    appointment_id: str | None = None
+    booking_media_seconds: float = 0
+    booking_last_verified: dt.datetime | None = None
     verifying_media: bool = False
     warmup_issued: bool = False
     caller_media_receipt: bool = False
@@ -276,14 +281,14 @@ class RealtimeCalls:
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
                      is_match: bool = False, caller_media_receipt: bool = False, allow_push: bool = False,
                      expected_sessions: tuple[str | None, str | None] | None = None,
-                     card_income_supported: bool = False) -> dict:
+                     card_income_supported: bool = False, appointment_id: str | None = None) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
                             price=price, is_match=is_match, payer_id=payer_id,
                             caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions,
-                            card_income_supported=card_income_supported)
+                            card_income_supported=card_income_supported, appointment_id=appointment_id)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
@@ -335,6 +340,8 @@ class RealtimeCalls:
         if state == 'payer_balance_insufficient' and user != call.payer:
             state = 'ended'
         data = {'call_id': call.id, 'state': state}
+        if call.appointment_id:
+            data['booking_prepaid'] = True
         if state == 'ringing' and user == call.callee:
             data.update(peer_id=call.caller, peer_name=call.caller_name, peer_avatar=call.caller_avatar)
             if user == call.payer and not call.is_match:
@@ -350,7 +357,7 @@ class RealtimeCalls:
             if call.payment is not None:
                 if user == call.payer:
                     data['payment'] = call.payment.to_wire(call.price, call.is_match)
-                else:
+                elif not call.appointment_id:
                     data['host_current_income'] = call.payment.host_current_income(call.price, call.is_match)
                     if (call.is_match and call.caller == call.payer
                             and call.payment.period == 1 and call.payment.free_seconds > 0
@@ -421,6 +428,9 @@ class RealtimeCalls:
     def accept(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
                *, callee_media_receipt: bool = False, card_income_supported: bool = False) -> None:
         if user != call.callee or call.state != 'ringing':
+            return
+        if call.appointment_id and not callee_media_receipt:
+            self.finish(call, 'unavailable', config, reason='booking_client_unsupported')
             return
         call.devices[user] = device
         if user == call.callee and call.callee != call.payer:
@@ -805,14 +815,17 @@ class RealtimeCalls:
                 # attempt is still visible in the room during the paid period.
                 paid_identities.update((user, participant['identity'])
                                        for user, participant in zip(users, confirmed))
-            # Both authenticated clients must receive media before the first debit.
+            # Both authenticated clients must receive media before starting the prepaid clock or debiting.
             advance('first_debit')
             payment = await self.meter.open(call.id, card_income_supported=call.card_income_supported)
             if call.state != 'accepted':
                 return
             if payment is None:
-                self.finish(call, 'payer_balance_insufficient', config, reason=phase)
+                self.finish(call, 'media_failed' if call.appointment_id else 'payer_balance_insufficient',
+                            config, reason='booking_media_not_connected' if call.appointment_id else phase)
                 return
+            if call.appointment_id:
+                call.booking_last_verified = now()
             advance('payment_acknowledgement')
             await publish_payment(payment)
             advance('renewal')
@@ -828,13 +841,26 @@ class RealtimeCalls:
                             peers = await connected()
                             if peers is not None:
                                 await restore_subscriptions(peers)
+                            if call.appointment_id:
+                                verified = (peers is not None and has_media_tracks(peers, unmuted=False)
+                                            and all(can_subscribe(peer) for peer in peers))
+                                at = min(now(), call.payment.paid_until)
+                                previous = call.booking_last_verified
+                                if verified and previous is not None:
+                                    gap = (at - previous).total_seconds()
+                                    if 0 <= gap <= max(PAYMENT_ACK_SECONDS + 1, MEDIA_POLL_SECONDS * 2):
+                                        call.booking_media_seconds += gap
+                                call.booking_last_verified = at if verified else None
                     except (httpx.HTTPError, RuntimeError, TimeoutError):
                         # The participant may leave again during the update. Retry on the next poll.
-                        pass
+                        call.booking_last_verified = None
                     remaining = (call.payment.paid_until - now()).total_seconds()
                     await asyncio.sleep(min(MEDIA_POLL_SECONDS, max(0, remaining)))
                     continue
 
+                if call.appointment_id:
+                    self.finish(call, 'ended', config, reason='booking_duration_complete')
+                    return
                 failure = await check_renewal()
                 if call.state != 'accepted':
                     return
@@ -873,7 +899,16 @@ class RealtimeCalls:
             if call is None:
                 await self.meter.finish(call_id, ended_at)
             else:
-                await self.meter.finish(call_id, ended_at, reason=call.audit_reason, ended_by=call.ended_by)
+                booking = {}
+                if call.appointment_id:
+                    seconds = call.booking_media_seconds
+                    if call.payment and call.booking_last_verified and call.audit_reason in (
+                            'booking_duration_complete', 'user_manual', 'anchor_manual'):
+                        tail = (min(ended_at, call.payment.paid_until) - call.booking_last_verified).total_seconds()
+                        if 0 <= tail <= MEDIA_POLL_SECONDS + 1:
+                            seconds += tail
+                    booking['booking_media_seconds'] = int(seconds)
+                await self.meter.finish(call_id, ended_at, reason=call.audit_reason, ended_by=call.ended_by, **booking)
 
         async def close_room():
             if delete:

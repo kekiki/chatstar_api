@@ -158,3 +158,49 @@ def test_ownership_eligibility_reservations_and_disabled_rollout(schedule, monke
     monkeypatch.delenv('BOOKING_SCHEDULE_PREVIEW_ENABLED')
     assert s.client.get(s.own).status_code == 404
     assert s.client.get(s.admin, headers=s.token, params={'package': s.package}).status_code == 404
+
+
+def test_booking_management_persists_switch_and_only_lists_own_confirmed_bookings(schedule, monkeypatch):
+    s = schedule
+    path = '/api/host/bookings'
+    empty = {'accepting_bookings': False, 'booking_orders_available': False, 'bookings': []}
+    assert data(s.client.get(path)) == empty
+    data(s.client.post(s.own, json=slot(125, 3)))
+    first, second = data(s.client.post(s.own, json=slot(145, 5)))['slots']
+    _, _, third = data(s.client.post(s.own, json=slot(165, 10)))['slots']
+    other, = data(s.client.post(s.own, headers=s.auth(2), json=slot(185)))['slots']
+    with sqlite3.connect(s.path) as db:
+        db.execute("UPDATE host_booking_slots SET status='reserved' WHERE id IN (?, ?, ?)",
+                   (first['id'], second['id'], other['id']))
+        db.execute('UPDATE host_booking_slots SET starts_at=? WHERE id=?',
+                   (int(datetime.now(timezone.utc).timestamp()) - 900, first['id']))
+    assert [r['id'] for r in banner(s)['slots']] == [third['id']]
+    confirmed = data(s.client.get(path))['bookings']
+    assert [r['id'] for r in confirmed] == [second['id'], first['id']]
+    assert [r['id'] for r in data(s.client.get(path, headers=s.auth(2)))['bookings']] == [other['id']]
+
+    response = s.client.put(f'{path}/availability', json={'accepting_bookings': True})
+    assert response.headers['cache-control'] == 'no-store'
+    assert data(response) == {**empty, 'accepting_bookings': True, 'bookings': confirmed}
+    assert 'booking' not in banner(s)['cards']  # No stale manual slot or unimplemented checkout advertised.
+    assert data(s.client.get(path))['accepting_bookings'] is True
+    assert data(s.client.get(path, headers=s.auth(2)))['accepting_bookings'] is False
+
+    monkeypatch.delenv('BOOKING_SCHEDULE_PREVIEW_ENABLED')
+    response = s.client.put(f'{path}/availability', json={'accepting_bookings': False})
+    assert data(response) == {**empty, 'bookings': confirmed}
+    assert data(s.client.get(path)) == {**empty, 'bookings': confirmed}
+
+
+def test_booking_management_requires_eligible_host_and_valid_boolean(schedule):
+    s = schedule
+    path = '/api/host/bookings'
+    methods = ((s.client.get, path, {}), (s.client.put, f'{path}/availability',
+                                         {'json': {'accepting_bookings': True}}))
+    for method, url, kwargs in methods:
+        assert method(url, headers={'Authorization': ''}, **kwargs).status_code == 401
+        for account in (3, 4, 5, 7):
+            assert method(url, headers=s.auth(account), **kwargs).status_code == 403
+    for payload in ({}, {'accepting_bookings': 1}, {'accepting_bookings': 'false'},
+                    {'accepting_bookings': True, 'host_id': 2}):
+        assert s.client.put(f'{path}/availability', json=payload).status_code == 422

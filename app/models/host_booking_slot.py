@@ -1,5 +1,5 @@
 """Availability only; publishing a slot does not create an appointment."""
-from sqlalchemy import BigInteger, CheckConstraint, Column, ForeignKey, Index, Integer, String
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Index, Integer, String, false
 
 from app.database import Base
 
@@ -19,3 +19,11 @@ class HostBookingSlot(Base):
     minutes = Column(Integer, nullable=False)
     status = Column(String(8), nullable=False)
     source = Column(String(5), nullable=False)  # host or admin
+
+
+class HostBookingPreference(Base):
+    """Opt-in independent of pre-published availability and payment."""
+    __tablename__ = 'host_booking_preferences'
+
+    host_id = Column(Integer, ForeignKey('app_users.id', ondelete='CASCADE'), primary_key=True)
+    accepting_bookings = Column(Boolean, nullable=False, server_default=false())

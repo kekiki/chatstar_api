@@ -1,7 +1,7 @@
 """
 Order database model.
 """
-from sqlalchemy import Column, Integer, String
+from sqlalchemy import Column, Integer, JSON, String
 from app.database import Base
 import datetime
 
@@ -39,6 +39,8 @@ class Order(Base):
     google_order_id = Column(String, index=True)
     # 实际到账的购买及赠送钻石总数；NULL 表示上线前的旧订单。
     google_granted_diamonds = Column(Integer, nullable=True)
+    # Server-selected terms; NULL for orders predating the snapshot.
+    product_snapshot = Column(JSON(none_as_null=True), nullable=True)
 
     def isVip(self):
         return self.type == 2

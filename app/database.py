@@ -124,6 +124,9 @@ def _upgrade_pay_orders(sync_conn) -> None:
         sync_conn.execute(text("ALTER TABLE pay_orders ADD COLUMN google_order_id VARCHAR"))
     if "google_granted_diamonds" not in columns:
         sync_conn.execute(text("ALTER TABLE pay_orders ADD COLUMN google_granted_diamonds INTEGER"))
+    if "product_snapshot" not in columns:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f'ALTER TABLE pay_orders ADD COLUMN{guard} product_snapshot JSON'))
     sync_conn.execute(
         text("CREATE UNIQUE INDEX IF NOT EXISTS ix_pay_orders_purchase_token ON pay_orders (purchase_token)")
     )
@@ -218,6 +221,21 @@ def _upgrade_user_login_credentials(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} google_login_subject VARCHAR(128)'))
     sync_conn.execute(text(
         'CREATE UNIQUE INDEX IF NOT EXISTS ix_app_users_google_login_subject ON app_users (google_login_subject)'
+    ))
+
+
+def _upgrade_user_device_login(sync_conn):
+    """Add the default-device association without rewriting historical registrations."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    columns = {column['name'] for column in inspector.get_columns('app_users')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for name in ('login_device_id', 'login_device_credential_digest'):
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} {name} VARCHAR(64)'))
+    sync_conn.execute(text(
+        'CREATE UNIQUE INDEX IF NOT EXISTS ix_app_users_login_device_id ON app_users (login_device_id)'
     ))
 
 
@@ -376,6 +394,30 @@ def _upgrade_package_payment_channels(sync_conn):
                       .bindparams(bindparam('channels', value=[], type_=JSON)))
 
 
+def _upgrade_catalog_availability(sync_conn):
+    """Keep existing products and gifts enabled by default."""
+    from sqlalchemy import Text, inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table in ('app_products', 'app_gifts'):
+        if not inspector.has_table(table):
+            continue
+        columns = {column['name']: column['type'] for column in inspector.get_columns(table)}
+        if 'enabled' not in columns:
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} enabled BOOLEAN NOT NULL DEFAULT TRUE'))
+        if table == 'app_products':
+            for name in ('start_version', 'end_version'):
+                if name not in columns:
+                    sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN{guard} {name} VARCHAR(32) NOT NULL DEFAULT '0'"))
+            if 'catalog_created_at' not in columns:
+                sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} catalog_created_at BIGINT'))
+
+        elif (sync_conn.dialect.name == 'postgresql' and 'gift_name' in columns
+              and not isinstance(columns['gift_name'], Text)):
+            sync_conn.execute(text('ALTER TABLE app_gifts ALTER COLUMN gift_name TYPE TEXT'))
+
+
 def _upgrade_product_channel_rewards(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -440,6 +482,31 @@ def _upgrade_host_task_timezone(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE app_task_records ADD COLUMN{guard} host_task_timezone VARCHAR(64)'))
 
 
+def _upgrade_host_appointments(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('host_appointments')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for name, definition in {
+        'sandbox': 'BOOLEAN NOT NULL DEFAULT TRUE',
+        'guest_wait_since': 'BIGINT', 'guest_seen_at': 'BIGINT',
+        'host_wait_since': 'BIGINT', 'host_seen_at': 'BIGINT',
+        'guest_presence_key': 'VARCHAR(128)', 'host_presence_key': 'VARCHAR(128)',
+        'rtc_session_id': 'VARCHAR(32)', 'charged_diamonds': 'INTEGER', 'settled_at': 'BIGINT',
+    }.items():
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE host_appointments ADD COLUMN{guard} {name} {definition}'))
+    sync_conn.execute(text('CREATE UNIQUE INDEX IF NOT EXISTS ix_host_appointments_rtc_session '
+                           'ON host_appointments (rtc_session_id)'))
+    if sync_conn.dialect.name == 'postgresql':
+        # The sandbox table had user FKs. Keep financial IDs but allow account deletion.
+        preparer = sync_conn.dialect.identifier_preparer
+        for fk in inspect(sync_conn).get_foreign_keys('host_appointments'):
+            if fk['referred_table'] == 'app_users' and fk['constrained_columns'] in (['guest_id'], ['host_id']):
+                name = preparer.quote(fk['name'])
+                sync_conn.execute(text(f'ALTER TABLE host_appointments DROP CONSTRAINT IF EXISTS {name}'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
@@ -449,11 +516,13 @@ async def init_db_tables():
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_host_appointments)
         await conn.run_sync(_upgrade_host_booking_slot_duration)
         await conn.run_sync(_upgrade_task_audience)
         await conn.run_sync(_upgrade_host_task_timezone)
         await conn.run_sync(_upgrade_package_payment_channels)
         await conn.run_sync(_upgrade_product_channel_rewards)
+        await conn.run_sync(_upgrade_catalog_availability)
         await conn.run_sync(_upgrade_paypal_checkouts)
         await conn.execute(text("INSERT INTO host_settlement_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING"))
         await conn.run_sync(_upgrade_host_exit)
@@ -469,6 +538,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_user_presence)
         await conn.run_sync(_upgrade_user_login_session)
         await conn.run_sync(_upgrade_user_login_credentials)
+        await conn.run_sync(_upgrade_user_device_login)
         await conn.run_sync(_upgrade_user_app_version)
         await conn.run_sync(_upgrade_chat_message_replay)
         await conn.run_sync(_upgrade_call_billing)

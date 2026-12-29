@@ -13,6 +13,9 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, index=True, unique=True)
     device_id = Column(String(64), index=True)
+    # Default sign-in association; device_id remains the registration device.
+    login_device_id = Column(String(64), unique=True, index=True)
+    login_device_credential_digest = Column(String(64))
     package_name = Column(String(100), ForeignKey("app_list.package_name"), index=True)
     created_time = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp()))
     country = Column(String(64), default="US")

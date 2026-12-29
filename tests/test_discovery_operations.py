@@ -48,13 +48,14 @@ def operations_api(monkeypatch, tmp_path):
     app.dependency_overrides[operations.get_db_readonly] = db
     app.dependency_overrides[operations.current_user_readonly] = lambda: state.viewer
     with TestClient(app) as client:
-        def get(*, production_inventory=False, app_version=None):
+        def get(*, production_inventory=False, app_version=None, language=None):
             state.viewer.package_name = state.package
             if production_inventory:
                 app.dependency_overrides.pop(operations.bookable_slots, None)
             else:
                 app.dependency_overrides[operations.bookable_slots] = lambda: state.slots
-            result = client.get('/api/discovery/operations', headers={'X-App-Version': app_version} if app_version else None)
+            headers = {key: value for key, value in (('X-App-Version', app_version), ('user-languageCode', language)) if value}
+            result = client.get('/api/discovery/operations', headers=headers)
             assert result.status_code == 200, result.text
             assert result.headers['cache-control'] == 'no-store'
             return result.json()['data']
@@ -163,3 +164,15 @@ def test_native_banners_respect_destination_availability_and_keep_web_links(oper
     assert data['slots'] == []
     api.state.viewer.is_review = True
     assert api.get(app_version='1.0.3') == {'banners': [], 'cards': [], 'contacts': [], 'slots': []}
+
+
+def test_multilingual_banner_uses_requested_language_and_skips_empty_translations(operations_api):
+    api = operations_api
+    parts = ['Book a video call with participating hosts and discover your next conversation.',
+             'Pesan panggilan video sekarang', 'احجز مكالمة فيديو', '', 'Đặt cuộc gọi', 'कॉल बुक करें',
+             'Mag-book ng tawag', 'Reserva una llamada', 'Agendar uma chamada', 'Arama planla', '预约通话']
+    api.configure({'banners': [{'id': 'local', 'title': '|'.join(parts), 'background_url': 'https://example.test/bg',
+        'link_url': 'https://example.test/link', 'enabled': True}]})
+    for language, index in [('ar', 2), ('zh-CN', 10), ('fil', 6), ('th', 0), ('unknown', 0), (None, 0)]:
+        banner, = api.get(language=language)['banners']
+        assert banner['title'] == parts[index]

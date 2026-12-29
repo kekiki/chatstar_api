@@ -4,14 +4,20 @@ from secrets import compare_digest
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response
+from pydantic import BaseModel, ConfigDict, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
-from app.host_booking_schedule import Batch, SlotTime, add_slots, change_slot, enabled, find_host, host_data, now, slots_for_host
+from app.host_booking_schedule import (
+    Batch, SlotTime, add_slots, booking_management, change_slot, enabled, find_host,
+    host_data, now, set_accepting_bookings, slots_for_host,
+)
+from app.host_appointments import can_manage, checkout_enabled, list_bookings
 from app.models import User
 from app.security import current_user, current_user_readonly
 
 router = APIRouter()
+BOOKINGS = '/api/host/bookings'
 SELF = '/api/host/booking-schedule'
 ADMIN = '/internal/host-booking-schedule/{user_id}'
 ReadDB = Annotated[AsyncSession, Depends(get_db_readonly, scope='function')]
@@ -52,6 +58,33 @@ async def admin_host(db, user_id, package, lock=False):
 def ok(response, data):
     response.headers['Cache-Control'] = 'no-store'
     return {'code': 200, 'data': data}
+
+
+class BookingPreferencePayload(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    accepting_bookings: StrictBool
+
+
+async def with_appointments(db, host, management):
+    if can_manage(host):
+        orders = await list_bookings(db, host, for_host=True)
+        management['bookings'] = [*orders['bookings'], *management['bookings']]
+        management['booking_orders_available'] = checkout_enabled(host)
+    return management
+
+
+@router.get(BOOKINGS)
+async def get_bookings(response: Response, db: ReadDB, user: Reader):
+    host = await self_host(db, user)
+    return ok(response, await with_appointments(db, host, await booking_management(db, host)))
+
+
+@router.put(BOOKINGS + '/availability')
+async def update_booking_availability(payload: BookingPreferencePayload, response: Response,
+                                      db: WriteDB, user: Writer):
+    host = await self_host(db, user, lock=True)
+    management = await set_accepting_bookings(db, host, payload.accepting_bookings)
+    return ok(response, await with_appointments(db, host, management))
 
 
 @router.get(SELF, dependencies=[Depends(require_feature)])

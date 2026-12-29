@@ -13,6 +13,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import paypal
+from app.catalog_availability import request_app_version
 from app.database import get_db, get_db_readonly
 from app.first_recharge import first_recharge_available
 from app.logging_config import log_event
@@ -26,7 +27,7 @@ from app.models.transaction import (
 )
 from app.payment_channels import PAYPAL, channel_descriptors, enabled_channels, external_channel_reward
 from app.payment_return_page import payment_page
-from app.product_selection import get_product_for_order
+from app.product_selection import get_product_for_purchase, snapshot_product
 from app.security import current_user, current_user_readonly
 from app.tools import add_transaction, send_userinfo_assets_notification
 from app.wallet import locked_wallet
@@ -112,8 +113,8 @@ async def get_channels(
     row = await db.get(PackagePaymentChannels, package_name)
     paypal_ready = paypal.settings(environment) is not None
     if sku is not None:
-        product = await get_product_for_order(db, Order(package_name=package_name, sku=sku, type=type))
-        if not product or (type == 1 and not await first_recharge_available(db, user)):
+        product = await get_product_for_purchase(db, package_name, sku, type, request_app_version(request.headers))
+        if product is None or (type == 1 and not await first_recharge_available(db, user)):
             return {'code': 200, 'data': data}
         if paypal_ready:
             try:
@@ -149,7 +150,9 @@ async def create_checkout(
                   order_no=reference, transaction_no=reference, path=data.path, currency_code='USD',
                   pp_id=PAYPAL_PROVIDER_ID, pp_type=config.label, order_status=ORDER_STATUS_PENDING,
                   created_time=now, updated_time=now, agent=request.headers.get('user-agent', ''))
-    product = await get_product_for_order(db, order)
+    product = await get_product_for_purchase(db, package_name, data.sku, data.type, request_app_version(request.headers))
+    if product is None:
+        raise HTTPException(404, 'Product is not available')
     try:
         amount_cents, diamonds, benefits = checkout_terms(product)
     except ValueError as error:
@@ -184,6 +187,7 @@ async def create_checkout(
         log_event(logger, logging.WARNING, 'order.external.create_failed', order_no=reference,
                   status=error.status_code, reason='provider_request_or_approval_failed', **context)
         raise
+    order.product_snapshot = snapshot_product(product)
     db.add(order)
     await db.flush()
     db.add(PayPalCheckout(order_id=order.id, paypal_order_id=paypal_order_id, environment=config.environment,

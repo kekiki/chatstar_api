@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 from typing import Any
+from uuid import uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -30,10 +31,12 @@ class WSManager:
 
     def __init__(self):
         self._connections: dict[int, dict[WebSocket, str]] = {}
+        self._presence_keys: dict[tuple[int, str], str] = {}
         self._lock = asyncio.Lock()
 
     async def connect(self, user_id: int, websocket: WebSocket, session_id: str) -> None:
         async with self._lock:
+            self._presence_keys.setdefault((user_id, session_id), uuid4().hex)
             self._connections.setdefault(user_id, {})[websocket] = session_id
 
     async def disconnect(self, user_id: int, websocket: WebSocket) -> None:
@@ -42,7 +45,9 @@ class WSManager:
         async with self._lock:
             sockets = self._connections.get(user_id)
             if sockets:
-                sockets.pop(websocket, None)
+                sid = sockets.pop(websocket, None)
+                if sid is not None and sid not in sockets.values():
+                    self._presence_keys.pop((user_id, sid), None)
                 if not sockets:
                     self._connections.pop(user_id, None)
 
@@ -55,11 +60,15 @@ class WSManager:
     def is_session_online(self, user_id: int, session_id: str | None) -> bool:
         return bool(session_id and session_id in self._connections.get(user_id, {}).values())
 
+    def session_presence_key(self, user_id: int, session_id: str | None) -> str | None:
+        return self._presence_keys.get((user_id, session_id)) if session_id else None
+
     def online_user_ids(self) -> set[int]:
         return set(self._connections)
 
     async def revoke_session(self, user_id: int, session_id: str) -> None:
         async with self._lock:
+            self._presence_keys.pop((user_id, session_id), None)
             sockets = self._connections.get(user_id)
             if not sockets:
                 return

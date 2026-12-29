@@ -66,6 +66,7 @@ class Invite(BaseModel):
     media_receipts: bool = False
     card_income_supported: bool = False
     expected_call_price: int | None = Field(default=None, ge=0)
+    appointment_id: UUID | None = None
 
 
 MediaSid = Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_\-]+$')]
@@ -122,6 +123,9 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
         return invite_unavailable('invalid_target')
     filters = authorized_match_filters(user, data.match_filters) if random_target else None
     caller_is_anchor = bool(user.is_anchor)
+    if data.appointment_id is not None and (random_target or caller_is_anchor or not data.media_receipts
+                                             or not settings.subscribe_on_accept):
+        return invite_unavailable('booking_client_unsupported')
     if caller_is_anchor and not user.is_real:
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
     # For an anchor, matching is only a way to pick a recipient for a direct call.
@@ -153,6 +157,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             caller_media_receipt=data.media_receipts, allow_push=allow_push,
             expected_sessions=(caller_session, peer_session),
             card_income_supported=bool(data.card_income_supported and caller_is_anchor),
+            **({'appointment_id': data.appointment_id.hex} if data.appointment_id is not None else {}),
         )
         if random_target and 'call_id' in snapshot:
             snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
@@ -169,6 +174,9 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
                 return invite_unavailable('host_socket_unavailable')
             if caller_id in sessions.active or peer.user_id in sessions.active:
                 return ok({'state': 'busy'})
+        if data.appointment_id is not None:
+            # The locked booking supplies the price; no wallet or card preflight.
+            return ok(await dial(peer, 0, allow_push=False))
         try:
             price = caller_price if caller_price is not None else call_price(peer.call_price)
         except (ValueError, OverflowError):

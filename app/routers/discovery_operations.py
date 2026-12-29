@@ -11,9 +11,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db_readonly
+from app.host_appointments import has_bookable_hosts, test_account
 from app.host_booking_schedule import LEAD, eligible_host, enabled, utc
 from app.models import HostBookingSlot, User
 from app.models.app_config import AppConfig
+from app.localized_text import LANGUAGE_HEADER, localized_parts, localized_text
+from app.models.host_booking_slot import HostBookingPreference
 from app.security import current_user_readonly
 
 router = APIRouter(prefix='/api/discovery', tags=['discovery'])
@@ -89,10 +92,15 @@ async def bookable_slots(db: DB, viewer: Viewer) -> tuple[BookableSlot, ...]:
     if not enabled() or viewer.is_review is not False or viewer.is_anchor:
         return ()
     cutoff = datetime.now(timezone.utc) + LEAD
+    # Hosts who switched to the new appointment mode no longer publish manual slots.
+    # Do not create public availability from the preference until paid bookings exist.
+    switched_modes = select(HostBookingPreference.host_id).where(
+        HostBookingPreference.host_id == User.id,
+    ).correlate(User).exists()
     rows = await db.execute(select(HostBookingSlot, User.nickname, User.call_price).join(
         User, User.id == HostBookingSlot.host_id,
     ).where(
-        *eligible_host(), User.package_name == viewer.package_name,
+        *eligible_host(), ~switched_modes, User.package_name == viewer.package_name,
         User.call_price > 0, func.trim(User.nickname) != '',
         HostBookingSlot.status == 'open', HostBookingSlot.starts_at >= cutoff.timestamp(),
     ).order_by(HostBookingSlot.starts_at, HostBookingSlot.id).limit(20))
@@ -132,7 +140,8 @@ def public_contacts(settings: dict) -> list[dict]:
     return list(contacts.values())
 
 
-def public_banners(settings: dict, viewer: Viewer, app_version: str | None = None) -> list[dict]:
+def public_banners(settings: dict, viewer: Viewer, app_version: str | None = None,
+                   language: str | None = None) -> list[dict]:
     configured = settings.get('banners')
     if not isinstance(configured, list) or getattr(viewer, 'is_review', False):
         return []
@@ -142,7 +151,11 @@ def public_banners(settings: dict, viewer: Viewer, app_version: str | None = Non
             continue
         if getattr(viewer, 'is_anchor', False) and banner.get('host_visible') is not True:
             continue
-        title = banner.get('title')
+        raw_title = banner.get('title')
+        if not isinstance(raw_title, str):
+            continue
+        parts = localized_parts(raw_title) or [raw_title.strip()]
+        title = localized_text(raw_title, language)
         background_url = _http_url(banner.get('background_url'))
         link_url = banner.get('link_url')
         link_url = link_url.strip() if isinstance(link_url, str) else ''
@@ -150,7 +163,7 @@ def public_banners(settings: dict, viewer: Viewer, app_version: str | None = Non
             continue
         if link_url not in BANNER_ROUTES:
             link_url = _http_url(link_url)
-        if (not isinstance(title, str) or not title.strip() or len(title.strip()) > MAX_TITLE_LENGTH
+        if (not title or any(len(part) > MAX_TITLE_LENGTH for part in parts)
                 or background_url is None or link_url is None
                 or not _version_at_least(app_version or getattr(viewer, 'last_app_version', None),
                                       banner.get('start_version', '0'))):
@@ -161,7 +174,7 @@ def public_banners(settings: dict, viewer: Viewer, app_version: str | None = Non
             sort = index
         result.append({'id': str(banner.get('id') or f'banner-{index + 1}'),
                        'sort': sort, 'background_url': background_url,
-                       'title': title.strip(), 'link_url': link_url})
+                       'title': title, 'link_url': link_url})
     result.sort(key=lambda item: (item['sort'], item['id']))
     for banner in result:
         banner.pop('sort', None)
@@ -187,30 +200,39 @@ def public_slots(inventory: tuple[BookableSlot, ...]) -> list[dict]:
 @router.get('/operations')
 async def discovery_operations(response: Response, db: DB, viewer: Viewer,
                                inventory: Annotated[tuple[BookableSlot, ...], Depends(bookable_slots)],
-                               app_version: Annotated[str | None, Header(alias='X-App-Version')] = None):
+                               app_version: Annotated[str | None, Header(alias='X-App-Version')] = None,
+                               booking_ui: Annotated[str | None, Header(alias='X-Booking-UI')] = None,
+                               language: Annotated[str | None, Header(alias=LANGUAGE_HEADER)] = None):
     response.headers['Cache-Control'] = 'no-store'
     raw = await db.scalar(select(AppConfig.value).where(
         AppConfig.package_name == viewer.package_name, AppConfig.key == CONFIG_KEY,
     ).order_by(AppConfig.id.desc()).limit(1))
     settings = operations_settings(raw, viewer.package_name)
 
+    modern_booking = booking_ui in ('checkout', 'settlement')
+    can_book = (booking_ui == 'settlement' or (modern_booking and test_account(viewer))) and await has_bookable_hosts(db, viewer)
+
     # Generic banners replace legacy cards, but can reuse their destinations.
     if 'banners' in settings:
-        banners = public_banners(settings, viewer, app_version)
+        banners = public_banners(settings, viewer, app_version, language)
         targets = {banner['link_url'] for banner in banners}
         contacts = []
         if COOPERATION_ROUTE in targets:
             contact_settings = settings if 'contacts' in settings else operations_settings(None, viewer.package_name)
             contacts = public_contacts(contact_settings)
-        slots = public_slots(inventory) if BOOKING_ROUTE in targets else []
+        slots = public_slots(inventory) if not modern_booking and BOOKING_ROUTE in targets else []
         banners = [banner for banner in banners
-                   if (banner['link_url'] != BOOKING_ROUTE or slots)
+                   if (banner['link_url'] != BOOKING_ROUTE or can_book or slots)
                    and (banner['link_url'] != COOPERATION_ROUTE or contacts)]
         return {'code': 200, 'data': {'banners': banners,
-                                      'cards': [], 'contacts': contacts, 'slots': slots}}
+                                      'cards': [], 'contacts': contacts, 'slots': slots,
+                                      **({'booking_checkout': can_book} if modern_booking else {})}}
 
     contacts = public_contacts(settings) if settings.get('recruitment_enabled') is True else []
     slots = (public_slots(inventory)
-             if not viewer.is_review and settings.get('booking_enabled') is True else [])
-    cards = (['booking'] if slots else []) + (['recruitment'] if contacts else [])
-    return {'code': 200, 'data': {'cards': cards, 'contacts': contacts, 'slots': slots}}
+             if not modern_booking and not viewer.is_review and settings.get('booking_enabled') is True else [])
+    cards = (['booking'] if slots or (can_book and settings.get('booking_enabled') is True) else [])
+    if contacts:
+        cards.append('recruitment')
+    return {'code': 200, 'data': {'cards': cards, 'contacts': contacts, 'slots': slots,
+                                  **({'booking_checkout': can_book} if modern_booking else {})}}

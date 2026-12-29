@@ -119,6 +119,19 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     return earning
 
 
+async def record_appointment_earning(db, anchor, appointment_id, diamonds):
+    """Route a finalized booking once using the configured call share, not user purchase prices."""
+    membership = await active_membership(db, anchor)
+    earning = await record_earning(
+        db, anchor, kind='call', source_key=f'booking:{appointment_id}', diamonds=diamonds,
+        recognized=True, existing_call=True, guild_membership_id=membership.id if membership else None,
+    )
+    if earning is not None and membership is not None:
+        await db.flush([earning])
+        allocate(db, earning, membership, earning.recognized_at)
+    return earning
+
+
 async def adjust_call_earnings(db, session_id, first_seconds, duration_seconds):
     """Prorate persisted RTC host earnings after the final call duration is known.
 

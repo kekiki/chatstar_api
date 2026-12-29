@@ -191,6 +191,43 @@ def test_rtc_chat_validates_utc_expiry(billing_api, monkeypatch, offset_hours, r
     assert billing_api.query("SELECT COUNT(*) FROM app_transactions") == [(0,)]
 
 
+def test_multilingual_gift_catalog_and_message_snapshot(billing_api):
+    api = billing_api
+    translations = 'Rose|Mawar|وردة|กุหลาบ|Hoa hồng|गुलाब|Rosas|Rosa|Rosa|Gül|玫瑰'
+    api.query('UPDATE app_gifts SET gift_name=? WHERE id=1', (translations,))
+    for language, expected in [('en', 'Rose'), ('zh', '玫瑰'), ('ar', 'وردة'), ('fil', 'Rosas')]:
+        response = api.client.get('/api/user/gifts', headers={'user-languageCode': language})
+        assert response.status_code == 200, response.text
+        assert response.json()['data'][0]['gift_name'] == expected
+    response = api.client.post('/api/user/sendGift', json={'user_id': 30, 'gift_id': 1})
+    assert response.status_code == 200, response.text
+    payload = response.json()['data']['content']
+    assert payload['gift_name'] == 'Rose'
+    assert payload['gift_name_translations'] == translations
+    assert api.query('SELECT gift_name FROM app_gift_record_charges') == [('Rose',)]
+
+
+def test_gift_switch_applies_to_listing_sending_and_gift_requests(billing_api):
+    api = billing_api
+    api.query("INSERT INTO app_gifts (id, gift_name, gift_price, enabled) VALUES (2, 'Hidden', 1, 0)")
+
+    for headers in ({}, {'X-App-Version': '9.0'}):
+        response = api.client.get('/api/user/gifts', headers=headers)
+        assert response.status_code == 200, response.text
+        assert [item['id'] for item in response.json()['data']] == [1]
+        sent = api.client.post('/api/user/sendGift', headers=headers, json={'user_id': 20, 'gift_id': 2})
+        assert sent.status_code == 404
+        requested = api.client.post('/api/chat/send', headers=headers | {'user-id': '30'},
+                                    json={'receiver_id': 10, 'msg_type': 'gift_request', 'gift_id': 2})
+        assert requested.status_code == 404
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM chat_messages') == [(0,)]
+    api.query('UPDATE app_gifts SET enabled=TRUE WHERE id=2')
+    sent = api.client.post('/api/user/sendGift', json={'user_id': 20, 'gift_id': 2})
+    assert sent.json()['code'] == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id=10') == [(19,)]
+
+
 def test_gift_payment_credits_anchor(billing_api):
     response = billing_api.client.post("/api/user/sendGift", json={"user_id": 20, "gift_id": 1, "num": 1})
     assert response.json()["code"] == 200

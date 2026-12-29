@@ -66,7 +66,7 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest, sender: Use
         if not data.gift_id:
             raise HTTPException(400, "gift_id is required for gift message")
         gift = await db.get(Gift, data.gift_id)
-        if not gift:
+        if gift is None or not gift.enabled:
             raise HTTPException(404, "Gift not found")
         count = max(1, data.gift_count)
         if data.msg_type == "gift":

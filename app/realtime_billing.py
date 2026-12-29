@@ -14,6 +14,8 @@ from app.call_fees import (
 from app.models import Call, CallAudit, HostSettlementConfig, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
 from app.host_guild import active_membership
+from app.host_appointments import finish_realtime, link_realtime
+from app.models.host_appointment import HostAppointment
 from app.host_settlement import (HOST_BLOCKED_STATES, adjust_call_earnings, discard_segment, host_status,
                                  is_paused, recognize_segment, record_earning)
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
@@ -87,6 +89,9 @@ class RealtimeMeter:
     async def reserve(self, call):
         async with self.factory.begin() as db:
             expected = getattr(call, 'expected_sessions', None)
+            booking_id = getattr(call, 'appointment_id', None)
+            if booking_id and expected is None:
+                return False
             if expected is not None:
                 # Serialize reservation with account changes and use the same
                 # public-ID lock order as other two-party wallet operations.
@@ -106,11 +111,14 @@ class RealtimeMeter:
                 if (await are_paired(db, call.caller, call.callee) or
                         await is_paused(db, caller) or await is_paused(db, callee)):
                     return False
+                if booking_id and (call.is_match or call.payer_id != call.caller or
+                                   not await link_realtime(db, call, payer, anchor)):
+                    return False
             if await db.get(RealtimeBilling, call.id) is None:
                 user_id = call.payer_id
                 db.add(CallAudit(rtc_session_id=call.id, user_id=user_id,
                                  anchor_id=call.callee if call.caller == user_id else call.caller,
-                                 call_type='real', is_match=call.is_match, tracks_assets=True,
+                                 call_type='real', is_match=call.is_match, tracks_assets=not booking_id,
                                  dialed_by='user' if call.caller == user_id else 'anchor',
                                  dialed_at=getattr(call, 'dialed_at', None) or now()))
                 db.add(RealtimeBilling(session_id=call.id, caller_id=call.caller, callee_id=call.callee,
@@ -122,6 +130,31 @@ class RealtimeMeter:
     def _parties(row):
         payer = row.payer_id if row.payer_id is not None else row.caller_id
         return payer, row.callee_id if payer == row.caller_id else row.caller_id
+
+    @staticmethod
+    async def _booking(db, session_id):
+        return await db.scalar(select(HostAppointment).where(HostAppointment.rtc_session_id == session_id))
+
+    async def _open_booking(self, db, row, booking, payer_id, anchor_id):
+        from app.host_appointments import GRACE_SECONDS
+
+        started = now()
+        if (booking.status != 'reserved' or
+                started.replace(tzinfo=dt.timezone.utc).timestamp() >= booking.starts_at + GRACE_SECONDS):
+            return None
+        call = Call(user_id=payer_id, anchor_id=anchor_id, url='', call_type=CALL_TYPE_RTC,
+                    created_time=started, updated_time=started, is_paid=True)
+        db.add(call)
+        await db.flush()
+        row.call_id = call.id
+        audit = await db.scalar(select(CallAudit).where(CallAudit.rtc_session_id == row.session_id))
+        if audit is not None:
+            audit.call_id = call.id
+        row.first_asset, row.first_amount, row.first_seconds = ASSET_DIAMOND, 0, booking.minutes * 60
+        row.paid_until = started + dt.timedelta(seconds=row.first_seconds)
+        row.opened, row.billing_period, row.applied_period = True, 1, 0
+        row.host_wallet_income_disabled = True
+        return self._snapshot(row)
 
     async def open(self, session_id: str, *, card_income_supported: bool | None = None) -> MeterUpdate | None:
         """Charge and credit the first segment together after both clients confirm reception."""
@@ -137,6 +170,11 @@ class RealtimeMeter:
             if (payer is None or anchor is None or await is_paused(db, anchor)
                     or await are_paired(db, payer_id, anchor_id)):
                 return None
+            booking = await self._booking(db, session_id)
+            if booking is not None:
+                if payer.id != booking.guest_id or anchor.id != booking.host_id or await host_status(db, anchor) != 'active':
+                    return None
+                return await self._open_booking(db, row, booking, payer_id, anchor_id)
             debit = initial_debit(payer, row.price, row.is_match)
             if debit is None:
                 return None
@@ -201,6 +239,8 @@ class RealtimeMeter:
             row = await self._locked_meter(db, session_id)
             if row is None or row.finished or not row.opened or row.billing_period is None:
                 return None
+            if await self._booking(db, session_id) is not None:
+                return None  # A prepaid booking can never renew from the consumer wallet.
             if row.applied_period != row.billing_period or now() < row.paid_until:
                 return self._snapshot(row)
             payer_id, anchor_id = self._parties(row)
@@ -243,7 +283,13 @@ class RealtimeMeter:
             return True
 
     async def finish(self, session_id: str, ended_at: dt.datetime, *,
-                     reason: str = 'service_restart', ended_by: str | None = None):
+                     reason: str = 'service_restart', ended_by: str | None = None,
+                     booking_media_seconds: int = 0):
+        booking_wallet = await self._finish_booking(session_id, ended_at, reason, ended_by, booking_media_seconds)
+        if booking_wallet is not False:
+            if booking_wallet is not None:
+                await self._notify(booking_wallet)
+            return
         wallets = []
         async with self.factory(expire_on_commit=False) as db, db.begin():
             row = await self._locked_meter(db, session_id)
@@ -316,6 +362,31 @@ class RealtimeMeter:
                 row.call_id = None
                 row.opened = False
         await self._notify(*wallets)
+
+    async def _finish_booking(self, session_id, ended_at, reason, ended_by, seconds):
+        async with self.factory(expire_on_commit=False) as db, db.begin():
+            booking = await self._booking(db, session_id)
+            if booking is None:
+                return False
+            row = await self._locked_meter(db, session_id)
+            if row is None or row.finished:
+                return None
+            seconds = min(max(0, seconds), booking.minutes * 60) if row.applied_period else 0
+            if row.call_id is not None:
+                call = await db.get(Call, row.call_id)
+                seconds = min(seconds, max(0, int((min(ended_at, row.paid_until) - call.created_time).total_seconds())))
+                call.is_ended = True
+                call.updated_time = max(call.created_time, min(ended_at, row.paid_until))
+            else:
+                seconds = 0
+            wallet = await finish_realtime(db, booking, seconds=seconds)
+            if row.call_id is not None:
+                call.is_paid = bool(booking.charged_diamonds)
+            audit = await db.scalar(select(CallAudit).where(CallAudit.rtc_session_id == session_id))
+            if audit is not None:
+                audit.finish(reason=reason, ended_at=ended_at, ended_by=ended_by, duration_seconds=seconds)
+            row.finished = True
+            return wallet
 
     @staticmethod
     def _first_debit(row):

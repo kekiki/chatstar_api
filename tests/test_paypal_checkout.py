@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 from fastapi import FastAPI
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 with patch.dict(os.environ, {
@@ -209,6 +209,131 @@ class PayPalCheckoutTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await channels(self.pkg), [])
         denied = await self.client.post('/api/order/create', headers=self.headers, json={'sku': 'normal', 'type': 0})
         self.assertEqual(denied.status_code, 403)
+
+    async def test_catalog_rollout_splits_legacy_and_new_products_at_version_boundary(self):
+        await self.configure(['google_play', 'paypal'])
+        async with self.sessions.begin() as db:
+            original = await db.scalar(select(Product))
+            original.end_version = '2.10.0'
+            db.add_all([
+                Product(package_name=self.pkg, sku='new-ui', diamonds=1000, currency_price=19.99,
+                        start_version='2.10.0'),
+                Product(package_name=self.pkg, sku='hidden', diamonds=5, enabled=True),
+                Product(package_name=self.pkg, sku='hidden', diamonds=5, enabled=False),
+            ])
+
+        async def products(headers):
+            result = await self.client.get('/api/order/products', headers=self.headers | headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            return [row['sku'] for row in result.json()['data']]
+
+        self.assertEqual(await products({}), ['normal'])
+        self.assertEqual(await products({'X-App-Version': 'invalid', 'user-agent': 'Kekiki,2.10,11'}), ['normal'])
+        self.assertEqual(await products({'user-agent': 'Kekiki,2.10,11'}), ['new-ui'])
+        self.assertEqual(await products({'user-agent': 'Kekiki,2.9.15,10'}), ['normal'])
+        version = self.headers | {'X-App-Version': '2.10'}
+        old_version = self.headers | {'X-App-Version': '2.9.15'}
+        self.assertEqual(await products(version), ['new-ui'])
+        self.assertEqual(await products({'X-App-Version': '3.0.0'}), ['new-ui'])
+        self.assertEqual(await products(old_version), ['normal'])
+        for sku, headers in (('new-ui', old_version), ('normal', version), ('hidden', version)):
+            channels = await self.client.get('/api/order/channels', params={'sku': sku}, headers=headers)
+            self.assertEqual(channels.json()['data']['channels'], [])
+            for path in ('create', 'external/create'):
+                denied = await self.client.post(f'/api/order/{path}', headers=headers, json={'sku': sku, 'type': 0})
+                self.assertEqual(denied.status_code, 404, denied.text)
+        self.call.assert_not_awaited()
+        for index, (sku, headers) in enumerate((('normal', old_version), ('new-ui', version))):
+            provider_id = f'PAYPALORDER{index}'
+            self.call.return_value = {'id': provider_id, 'links': [
+                {'rel': 'payer-action', 'href': f'https://www.sandbox.paypal.com/checkoutnow?token={provider_id}'},
+            ]}
+            channels = await self.client.get('/api/order/channels', params={'sku': sku}, headers=headers)
+            self.assertEqual([item['id'] for item in channels.json()['data']['channels']], ['google_play', 'paypal'])
+            for path in ('create', 'external/create'):
+                order = await self.client.post(f'/api/order/{path}', headers=headers, json={'sku': sku, 'type': 0})
+                self.assertEqual(order.status_code, 200, order.text)
+
+    async def test_same_sku_routes_by_version_and_preserves_paid_order_terms(self):
+        from app import google_refund
+        from app.product_selection import get_product_for_order
+
+        await self.configure(['google_play', 'paypal'])
+        async with self.sessions.begin() as db:
+            original = await db.scalar(select(Product))
+            original.end_version = '2.10'
+            original.call_card_num = 1
+            db.add(Product(package_name=self.pkg, sku='normal', type=0, start_version='2.10.0',
+                           catalog_created_at=int(time.time()), diamonds=1000, call_card_num=3, currency_price=19.99))
+            legacy = Order(package_name=self.pkg, sku='normal', type=0, created_time=100)
+            self.assertEqual((await get_product_for_order(db, legacy)).diamonds, 100)
+
+        old = {'X-App-Version': '2.9.99'}
+        new = {'X-App-Version': '2.10.0'}
+        requests = []
+        for index, (version, diamonds, cents) in enumerate((({}, 100, 349), (old, 100, 349), (new, 1000, 1999))):
+            headers = self.headers | version
+            payload = {'sku': 'normal', 'type': 0}
+            catalog = await self.client.get('/api/order/products', headers=headers)
+            product, = catalog.json()['data']
+            self.assertEqual((product['sku'], product['diamonds']), ('normal', diamonds))
+            if not version:
+                continue
+            channels = await self.client.get('/api/order/channels', params=payload, headers=headers)
+            self.assertEqual([channel['id'] for channel in channels.json()['data']['channels']], ['google_play', 'paypal'])
+            started = await self.client.post('/api/order/create', json=payload, headers=headers)
+            self.assertEqual(started.status_code, 200, started.text)
+            requests.append(started.json()['data']['transaction_no'])
+            provider_id = f'REVISION{index}'
+            self.call.return_value = {'id': provider_id, 'links': [
+                {'rel': 'payer-action', 'href': f'https://www.sandbox.paypal.com/checkoutnow?token={provider_id}'},
+            ]}
+            external = await self.client.post('/api/order/external/create', json=payload, headers=headers)
+            self.assertEqual(external.status_code, 200, external.text)
+            async with self.sessions() as db:
+                checkout_row = await db.scalar(select(PayPalCheckout).where(PayPalCheckout.paypal_order_id == provider_id))
+                self.assertEqual((checkout_row.amount_cents, checkout_row.diamonds), (cents, diamonds))
+
+        # Disable the newer version; never substitute the old same-SKU row for it.
+        async with self.sessions.begin() as db:
+            newer = await db.scalar(select(Product).where(Product.start_version == '2.10.0'))
+            newer.enabled = False
+        self.assertEqual((await self.client.get('/api/order/products', headers=self.headers | new)).json()['data'], [])
+        denied = await self.client.post('/api/order/create', json={'sku': 'normal', 'type': 0}, headers=self.headers | new)
+        self.assertEqual(denied.status_code, 404)
+
+        # Verification from the new app still grants the original terms of the old order.
+        async with self.sessions.begin() as db:
+            await db.execute(delete(Product))
+        for index, transaction_no in enumerate(requests):
+            purchase = {'purchaseState': 0, 'orderId': f'GPA.{index}', 'obfuscatedExternalProfileId': transaction_no}
+            with patch.object(orders.google_play, 'verify_purchase', return_value=purchase), patch(
+                'app.routers.tasks.add_task_progress'
+            ), patch('app.tools.send_system_chat_message'):
+                verified = await self.client.post('/api/order/verify', headers=self.headers | new, json={
+                    'transactionNo': transaction_no, 'purchaseToken': f'token{index}',
+                })
+            self.assertEqual(verified.status_code, 200, verified.text)
+            self.assertTrue(verified.json()['data']['verified'])
+        async with self.sessions() as db:
+            user = await db.scalar(select(User))
+            self.assertEqual((user.balance, user.call_card_num), (1120, 4))
+        with patch.object(google_refund, 'AsyncSessionLocal', self.sessions), patch.object(google_refund, 'send_system_chat_message'):
+            refund = await google_refund._process_voided_token('token0', self.pkg, 'GPA.0')
+        self.assertEqual(refund['diamonds_revoked'], 110)
+        async with self.sessions() as db:
+            user = await db.scalar(select(User))
+            self.assertEqual((user.balance, user.call_card_num), (1010, 3))
+
+    async def test_disabling_product_does_not_affect_an_existing_paypal_checkout(self):
+        await self.create_checkout()
+        async with self.sessions.begin() as db:
+            product = await db.scalar(select(Product))
+            product.enabled = False
+            product.start_version = '9.0'
+        response = await self.provider_event()
+        self.assertEqual(response.status_code, 200, response.text)
+        await self.assert_wallet(110, [100])
 
     async def test_review_user_gets_no_channels_but_can_create_orders(self):
         self.review_user = True

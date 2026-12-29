@@ -95,6 +95,17 @@ class GoogleOrderVerificationTests(unittest.TestCase):
         self.lookup_product.assert_awaited_once_with(self.db, self.order)
         self.verify.assert_awaited_once_with(self.order.package_name, self.order.sku, "test-token")
 
+    def test_existing_order_remains_verifiable_after_product_is_disabled(self):
+        self.product.enabled = False
+        self.product.end_version = '2.10.0'
+        self.set_google_purchase(obfuscatedExternalProfileId=self.order.transaction_no)
+
+        response = self.verify_order()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["data"]["verified"])
+        self.assertEqual(self.user.balance, 110)
+
     def test_missing_google_order_id_never_falls_back_to_client_data(self):
         self.set_google_purchase(obfuscatedExternalProfileId=self.order.transaction_no, orderId=None)
 
@@ -271,7 +282,7 @@ class GoogleOrderVerificationTests(unittest.TestCase):
                 else:
                     refund_transaction.assert_not_awaited()
 
-    def test_migration_leaves_existing_diamond_grant_null(self):
+    def test_migration_leaves_existing_order_snapshots_null(self):
         from app.database import _upgrade_pay_orders
 
         engine = create_engine("sqlite://")
@@ -284,7 +295,9 @@ class GoogleOrderVerificationTests(unittest.TestCase):
 
             columns = {column["name"]: column for column in inspect(conn).get_columns("pay_orders")}
             self.assertTrue(columns["google_granted_diamonds"]["nullable"])
-            self.assertEqual(conn.execute(text("SELECT google_granted_diamonds FROM pay_orders")).one(), (None,))
+            self.assertTrue(columns["product_snapshot"]["nullable"])
+            self.assertEqual(conn.execute(text("SELECT google_granted_diamonds, product_snapshot FROM pay_orders")).one(),
+                             (None, None))
 
     def send_rtdn(self, event, *, wrapped=True, secret="test-secret"):
         payload = {"packageName": self.order.package_name, **event}

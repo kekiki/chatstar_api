@@ -3,7 +3,6 @@ Authentication routes: register and login.
 """
 
 import asyncio
-import hashlib
 import logging
 import random
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from typing import Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from faker import Faker
@@ -30,9 +29,14 @@ from app.profile_languages import PROFILE_LANGUAGES
 from app.routers.acquisition import enroll as enroll_acquisition
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
-from app.security.android_restore import begin_auth_write, invalid_proof, revoke_restore_key
+from app.security.android_restore import invalid_proof, revoke_restore_key
 from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
 from app.security.client_ip import ip_list_keys, login_client_ip
+from app.security.device_login import (
+    GOOGLE_ALREADY_LINKED, GOOGLE_PROOF_REQUIRED, GUEST_UPDATE_REQUIRED, RECOVERY_REQUIRED, bind_default,
+    bind_verified_account, credential_digest, default_account, has_google_identity,
+    lock_device_login, matches_local_credential,
+)
 from app.security.google_identity import (
     GoogleIdentity, GoogleIdentityInvalid, GoogleIdentityUnavailable, verify_google_identity,
 )
@@ -65,12 +69,17 @@ def _deny_blacklisted_login(remarks: str) -> None:
     raise HTTPException(403, detail=remarks if remarks.strip() else "Login is not allowed")
 
 
-async def _login_source(request: Request, db: AsyncSession) -> LoginSource:
+def _device_id(request: Request) -> str:
     device_id = request.headers.get("device-id")
     if not device_id or not device_id.strip():
         raise HTTPException(400, "Missing device_id header")
     if len(device_id) > 64:
         raise HTTPException(400, "Invalid device_id header")
+    return device_id
+
+
+async def _login_source(request: Request, db: AsyncSession) -> LoginSource:
+    device_id = _device_id(request)
     package_name = request.headers.get("package-name")
     if not package_name:
         raise HTTPException(400, "Missing package_name header")
@@ -326,10 +335,10 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
 
 @router.post("/auth/loginGoogle")
 async def login_google(request: Request, data: GoogleUserInfo, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
-    """Login or register a user using Google account."""
+    """Verify the Google identity before resolving or upgrading a device account."""
     await _login_source(request, db)
-
-    # Release the read-only transaction before calling Google's OAuth endpoints.
+    digest = credential_digest(request.headers)
+    # Do not hold database connections or device locks during provider calls.
     await db.rollback()
     try:
         identity = await asyncio.to_thread(verify_google_identity, data.access_token)
@@ -340,36 +349,49 @@ async def login_google(request: Request, data: GoogleUserInfo, background_tasks:
         log_event(logger, logging.WARNING, "auth.google_verification_unavailable")
         raise HTTPException(503, "Google sign-in is temporarily unavailable") from None
 
-    # A blacklist change during the external verification must also take effect.
-    source = await _login_source(request, db)
-    user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
-    if user is not None:
-        await begin_auth_write(db)
-        return await _login_response(request, db, source, user, background_tasks, "google")
-
-    # Do not silently choose between duplicate legacy identities. Only an
-    # unambiguous legacy account can be bound after a verified Google login.
-    legacy = (await db.scalars(select(User).where(User.google_id == identity.subject).limit(2))).all()
-    if len(legacy) > 1:
-        log_event(logger, logging.WARNING, "auth.google_duplicate_legacy_subject")
-        raise HTTPException(409, "This Google account requires account recovery")
-
-    registered = not legacy
-    user = await _create_user(request, db, source, identity) if registered else legacy[0]
-    user.google_login_subject = identity.subject
-    try:
-        await db.flush()
-    except IntegrityError:
-        await db.rollback()
-        # A simultaneous first login can win the unique insert. Re-read the
-        # winner from a fresh transaction before issuing a session.
-        await begin_auth_write(db)
-        user = await db.scalar(select(User).where(User.google_login_subject == identity.subject))
-        if user is None:
-            raise
+    # Recheck the blacklist after the external verification, under the device lock.
+    device_id = _device_id(request)
+    for attempt in range(2):
+        await lock_device_login(db, device_id)
         source = await _login_source(request, db)
+        user = await db.scalar(select(User).where(User.google_login_subject == identity.subject).with_for_update())
+        if user is None:
+            # Do not silently choose between duplicate legacy identities.
+            legacy = (await db.scalars(select(User).where(User.google_id == identity.subject)
+                                      .order_by(User.id).limit(2).with_for_update())).all()
+            if len(legacy) > 1 or (legacy and legacy[0].google_login_subject not in (None, '', identity.subject)):
+                log_event(logger, logging.WARNING, "auth.google_duplicate_legacy_subject")
+                raise HTTPException(409, "This Google account requires account recovery")
+            user = legacy[0] if legacy else None
         registered = False
-    return await _login_response(request, db, source, user, background_tasks, "google", registered=registered)
+        if user is not None:
+            await bind_verified_account(db, user, source.device_id, digest)
+        else:
+            user = await default_account(db, source.device_id, lock=True)
+            if user is None:
+                user = await _create_user(request, db, source, identity)
+                registered = True
+            else:
+                await _check_login_user(db, user.user_id)
+                if not matches_local_credential(user, digest):
+                    raise HTTPException(409, GOOGLE_PROOF_REQUIRED)
+                if has_google_identity(user):
+                    raise HTTPException(409, GOOGLE_ALREADY_LINKED)
+                # Keep the original profile and all its data; only attach the identity.
+                user.google_id = identity.subject
+            bind_default(user, source.device_id, digest)
+        user.google_login_subject = identity.subject
+        try:
+            await db.flush()
+        except IntegrityError:
+            await db.rollback()
+            if attempt or not await db.scalar(select(User.id).where(User.google_login_subject == identity.subject)):
+                raise
+            # Another device just claimed this Google identity. Resolve it as
+            # an existing account; never move either device's default binding.
+            await db.rollback()
+            continue
+        return await _login_response(request, db, source, user, background_tasks, "google", registered=registered)
 
 
 @router.post("/auth/loginGuest")
@@ -377,46 +399,49 @@ async def login_guest(
     request: Request, background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Sign in or register a guest using the device-id request header."""
-    dialect = db.get_bind().dialect.name
-    await begin_auth_write(db)
+    """Open the device default, allowing same-device recovery only for pure guests."""
+    await lock_device_login(db, _device_id(request))
     source = await _login_source(request, db)
-    if dialect == "postgresql":
-        # Serialize registrations for the same device across API workers.
-        digest = hashlib.sha256(f"guest-login:{source.device_id}".encode()).digest()
-        lock_id = int.from_bytes(digest[:8], byteorder="big", signed=True)
-        await db.execute(select(func.pg_advisory_xact_lock(lock_id)))
-
-    # Reuse the oldest guest if legacy data has multiple rows for a device.
-    user = await db.scalar(select(User).where(
-        User.device_id == source.device_id,
-        or_(User.google_id.is_(None), User.google_id == ""),
-        or_(User.google_login_subject.is_(None), User.google_login_subject == ""),
-    ).order_by(User.id).limit(1).with_for_update())
-    if user is not None:
-        return await _login_response(request, db, source, user, background_tasks, "guest")
-
-    user = await _create_user(request, db, source)
-    return await _login_response(request, db, source, user, background_tasks, "guest", registered=True)
+    digest = credential_digest(request.headers)
+    user = await default_account(db, source.device_id, lock=True)
+    registered = user is None
+    recovered_user_id = None
+    if registered:
+        user = await _create_user(request, db, source)
+    else:
+        await _check_login_user(db, user.user_id)
+        if not matches_local_credential(user, digest):
+            if user.password or has_google_identity(user):
+                # A reported device ID cannot recover an account with a password or Google identity.
+                raise HTTPException(409, RECOVERY_REQUIRED)
+            if user.login_device_credential_digest:
+                if digest is None:
+                    raise HTTPException(409, GUEST_UPDATE_REQUIRED)
+                # Pure guests use the reported device ID as a recovery fallback.
+                # The new credential is enrolled in the same transaction as the session.
+                recovered_user_id = user.user_id
+    bind_default(user, source.device_id, digest)
+    await db.flush()
+    result = await _login_response(request, db, source, user, background_tasks, "guest", registered=registered)
+    if recovered_user_id is not None:
+        log_event(logger, logging.INFO, "auth.guest_credential_reenrolled", user_id=recovered_user_id)
+    return result
 
 
 @router.post("/auth/loginPassword")
 async def login_password(request: Request, data: PasswordLoginRequest, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db, scope="function")):
-    """Login using user_id and password."""
-    await begin_auth_write(db)
+    """Verify the password; only enroll the account when the device is available to it."""
+    await lock_device_login(db, _device_id(request))
     source = await _login_source(request, db)
+    digest = credential_digest(request.headers)
+    user = await db.scalar(select(User).where(User.user_id == data.user_id).with_for_update())
+    if user is None:
+        raise HTTPException(401, "User not found")
+    if not user.password or not verify_password(data.password, user.password):
+        raise HTTPException(401, "Invalid password")
 
-    result = await db.execute(select(User).where(User.user_id == data.user_id).with_for_update())
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-
-    if not user.password:
-        raise HTTPException(status_code=401, detail="Invalid password")
-
-    if not verify_password(data.password, user.password):
-        raise HTTPException(status_code=401, detail="Invalid password")
-
+    await bind_verified_account(db, user, source.device_id, digest)
+    await db.flush()
     return await _login_response(request, db, source, user, background_tasks, "password")
 
 

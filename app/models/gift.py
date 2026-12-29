@@ -1,26 +1,34 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, String, Text, true
 
 from app.database import Base
 from app.media_playback import public_asset_url
+from app.localized_text import localized_parts, localized_text
 
 class Gift(Base):
     __tablename__ = "app_gifts"
     id = Column(Integer, primary_key=True)
-    gift_name = Column(String(100))
+    gift_name = Column(Text)
     gift_icon = Column(String(255))
     gift_price = Column(Integer)
     gift_animation = Column(String(255))
+    enabled = Column(Boolean, nullable=False, default=True, server_default=true())
 
-    def to_dict(self):
-        return {
+    def display_name(self, language: str | None = None) -> str | None:
+        return localized_text(self.gift_name, language) if self.gift_name is not None else None
+
+    def to_dict(self, language: str | None = None):
+        result = {
             "id": self.id,
-            "gift_name": self.gift_name,
+            "gift_name": self.display_name(language),
             "gift_icon": public_asset_url(self.gift_icon),
             "gift_price": self.gift_price,
             "gift_animation": public_asset_url(self.gift_animation),
         }
+        if self.gift_name and localized_parts(self.gift_name) is not None:
+            result["gift_name_translations"] = self.gift_name
+        return result
 
 class GiftRecord(Base):
     __tablename__ = "app_gift_records"

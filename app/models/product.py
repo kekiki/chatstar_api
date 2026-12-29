@@ -1,7 +1,7 @@
 """
 Product database model.
 """
-from sqlalchemy import Column, Integer, String, Float, JSON
+from sqlalchemy import BigInteger, Boolean, Column, Float, Integer, JSON, String, true
 from app.database import Base
 
 
@@ -12,6 +12,11 @@ class Product(Base):
     id = Column(Integer, primary_key=True, index=True)
     package_name = Column(String(100), index=True)
     sku = Column(String, index=True)
+    enabled = Column(Boolean, nullable=False, default=True, server_default=true())
+    start_version = Column(String(32), nullable=False, default="0", server_default="0")
+    end_version = Column(String(32), nullable=False, default="0", server_default="0")
+    # NULL for products that predate versioned SKU revisions.
+    catalog_created_at = Column(BigInteger, nullable=True)
     diamonds = Column(Integer, default=0)
     vip_days = Column(Integer, default=0)
     reward_diamonds = Column(Integer, default=0)

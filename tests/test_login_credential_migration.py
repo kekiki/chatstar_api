@@ -45,3 +45,24 @@ def test_client_version_migration_does_not_backfill_or_replace_registration_data
         assert db.execute(text('SELECT agent, last_app_version, last_app_build_number, '
                                'last_app_version_reported_at FROM app_users')).one() == ('ChatStar,1.2.3,123', None, None, None)
     engine.dispose()
+
+
+def test_device_login_migration_preserves_duplicate_registration_devices(monkeypatch):
+    monkeypatch.setenv('ENV_MODE', 'develop')
+    monkeypatch.setenv('DATABASE_URL', 'sqlite://')
+    monkeypatch.setenv('SECRET_KEY', 'test')
+    from app.database import _upgrade_user_device_login
+
+    engine = create_engine('sqlite://')
+    with engine.begin() as db:
+        db.execute(text('CREATE TABLE app_users (id INTEGER PRIMARY KEY, device_id VARCHAR(64))'))
+        db.execute(text("INSERT INTO app_users VALUES (1, 'old-device'), (2, 'old-device'), (3, NULL)"))
+        _upgrade_user_device_login(db)
+        _upgrade_user_device_login(db)
+        assert db.execute(text('SELECT device_id, login_device_id, login_device_credential_digest FROM app_users')).all() == [
+            ('old-device', None, None), ('old-device', None, None), (None, None, None),
+        ]
+        db.execute(text("UPDATE app_users SET login_device_id='old-device' WHERE id=1"))
+        with pytest.raises(IntegrityError), db.begin_nested():
+            db.execute(text("UPDATE app_users SET login_device_id='old-device' WHERE id=2"))
+    engine.dispose()

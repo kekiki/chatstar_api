@@ -15,7 +15,7 @@ import datetime
 import re
 from hashlib import blake2b
 from time import time
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from uuid import uuid4
 
 from app.account_deletion import remove_account
@@ -30,6 +30,7 @@ from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
 from app.logging_config import log_event
+from app.localized_text import LANGUAGE_HEADER
 from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
 from app.presence import get_user_online_statuses
 from app.profile_album import (
@@ -438,8 +439,9 @@ async def get_user_detail(
     response: Response,
     preview: bool = False,
     current_user: User = Depends(current_user_readonly),
-    db: AsyncSession = Depends(get_db_readonly, scope="function")
-):  
+    db: AsyncSession = Depends(get_db_readonly, scope="function"),
+    language: Annotated[str | None, Header(alias=LANGUAGE_HEADER)] = None,
+):
     if preview and user_id != current_user.user_id:
         raise HTTPException(status_code=403, detail="Only your own profile can be previewed")
     response.headers['Cache-Control'] = 'private, no-store'
@@ -482,7 +484,7 @@ async def get_user_detail(
             gift_icon=gift_icon,
             gift_price=gift_price,
         )
-        gift_dict = gift.to_dict()
+        gift_dict = gift.to_dict(language)
         gift_dict["num"] = gift_num
         gift_map.setdefault(receiver_id, []).append(gift_dict)
 

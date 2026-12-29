@@ -3,6 +3,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -535,6 +536,14 @@ def _login_headers(device_id):
             "user-agent": "ChatStar,1.0"}
 
 
+_DEVICE_CREDENTIAL = "a" * 43
+_REPLACEMENT_CREDENTIAL = "b" * 43
+
+
+def _device_login_headers(device_id, credential=_DEVICE_CREDENTIAL):
+    return _login_headers(device_id) | {"X-ChatStar-Device-Credential": credential}
+
+
 @pytest.fixture
 def verify_test_google_identity(monkeypatch):
     from app.routers import auth
@@ -547,9 +556,41 @@ def verify_test_google_identity(monkeypatch):
     monkeypatch.setattr(auth, "verify_google_identity", verify)
 
 
+def test_pure_guest_reenrolls_credential_on_original_device(activity_api):
+    api = activity_api
+    device_id = "original-device"
+    original = api.client.post("/api/auth/loginGuest", headers=_device_login_headers(device_id))
+    assert original.status_code == 200, original.text
+    first_login = original.json()["data"]
+    user_id = first_login["user"]["user_id"]
+    first_session = {"Authorization": f"Bearer {first_login['accessToken']}"}
+    api.query("UPDATE app_users SET balance=250, nickname='Original' WHERE user_id=?", (user_id,))
+
+    old_client = api.client.post("/api/auth/loginGuest", headers=_login_headers(device_id))
+    assert old_client.status_code == 409
+    assert api.client.get("/api/user/info", headers=first_session).status_code == 200
+
+    replacement = _device_login_headers(device_id, _REPLACEMENT_CREDENTIAL)
+    recovered = api.client.post("/api/auth/loginGuest", headers=replacement)
+    assert recovered.status_code == 200, recovered.text
+    user = recovered.json()["data"]["user"]
+    assert (user["user_id"], user["balance"], user["nickname"]) == (user_id, 250, "Original")
+    assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=?", (user_id,)) == [
+        (sha256(_REPLACEMENT_CREDENTIAL.encode()).hexdigest(),),
+    ]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(3,)]
+    assert api.client.get("/api/user/info", headers=first_session).status_code == 401
+    assert api.client.post("/api/auth/loginGuest", headers=replacement).json()["data"]["user"]["user_id"] == user_id
+
+    other_device = _device_login_headers("different-device", _REPLACEMENT_CREDENTIAL)
+    response = api.client.post("/api/auth/loginGuest", headers=other_device)
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user"]["user_id"] != user_id
+
+
 def test_guest_can_recover_same_account_after_setting_password(activity_api):
     api = activity_api
-    headers = _login_headers("same-device")
+    headers = _device_login_headers("same-device")
     registered = api.client.post("/api/auth/loginGuest", headers=headers)
     assert registered.status_code == 200
     first_login = registered.json()["data"]
@@ -559,6 +600,13 @@ def test_guest_can_recover_same_account_after_setting_password(activity_api):
                               headers=headers | {"Authorization": f"Bearer {first_login['accessToken']}"},
                               json={"password": password})
     assert changed.status_code == 200
+
+    replacement = _device_login_headers("same-device", _REPLACEMENT_CREDENTIAL)
+    denied = api.client.post("/api/auth/loginGuest", headers=replacement)
+    assert denied.status_code == 409
+    assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=?", (user_id,)) == [
+        (sha256(_DEVICE_CREDENTIAL.encode()).hexdigest(),),
+    ]
 
     recovered = api.client.post("/api/auth/loginGuest", headers=headers)
     assert recovered.status_code == 200
@@ -576,14 +624,14 @@ def test_guest_can_recover_same_account_after_setting_password(activity_api):
 
 
 @pytest.mark.parametrize("google_binding", ["google_id", "google_login_subject"])
-def test_guest_login_does_not_return_a_google_account(activity_api, google_binding):
+def test_legacy_google_default_requires_google_sign_in_instead_of_creating_a_guest(activity_api, google_binding):
     api = activity_api
     api.query(f"UPDATE app_users SET {google_binding}='google-sub', device_id='same-device' WHERE user_id = 42")
 
-    response = api.client.post("/api/auth/loginGuest", headers=_login_headers("same-device"))
-    assert response.status_code == 200
-    assert response.json()["data"]["user"]["user_id"] != 42
+    response = api.client.post("/api/auth/loginGuest", headers=_device_login_headers("same-device"))
+    assert response.status_code == 409
     assert api.query("SELECT login_session_id FROM app_users WHERE user_id = 42") == [("fixture",)]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
 
 
 def test_anchor_can_sign_in_with_device_id(activity_api):
@@ -683,24 +731,150 @@ def test_ambiguous_legacy_google_identity_is_not_arbitrarily_bound(activity_api,
     assert api.query("SELECT google_login_subject, login_session_id FROM app_users") == [(None, "fixture")] * 2
 
 
-def test_first_google_registration_reuses_concurrent_winner(activity_api, verify_test_google_identity, monkeypatch):
-    from app.routers import auth
+@pytest.mark.parametrize("activity_api", [2], indirect=True)
+def test_first_google_registration_reuses_concurrent_winner(activity_api, verify_test_google_identity):
+    api = activity_api
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(api.client.post, "/api/auth/loginGoogle",
+                               headers=_device_login_headers(device), json={"access_token": "fixture"})
+                   for device in ("new-device-a", "new-device-b")]
+        responses = [request.result() for request in pending]
+    assert all(response.status_code == 200 for response in responses), [r.text for r in responses]
+    ids = {response.json()["data"]["user"]["user_id"] for response in responses}
+    assert len(ids) == 1
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(3,)]
+    registration, bound = api.query(
+        "SELECT device_id, login_device_id FROM app_users WHERE google_login_subject='google-42'"
+    )[0]
+    assert registration == bound and bound in ("new-device-a", "new-device-b")
+
+
+@pytest.mark.parametrize("activity_api", [2], indirect=True)
+def test_guest_and_google_first_logins_on_device_serialize(activity_api, verify_test_google_identity):
+    api = activity_api
+    headers = _device_login_headers("new-device")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        guest = pool.submit(api.client.post, "/api/auth/loginGuest", headers=headers)
+        google = pool.submit(api.client.post, "/api/auth/loginGoogle", headers=headers,
+                             json={"access_token": "fixture"})
+        guest, google = guest.result(), google.result()
+    assert guest.status_code == google.status_code == 200, (guest.text, google.text)
+    user_id = guest.json()["data"]["user"]["user_id"]
+    assert google.json()["data"]["user"]["user_id"] == user_id
+    assert api.query("SELECT user_id, google_login_subject FROM app_users WHERE login_device_id='new-device'") == [
+        (user_id, "google-42"),
+    ]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(3,)]
+
+
+def test_new_google_requires_local_proof_and_upgrades_existing_guest_in_place(activity_api, verify_test_google_identity):
+    api = activity_api
+    headers = _device_login_headers("same-device")
+    api.query("UPDATE app_users SET device_id='same-device', nickname='Original', balance=250 WHERE user_id=42")
+    for untrusted_headers in (_login_headers("same-device"), headers):
+        # A newly supplied credential is not evidence that this legacy device
+        # was previously enrolled, even when the Google token is valid.
+        denied = api.client.post("/api/auth/loginGoogle", headers=untrusted_headers, json={"access_token": "fixture"})
+        assert denied.status_code == 409
+    guest = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert guest.json()["data"]["user"]["user_id"] == 42
+    wrong_headers = _device_login_headers("same-device", _REPLACEMENT_CREDENTIAL)
+    denied = api.client.post("/api/auth/loginGoogle", headers=wrong_headers, json={"access_token": "fixture"})
+    assert denied.status_code == 409
+    google = api.client.post("/api/auth/loginGoogle", headers=headers, json={"access_token": "fixture"})
+    assert google.status_code == 200, google.text
+    user = google.json()["data"]["user"]
+    assert (user["user_id"], user["nickname"], user["balance"]) == (42, "Original", 250)
+    assert api.query("SELECT google_id, google_login_subject FROM app_users WHERE user_id=42") == [
+        ("google-42", "google-42"),
+    ]
+    assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
+    for untrusted_headers in (_login_headers("same-device"), wrong_headers):
+        denied = api.client.post("/api/auth/loginGuest", headers=untrusted_headers)
+        assert denied.status_code == 409
+    assert api.client.post("/api/auth/loginGuest", headers=headers).json()["data"]["user"]["user_id"] == 42
+
+
+def test_new_google_identity_cannot_replace_an_existing_google_binding(activity_api, verify_test_google_identity):
+    api = activity_api
+    headers = _device_login_headers("same-device")
+    api.client.post("/api/auth/loginGuest", headers=headers)
+    api.query("UPDATE app_users SET google_id='different-provider-id' WHERE login_device_id='same-device'")
+    response = api.client.post("/api/auth/loginGoogle", headers=headers, json={"access_token": "fixture"})
+    assert response.status_code == 409
+    assert api.query("SELECT google_id, google_login_subject FROM app_users WHERE login_device_id='same-device'") == [
+        ("different-provider-id", None),
+    ]
+
+
+@pytest.mark.parametrize("method", ["Password", "Google"])
+@pytest.mark.parametrize("existing_device", [None, "other-device"])
+def test_verified_other_account_can_sign_in_without_replacing_current_default(
+    activity_api, verify_test_google_identity, method, existing_device,
+):
+    from app.security import get_hash
 
     api = activity_api
-    create_user = auth._create_user
+    headers = _device_login_headers("local-device")
+    guest = api.client.post("/api/auth/loginGuest", headers=headers).json()["data"]
+    local_account = guest["user"]["user_id"]
+    api.query("UPDATE app_users SET device_id=?, login_device_id=?, google_id=?, password=? WHERE user_id=42",
+              (existing_device, existing_device, "google-42", get_hash("correct-password")))
+    body = {"user_id": 42, "password": "correct-password"} if method == "Password" else {"access_token": "fixture"}
+    alternate = api.client.post(f"/api/auth/login{method}", headers=headers, json=body)
+    assert alternate.status_code == 200, alternate.text
+    data = alternate.json()["data"]
+    assert data["user"]["user_id"] == 42
+    assert api.client.post("/api/auth/logout", headers={"Authorization": f"Bearer {data['accessToken']}"}).status_code == 200
+    quick = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert quick.json()["data"]["user"]["user_id"] == local_account
+    assert api.query("SELECT device_id, login_device_id, login_device_credential_digest FROM app_users WHERE user_id=42") == [
+        (existing_device, existing_device, None),
+    ]
 
-    async def create_after_another_request_wins(*args, **kwargs):
-        # Model a competing commit between the first request's read and insert.
-        api.query("UPDATE app_users SET google_login_subject='google-42' WHERE user_id=42")
-        return await create_user(*args, **kwargs)
 
-    monkeypatch.setattr(auth, "_create_user", create_after_another_request_wins)
-    response = api.client.post("/api/auth/loginGoogle", headers=_login_headers("new-device"),
-                               json={"access_token": "fixture"})
-    assert response.status_code == 200, response.text
+@pytest.mark.parametrize("method", ["Password", "Google"])
+def test_verified_credentials_recover_default_after_installation_credential_is_lost(
+    activity_api, verify_test_google_identity, method,
+):
+    from app.security import get_hash
+
+    api = activity_api
+    api.query("UPDATE app_users SET device_id='same-device', google_id=?, password=? WHERE user_id=42",
+              ("google-42", get_hash("correct-password")))
+    headers = _device_login_headers("same-device")
+    assert api.client.post("/api/auth/loginGuest", headers=headers).status_code == 409
+    body = {"user_id": 42, "password": "correct-password"} if method == "Password" else {"access_token": "fixture"}
+    assert api.client.post(f"/api/auth/login{method}", headers=headers, json=body).status_code == 200
+    replacement = _device_login_headers("same-device", _REPLACEMENT_CREDENTIAL)
+    malformed = _device_login_headers("same-device", "bad-value")
+    assert api.client.post("/api/auth/loginGuest", headers=malformed).status_code == 400
+    assert api.client.post("/api/auth/loginGuest", headers=replacement).status_code == 409
+    assert api.client.post(f"/api/auth/login{method}", headers=replacement, json=body).status_code == 200
+    assert api.client.post("/api/auth/loginGuest", headers=headers).status_code == 409
+    response = api.client.post("/api/auth/loginGuest", headers=replacement)
     assert response.json()["data"]["user"]["user_id"] == 42
+    assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=42") == [
+        (sha256(_REPLACEMENT_CREDENTIAL.encode()).hexdigest(),),
+    ]
     assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
-    assert api.query("SELECT user_id FROM app_users WHERE google_login_subject='google-42'") == [(42,)]
+
+
+def test_first_password_login_can_bind_a_previously_unbound_account(activity_api):
+    from app.security import get_hash
+
+    api = activity_api
+    headers = _device_login_headers("local-device")
+    api.query("UPDATE app_users SET password=? WHERE user_id=42", (get_hash("correct-password"),))
+    assert api.client.post("/api/auth/loginPassword", headers=headers,
+                           json={"user_id": 42, "password": "wrong-password"}).status_code == 401
+    assert api.query("SELECT login_device_id FROM app_users WHERE user_id=42") == [(None,)]
+    response = api.client.post("/api/auth/loginPassword", headers=headers,
+                               json={"user_id": 42, "password": "correct-password"})
+    assert response.status_code == 200, response.text
+    quick = api.client.post("/api/auth/loginGuest", headers=headers)
+    assert quick.json()["data"]["user"]["user_id"] == 42
+    assert api.query("SELECT device_id, login_device_id FROM app_users WHERE user_id=42") == [(None, "local-device")]
 
 
 @pytest.mark.parametrize("body", [{}, {"id_token": "legacy-id-token"}, {"user_id": "google-42", "email": "test@example.com"}])
@@ -2265,7 +2439,8 @@ def linked_login(activity_api):
     async def seed():
         async with api.sessions.begin() as db:
             owner = await db.scalar(select(User).where(User.user_id == 42))
-            owner.device_id = 'bound-device'
+            owner.device_id = owner.login_device_id = 'bound-device'
+            owner.login_device_credential_digest = sha256(_DEVICE_CREDENTIAL.encode()).hexdigest()
             owner.password = get_hash(password)
             owner.balance = 9000
             owner.firebase_token = 'owner-push'
@@ -2292,7 +2467,7 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
         api.query(f"UPDATE app_users SET {column}='google-42' WHERE user_id=42")
         method, payload = 'Google', {'access_token': 'fixture'}
 
-    response = api.client.post(f'/api/auth/login{method}', headers=_login_headers('bound-device'), json=payload)
+    response = api.client.post(f'/api/auth/login{method}', headers=_device_login_headers('bound-device'), json=payload)
     assert response.status_code == 200, response.text
     session = response.json()['data']
     profile = session['user']
@@ -2327,7 +2502,7 @@ def test_unavailable_host_keeps_user_mode_at_login(linked_login, unavailable):
     else:
         api.query('UPDATE host_applications SET status=?', (unavailable,))
 
-    result = api.client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
+    result = api.client.post('/api/auth/loginGuest', headers=_device_login_headers('bound-device'))
     assert result.status_code == 200, result.text
     assert result.json()['data']['user']['user_id'] == 42
 
@@ -2336,7 +2511,7 @@ def test_unavailable_host_keeps_user_mode_at_login(linked_login, unavailable):
 def test_linked_login_checks_both_identities_before_issuing_host_session(linked_login, blocked_id):
     api, _, _ = linked_login
     api.query('INSERT INTO app_black_white_user (user_id, status) VALUES (?, 1)', (blocked_id,))
-    result = api.client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
+    result = api.client.post('/api/auth/loginGuest', headers=_device_login_headers('bound-device'))
     assert result.status_code == 403
 
 
@@ -2404,7 +2579,7 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
             is_match=False, expected_sessions=expected_sessions))
 
     api.query("UPDATE app_users SET device_id='bound-device' WHERE user_id=42")
-    response = client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
+    response = client.post('/api/auth/loginGuest', headers=_device_login_headers('bound-device'))
     assert response.status_code == 200, response.text
     session = response.json()['data']
     assert session['user']['user_id'] == host_uid
@@ -2437,7 +2612,7 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     assert api.query('SELECT balance FROM app_users WHERE user_id=42') == [(10000,)]
     assert client.post('/api/user/setPassword', headers=host, json={'password': 'owner-test-password'}).status_code == 200
     assert api.query('SELECT password FROM app_users WHERE user_id=?', (host_uid,)) == [(None,)]
-    logged_in = client.post('/api/auth/loginPassword', headers=_login_headers('bound-device'),
+    logged_in = client.post('/api/auth/loginPassword', headers=_device_login_headers('bound-device'),
                             json={'user_id': 42, 'password': 'owner-test-password'})
     assert logged_in.status_code == 200, logged_in.text
     assert logged_in.json()['data']['user']['user_id'] == host_uid

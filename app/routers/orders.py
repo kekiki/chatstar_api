@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import google_play
 from app.google_play import GooglePlayError
 from app.logging_config import log_event
+from app.catalog_availability import request_app_version
 from app.database import get_db, get_db_readonly
 from app.first_recharge import first_recharge_available
 from app.models import Order, User, Product
@@ -25,7 +26,7 @@ from app.security import current_user, current_user_readonly
 from app.tools import add_transaction
 from app.wallet import locked_wallet
 from app.models.task import TYPE_RECHARGE_TIMES, TYPE_UNLOCK_VIP, TYPE_FIRST_RECHARGE
-from app.product_selection import get_product_for_order
+from app.product_selection import get_product_for_order, get_product_for_purchase, select_catalog_products, snapshot_product
 from app.payment_channels import GOOGLE_PLAY, package_channels
 
 logger = logging.getLogger(__name__)
@@ -54,9 +55,10 @@ async def get_products(request: Request, db: AsyncSession = Depends(get_db_reado
     if not package_name:
         raise HTTPException(status_code=400, detail="Missing package-name header")
     
-    result = await db.execute(select(Product).where(Product.package_name == package_name).order_by(Product.diamonds, Product.vip_days))
-    products = result.scalars().all()
-    items = [product.to_dict() for product in products]
+    products = await db.scalars(select(Product).where(Product.package_name == package_name))
+    available = sorted(select_catalog_products(products, request_app_version(request.headers)),
+                       key=lambda product: (product.diamonds or 0, product.vip_days or 0, product.id))
+    items = [product.to_dict() for product in available]
     return {"code": 200, "data": items}
 
 
@@ -95,6 +97,10 @@ async def create_order(request: Request, data: CreateOrderRequest, user: User = 
         agent=agent,
         created_time=int(time.time()),
     )
+    product = await get_product_for_purchase(db, package_name, data.sku, data.type, request_app_version(request.headers))
+    if product is None:
+        raise HTTPException(404, 'Product is not available')
+    order.product_snapshot = snapshot_product(product)
     db.add(order)
     await db.flush()
     log_event(logger, logging.INFO, "order.created", order_no=order.order_no, user_id=user.user_id,

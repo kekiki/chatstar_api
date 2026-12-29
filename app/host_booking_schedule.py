@@ -6,11 +6,11 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import case, select
 
 from app.host_identity import host_party
 from app.models import HostApplication, User
-from app.models.host_booking_slot import HostBookingSlot
+from app.models.host_booking_slot import HostBookingPreference, HostBookingSlot
 
 LEAD = timedelta(hours=1)
 HORIZON = timedelta(days=30)
@@ -126,3 +126,29 @@ async def change_slot(db, host, slot_id, payload=None):
         slot.starts_at, slot.minutes = proposed[0]
         rest.append(slot)
     return host_data(host, sorted(rest, key=lambda row: row.starts_at))
+
+
+async def booking_management(db, host):
+    preference = await db.get(HostBookingPreference, host.id)
+    # Legacy availability is not a booking. Only confirmed/reserved rows are
+    # shown here. Expired rows are retained without inferring completion.
+    active = HostBookingSlot.starts_at + HostBookingSlot.minutes * 60 > now().timestamp()
+    bookings = await db.scalars(select(HostBookingSlot).where(
+        HostBookingSlot.host_id == host.id, HostBookingSlot.status == 'reserved',
+    ).order_by(case((active, 0), else_=1),
+               case((active, HostBookingSlot.starts_at), else_=-HostBookingSlot.starts_at),
+               HostBookingSlot.id).limit(MAX_SLOTS))
+    return {'accepting_bookings': bool(preference and preference.accepting_bookings),
+            'booking_orders_available': False,  # No paid appointment checkout yet.
+            'bookings': [slot_data(slot) for slot in bookings]}
+
+
+async def set_accepting_bookings(db, host, accepting):
+    # The route holds the same host row lock as the legacy scheduling path.
+    preference = await db.get(HostBookingPreference, host.id)
+    if preference is None:
+        db.add(HostBookingPreference(host_id=host.id, accepting_bookings=accepting))
+    else:
+        preference.accepting_bookings = accepting
+    await db.flush()
+    return await booking_management(db, host)

@@ -2,6 +2,7 @@
 from fastapi import HTTPException
 from sqlalchemy import case, delete, func, select, update
 
+from app.host_appointments import redact_deleted_appointments
 from app.host_guild import active_membership
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, lock_host_close, utcnow
 from app.models import (
@@ -39,6 +40,7 @@ async def remove_account(db, user, host):
     identities = (user, host) if host else (user,)
     actor_ids = [identity.user_id for identity in identities]
     account_ids = {identity.user_id: identity.id for identity in identities}
+    await redact_deleted_appointments(db, account_ids.values())
     application_filter = (HostApplication.account_id == user.id, HostApplication.user_id == user.user_id)
     # Preserve the outstanding host settlement and unfinished call rules.
     if (await host_status(db, host or user)) in HOST_INCOME_STATES:

@@ -2,14 +2,16 @@ import asyncio
 import json
 import logging
 import random
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends, Header, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
+from app.localized_text import LANGUAGE_HEADER
 from app.host_settlement import HOST_BLOCKED_STATES, host_status, record_earning
 from app.database import AsyncSessionLocal, get_db, get_db_readonly
 from app.models import ChatMessage, Gift, GiftCharge, GiftRecord, HostSettlementConfig, User
@@ -43,9 +45,13 @@ GIFT_REPLY_MESSAGES = [
 ]
 
 @router.get("/user/gifts")
-async def get_gifts(user: User = Depends(current_user_readonly), db: AsyncSession = Depends(get_db_readonly, scope="function")):
-    """Get all gifts sorted by price. Anchors also receive their net income price."""
-    result = await db.execute(select(Gift).order_by(Gift.gift_price.asc()))
+async def get_gifts(
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope="function"),
+    language: Annotated[str | None, Header(alias=LANGUAGE_HEADER)] = None,
+):
+    """Get enabled gifts sorted by price. Anchors also receive their net income price."""
+    result = await db.execute(select(Gift).where(Gift.enabled.is_(True)).order_by(Gift.gift_price.asc()))
     gifts = result.scalars().all()
     income_ratio = None
     if user.is_anchor and await host_status(db, user) == "active":
@@ -57,7 +63,7 @@ async def get_gifts(user: User = Depends(current_user_readonly), db: AsyncSessio
             income_ratio = config[0] * config[1] / 100_000_000
     items = []
     for gift in gifts:
-        item = gift.to_dict()
+        item = gift.to_dict(language)
         if income_ratio is not None:
             item["anchor_price"] = max(1, int(round((gift.gift_price or 0) * income_ratio)))
         items.append(item)
@@ -76,7 +82,7 @@ async def send_gift(
         raise HTTPException(status_code=400, detail="Cannot send gift to yourself")
 
     gift = await db.get(Gift, data.gift_id)
-    if not gift:
+    if gift is None or not gift.enabled:
         raise HTTPException(status_code=404, detail="Gift not found")
 
     wallets = {}
@@ -135,7 +141,7 @@ async def send_gift(
     should_auto_reply = receiver_is_ai and not user.is_review
     message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
-    db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.gift_name,
+    db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.display_name(),
                       quantity=data.num, unit_diamonds=gift.gift_price))
     if request_message is not None:
         request_payload = request_message.content_data()
