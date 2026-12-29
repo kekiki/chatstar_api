@@ -1,7 +1,7 @@
 """
 User database model.
 """
-from sqlalchemy import BigInteger, Column, Integer, String, Boolean, ForeignKey, false
+from sqlalchemy import BigInteger, Column, Integer, JSON, String, Boolean, ForeignKey, false
 from app.database import Base
 import datetime
 from app.media_playback import public_asset_url
@@ -38,6 +38,7 @@ class User(Base):
     total = Column(Integer, default=0)
     firebase_token = Column(String(255))
     is_reward_received = Column(Boolean, default=False)
+    welcome_reward_notice = Column(JSON(none_as_null=True))
 
     gender = Column(Integer, default=0)
     call_card_num = Column(Integer, default=0)
@@ -48,8 +49,10 @@ class User(Base):
     follow_count = Column(Integer, default=0)
     fans_count = Column(Integer, default=0)
     like_count = Column(Integer, default=0)
-    call_price = Column(Integer, default=3600)
+    call_price = Column(Integer, default=2400)
     is_real = Column(Boolean, nullable=False, default=False, server_default=false())
+    host_task_timezone = Column(String(64))
+    host_task_timezone_set_at_ms = Column(BigInteger)
     do_not_disturb_until = Column(Integer, nullable=False, default=0, server_default="0")
     tags = Column(String)
     info = Column(String)

@@ -4,7 +4,7 @@ User information routes.
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, select, delete, update
+from sqlalchemy import func, select, delete, or_
 from sqlalchemy.orm import load_only
 from pydantic import BaseModel, StrictInt
 from starlette.datastructures import UploadFile
@@ -12,39 +12,70 @@ from starlette.datastructures import UploadFile
 import logging
 import random
 import datetime
+import re
 from hashlib import blake2b
 from time import time
 from typing import Literal, Optional
+from uuid import uuid4
 
+from app.account_deletion import remove_account
 from app.activity import schedule_user_activity
+from app.call_fees import call_price, initial_debit
+from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
 from app.database import get_db, get_db_readonly
-from app.host_identity import identity_flags, paired_user_filter
-from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, host_status_not_in, lock_host_close, utcnow
+from app.host_identity import host_party, identity_flags, paired_user_filter
+from app.host_settlement import HOST_EXIT_STATES, host_status_not_in, not_managed_host
 from app.ip_location.country_names import (
     country_filter_labels, english_country_name, profile_country_choices, profile_country_code,
 )
 from app.logging_config import log_event
-from app.online_status import LIVE, OFFLINE
+from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
 from app.presence import get_user_online_statuses
 from app.profile_album import (
     ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
-    reorder_album, store_album_upload,
+    lock_album_owner, remember_existing_album_item, reorder_album, store_album_upload,
 )
 from app.profile_languages import PROFILE_LANGUAGES
-from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, ChatMessage, Call, TaskRecord, UserReport
+from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, UserUpload
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
 from app.security.android_restore import begin_auth_write, lock_current_session, revoke_restore_key
-from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
+from app.security.identity_session import lock_identity_session, lock_login_pair
 from app.translator import Translator
 from app.r2_client import get_r2_client
+from app.user_uploads import DIRECT_UPLOAD_GRACE_SECONDS
+from app.ws_manager import ws_manager
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["users"])
 
 # The country picker is localized to the interface language, not the profile language.
 _INTERFACE_LOCALES = {"en", "id", "ar", "th", "vi", "hi", "fil", "es", "pt", "tr", "zh"}
+_PROFILE_TAG_LIMIT = 20
+_INVALID_PROFILE_TAG = re.compile(r"[,，\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+async def _edit_profile_tag(db: AsyncSession, user: User, add: str | None, remove: str | None):
+    if add is not None:
+        if remove is not None or not add.strip() or _INVALID_PROFILE_TAG.search(add):
+            raise HTTPException(status_code=422, detail="Add or remove one tag at a time")
+        add = add.strip()
+
+    # Work against the current value under a row lock, so simultaneous edits on
+    # different devices don't replace one another. Keep the public CSV format.
+    await db.refresh(user, attribute_names=["tags"], with_for_update=True)
+    tags = [tag for part in (user.tags or "").split(",") if (tag := part.strip())]
+    if add is not None:
+        if any(tag.lower() == add.lower() for tag in tags):
+            raise HTTPException(status_code=409, detail="Tag already exists")
+        if len(set(tags)) >= _PROFILE_TAG_LIMIT:
+            raise HTTPException(status_code=409, detail="Profile tag limit reached")
+        tags.append(add)
+    elif remove is not None:
+        removed_tag = remove.strip()
+        tags = [tag for tag in tags if tag != removed_tag]
+    user.tags = ",".join(tags)
 
 @router.get("/user/info")
 async def get_user_info(user: User = Depends(current_user_readonly),
@@ -92,6 +123,12 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         language = PROFILE_LANGUAGES.get(data.language_code.lower())
         if language is None:
             raise HTTPException(status_code=422, detail="Unsupported profile language code")
+    if data.call_price is not None:
+        await db.refresh(user, attribute_names=["is_anchor"], with_for_update=True)
+        if not user.is_anchor:
+            raise HTTPException(status_code=403, detail="Only anchors can change their call price")
+    if data.add_tag is not None or data.remove_tag is not None:
+        await _edit_profile_tag(db, user, data.add_tag, data.remove_tag)
 
     if data.avatar:
         user.avatar = data.avatar
@@ -105,6 +142,8 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         user.country = country
     if language is not None:
         user.language_code, user.language_name = language
+    if data.call_price is not None:
+        user.call_price = data.call_price
     if data.do_not_disturb is not None:
         user.do_not_disturb_until = int(time()) + 86400 if data.do_not_disturb else 0
     statuses = await get_user_online_statuses(db, [user])
@@ -139,8 +178,7 @@ async def upload_album(request: Request, response: Response, is_video: bool, is_
         file = form.get('file')
         if not isinstance(file, UploadFile):
             raise HTTPException(status_code=422, detail='An album file is required')
-        media = await store_album_upload(file, user_id=user.user_id, is_video=is_video, is_vip=is_vip)
-    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
+        media = await store_album_upload(db, file, user=user, is_video=is_video, is_vip=is_vip)
     db.add(media)
     await db.flush()
     response.headers['Cache-Control'] = 'private, no-store'
@@ -159,23 +197,34 @@ async def save_album_order(data: AlbumOrder, response: Response,
 @router.delete("/user/album/{media_id}")
 async def delete_album_item(media_id: int, user: User = Depends(current_user),
                             db: AsyncSession = Depends(get_db, scope="function")):
-    # Coordinate with uploads and reorders, and only remove this owner's album records.
-    await db.execute(select(User.user_id).where(User.user_id == user.user_id).with_for_update())
-    removed_id = await db.scalar(delete(Media).where(
+    await lock_album_owner(db, account_id=user.id, user_id=user.user_id, session_id=user.login_session_id)
+    removed = await db.scalar(delete(Media).where(
         Media.id == media_id, Media.user_id == user.user_id, album_filter(),
-    ).returning(Media.id))
-    if removed_id is None:
+    ).returning(Media))
+    if removed is None:
         raise HTTPException(status_code=404, detail='Profile album item not found')
-    # Historical media can reference shared assets; don't delete the storage object.
+    # Preserve ownership for account cleanup even after the album entry has been hidden.
+    await remember_existing_album_item(db, user.id, removed)
     return {"code": 200}
 
 
 @router.get("/user/uploadUrl")
-async def get_upload_url(user: User = Depends(current_user_readonly), suffix: str = "png"):
-    """Get upload URL for user avatar."""
+async def get_upload_url(response: Response, background_tasks: BackgroundTasks,
+                         authorization: str | None = Header(None),
+                         suffix: str = Query('png', pattern=r'^[A-Za-z0-9]{1,16}$'),
+                         db: AsyncSession = Depends(get_db, scope="function")):
+    """Issue a PUT for an avatar or chat attachment and record ownership before returning it."""
+    user = await lock_current_session(db, authorization)
     r2_client = get_r2_client()
-    resp = await r2_client.get_r2_upload_url(suffix)
-    return {"code": 200, "data": resp}
+    key = f'users/{uuid4()}.{suffix}'
+    expires_in = 3600
+    result = r2_client.presign_user_upload(key, expires_in)
+    db.add(UserUpload(owner_account_id=user.id, bucket=r2_client.bucket_name, object_key=key,
+                      private_storage=False, delete_after=int(time()) + expires_in + DIRECT_UPLOAD_GRACE_SECONDS))
+    response.headers['Cache-Control'] = 'private, no-store'
+    schedule_user_activity(background_tasks, user.user_id, user.is_anchor, user.is_real)
+    return {"code": 200, "data": result}
+
 
 @router.post("/user/googleAttribution")
 async def set_user_attribution(
@@ -202,68 +251,36 @@ async def set_password(data: SetPasswordRequest, authorization: str | None = Hea
     user.password = get_hash(data.password)
     return {"code": 200, "data": {"message": "Password set successfully"}}
 
-async def _delete_user_related_records(db: AsyncSession, user: User, host: User | None = None):
-    """Delete records related to the user, including Android restore credentials."""
-    user_id = user.user_id
-    actor_ids = [user_id, host.user_id] if host else [user_id]
-    await revoke_restore_key(db, user.id)
-    application_filter = (HostApplication.account_id == user.id, HostApplication.user_id == user_id)
-    if (await host_status(db, host or user)) in HOST_INCOME_STATES:
-        if any([await has_unfinished_call(db, actor_id) for actor_id in actor_ids]):
-            raise HTTPException(409, 'End the current call before deleting your account')
-        await lock_host_close(db)
-    await db.execute(delete(HostApplication).where(*application_filter,
-                                                 ~HostApplication.status.in_((*HOST_INCOME_STATES, 'closed'))))
-    await db.execute(update(HostApplication).where(*application_filter).values(
-        status=case((HostApplication.status.in_(('active', 'paused')), 'exiting'), else_=HostApplication.status),
-        exit_requested_at=case((HostApplication.status.in_(('active', 'paused')), utcnow()),
-                               else_=HostApplication.exit_requested_at),
-        contact_email=None,
-    ))
-    await db.execute(delete(ChatMessage).where(
-        (ChatMessage.sender_id.in_(actor_ids)) | (ChatMessage.receiver_id.in_(actor_ids))
-    ))
-    await db.execute(delete(Call).where(
-        (Call.user_id.in_(actor_ids)) | (Call.anchor_id.in_(actor_ids))
-    ))
-    await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))
-    await db.execute(delete(UserReport).where(
-        (UserReport.user_id.in_(actor_ids)) | (UserReport.report_user_id.in_(actor_ids))
-    ))
+async def _finish_account_deletion(db, user, host, background_tasks, login_method):
+    for user_id, session_id in await remove_account(db, user, host):
+        background_tasks.add_task(ws_manager.revoke_session, user_id, session_id)
+    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method=login_method)
+    return {"code": 200, "data": {"message": "Account deleted successfully"}}
 
 
 @router.post("/user/deleteAccount")
-async def delete_account(authorization: str | None = Header(None), db: AsyncSession = Depends(get_db, scope="function")):
+async def delete_account(background_tasks: BackgroundTasks, authorization: str | None = Header(None),
+                         db: AsyncSession = Depends(get_db, scope="function")):
     """Delete the current user's account."""
     user, host, _, _ = await lock_identity_session(db, authorization)
-    await _delete_user_related_records(db, user, host)
-    clear_identity_sessions(user, host)
-    if host:
-        await db.delete(host)
-    await db.delete(user)
-    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="session")
-    return {"code": 200, "data": {"message": "Account deleted successfully"}}
+    return await _finish_account_deletion(db, user, host, background_tasks, 'session')
+
 
 @router.post("/user/deleteAccountWithAccountPassword")
-async def delete_account_with_account_password(data: DeleteAccountWithAccountPasswordRequest, db: AsyncSession = Depends(get_db, scope="function")):
+async def delete_account_with_account_password(data: DeleteAccountWithAccountPasswordRequest,
+                                               background_tasks: BackgroundTasks,
+                                               db: AsyncSession = Depends(get_db, scope="function")):
     """Delete account with user_id and password."""
     await begin_auth_write(db)
     result = await db.execute(select(User).where(User.user_id == data.username).with_for_update())
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    
     if not user.password or not verify_password(data.password, user.password):
         raise HTTPException(status_code=401, detail="Invalid password")
-    
     user, host, _ = await lock_login_pair(db, user)
-    await _delete_user_related_records(db, user, host)
-    clear_identity_sessions(user, host)
-    if host:
-        await db.delete(host)
-    await db.delete(user)
-    log_event(logger, logging.INFO, "user.account_delete_requested", user_id=user.user_id, login_method="password")
-    return {"code": 200, "data": {"message": "Account deleted successfully"}}
+    return await _finish_account_deletion(db, user, host, background_tasks, 'password')
+
 
 @router.post("/user/updateFirebaseToken")
 async def update_firebase_token(data: UpdateFirebaseTokenRequest, background_tasks: BackgroundTasks,
@@ -298,8 +315,8 @@ async def get_users(
 ):
     conds = [User.is_anchor == False] if user.is_anchor else [User.is_anchor == True]
     conds.append(~paired_user_filter(user.user_id, User.user_id))
-    if not user.is_anchor:
-        conds.append(host_status_not_in(User, ('exiting', 'exited', 'closed')))
+    # Final settlement may clear is_anchor; don't rediscover the account as a regular user.
+    conds.append(host_status_not_in(User, HOST_EXIT_STATES))
     if user.is_review:
         conds.append(User.is_review == True)
     if country:
@@ -320,13 +337,25 @@ async def get_users(
         db, [candidate for candidate, _ in candidates],
         live_media_user_ids={candidate.user_id for candidate, has_media in candidates if has_media},
     )
+    connected_online_ids = {
+        candidate.user_id for candidate, _ in candidates
+        if statuses[candidate.user_id] == ONLINE and not is_ai_anchor(candidate)
+    }
+
+    def presence_group(uid: int) -> int:
+        status = statuses[uid]
+        if status == BUSY or uid in connected_online_ids:
+            return 0
+        if status == PUSH_REACHABLE:
+            return 1
+        return 3 if status == OFFLINE else 2
 
     # A viewer-specific daily random rank keeps page membership stable across
     # requests as long as the matching users and their presence groups don't change.
     seed = f"{user.user_id}:{int(time()) // 86400}:".encode()
     ordered_ids = sorted(
         (uid for uid, status in statuses.items() if not is_live or status == LIVE),
-        key=lambda uid: (statuses[uid] == OFFLINE, blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
+        key=lambda uid: (presence_group(uid), blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
     )
     total = len(ordered_ids)
     offset = (page - 1) * page_size
@@ -345,7 +374,7 @@ async def get_users(
 
     # Refreshes can reshuffle a page without moving users across page boundaries.
     random.shuffle(anchor_user_ids)
-    anchor_user_ids.sort(key=lambda uid: statuses[uid] == OFFLINE)
+    anchor_user_ids.sort(key=presence_group)
     anchors_by_id = {anchor.user_id: anchor for anchor in await db.scalars(
         select(User).where(User.user_id.in_(anchor_user_ids))
     )}
@@ -487,9 +516,126 @@ async def get_user_detail(
     return {"code": 200, "data": anchor_dict}
 
 
+class AibCandidateRequest(BaseModel):
+    supports_realtime: bool = False
+    call_protocol: int = 1
+    peer_id: int | None = None
+
+
+def _aib_candidate_data(user: User, mode: str):
+    return {
+        "user_id": user.user_id,
+        "mode": mode,
+        "nickname": user.nickname or "",
+        "avatar": user.resolved_avatar or "",
+        "gender": user.gender,
+        "is_real": bool(user.is_real),
+        **({"realtime_ready": True} if mode == "realtime" else {}),
+    }
+
+
+async def _realtime_aib_candidates(request: Request, db: AsyncSession, caller: User,
+                                  peer_id: int | None) -> list[User]:
+    from app.routers import realtime_calls  # Shares the live signaling registry and eligibility query.
+    from app.ws_manager import ws_manager
+
+    if caller.is_anchor or caller.user_id in realtime_calls.sessions.active:
+        return []
+    # An unsolicited prompt requires a live session, not just a push token or an active host profile.
+    online = ws_manager.online_user_ids() - realtime_calls.sessions.active.keys()
+    if not online or (peer_id is not None and peer_id not in online):
+        return []
+    try:
+        realtime_calls.config(request)
+    except HTTPException as error:
+        if error.status_code != 503:
+            raise
+        return []
+
+    active_host = select(HostApplication.account_id).where(
+        host_party(User), HostApplication.status == "active",
+    ).correlate(User).exists()
+    query = realtime_calls.eligible_realtime_peers(caller).where(
+        active_host, User.user_id.in_(online),
+        func.coalesce(User.do_not_disturb_until, 0) <= int(time()),
+    )
+    if peer_id is not None:
+        query = query.where(User.user_id == peer_id)
+
+    hosts = []
+    for host in await db.scalars(query):
+        if (caller.user_id in realtime_calls.sessions.active or
+                host.user_id in realtime_calls.sessions.active or
+                not ws_manager.is_session_online(host.user_id, host.login_session_id)):
+            continue
+        try:
+            price = call_price(host.call_price)
+        except (ValueError, OverflowError):
+            continue
+        if initial_debit(caller, price, False) is not None:
+            hosts.append(host)
+    return hosts
+
+
+@router.post("/user/getAibCandidate")
+async def get_aib_candidate(
+    data: AibCandidateRequest,
+    request: Request,
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope="function"),
+):
+    """Return an AIB candidate with an explicit legacy/realtime mode.
+
+    Protocol 3 treats no eligible candidate as a normal, empty response.
+    The original /user/getAibUser endpoint remains integer-only for old clients.
+    """
+    normal_query = (
+        select(User)
+        .join(Media, Media.user_id == User.user_id)
+        .where(
+            User.user_id != user.user_id,
+            User.is_anchor.is_(True),
+            User.is_real.is_(False),
+            Media.video_type == 1,
+            Media.is_video.is_(True),
+            or_(Media.url != "", Media.object_key != ""),
+            not_managed_host(User),
+        )
+        .distinct()
+    )
+    if data.peer_id is not None:
+        normal_query = normal_query.where(User.user_id == data.peer_id)
+    candidates = [(candidate, "aib") for candidate in await db.scalars(normal_query)]
+    if data.supports_realtime and data.call_protocol >= 2:
+        realtime = await _realtime_aib_candidates(request, db, user, data.peer_id)
+        candidates.extend((candidate, "realtime") for candidate in realtime)
+
+    if not candidates:
+        if data.call_protocol >= 3:
+            return {"code": 200, "data": None}
+        raise HTTPException(status_code=400, detail="Create call failed")
+
+    candidate, mode = random.choice(candidates)
+    return {"code": 200, "data": _aib_candidate_data(candidate, mode)}
+
+
 @router.post("/user/getAibUser")
 async def get_aib_user(db: AsyncSession = Depends(get_db_readonly, scope="function")):
-    media_result = await db.execute(select(Media).where(Media.video_type == 1, Media.is_video == True))
+    # AIB is the legacy playback fallback. Never choose a managed/real host
+    # here: real hosts must be reached through /api/call/realtime, otherwise the
+    # incoming screen can accept a real host and then fall into /api/call/prepare.
+    media_result = await db.execute(
+        select(Media)
+        .join(User, User.user_id == Media.user_id)
+        .where(
+            Media.video_type == 1,
+            Media.is_video.is_(True),
+            or_(Media.url != "", Media.object_key != ""),
+            User.is_anchor.is_(True),
+            User.is_real.is_(False),
+            not_managed_host(User),
+        )
+    )
     medias = media_result.scalars().all()
     if len(medias) <= 0:
         raise HTTPException(status_code=400, detail="Create call failed")

@@ -18,10 +18,12 @@ from app.host_settlement import is_paused, not_paused
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
+from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import public_asset_url
 from app.models import Call, User
 from app.models.user_block import UserBlock
 from app.presence import active_simulated_viewers
+from app.realtime_billing import now as utc_now
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
 from app.security import current_user_readonly
@@ -60,6 +62,8 @@ class Invite(BaseModel):
     billing_version: int | None = None
     mode: Literal['direct', 'match'] = 'direct'
     media_receipts: bool = False
+    card_income_supported: bool = False
+    expected_call_price: int | None = Field(default=None, ge=0)
 
 
 MediaSid = Annotated[str, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_\-]+$')]
@@ -79,6 +83,7 @@ class Update(BaseModel):
     media_receipt: MediaReceiptBody | None = None
     billing_period: int | None = Field(default=None, ge=1)
     billing_version: int | None = None
+    card_income_supported: bool = False
 
 
 def ok(data: dict):
@@ -89,6 +94,20 @@ def invite_unavailable(reason: str):
     # Do not expose eligibility details (e.g. blocks) or credentials to callers.
     log_event(logger, logging.INFO, 'realtime_call.invite_unavailable', reason=reason)
     return ok({'state': 'unavailable'})
+
+
+def eligible_realtime_peers(caller: User):
+    caller_id = caller.user_id
+    blocked = select(UserBlock.id).where(or_(
+        (UserBlock.user_id == caller_id) & (UserBlock.block_user_id == User.user_id),
+        (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == caller_id),
+    )).correlate(User).exists()
+    eligible_role = (User.is_anchor.is_not(True) if caller.is_anchor
+                     else User.is_anchor.is_(True) & User.is_real.is_(True))
+    return select(User).where(
+        User.user_id != caller_id, eligible_role, ~blocked,
+        not_paused(User), ~paired_user_filter(caller_id, User.user_id),
+    )
 
 
 @router.post('')
@@ -112,17 +131,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     except (ValueError, OverflowError):
         return invite_unavailable('invalid_call_price')
 
-    blocked = select(UserBlock.id).where(or_(
-        (UserBlock.user_id == user.user_id) & (UserBlock.block_user_id == User.user_id),
-        (UserBlock.user_id == User.user_id) & (UserBlock.block_user_id == user.user_id),
-    )).correlate(User).exists()
-    if caller_is_anchor:
-        eligible_role = User.is_anchor.is_not(True)
-    else:
-        eligible_role = User.is_anchor.is_(True) & User.is_real.is_(True)
-    query = select(User).where(
-        eligible_role, ~blocked, not_paused(User), ~paired_user_filter(caller_id, User.user_id),
-    )
+    query = eligible_realtime_peers(user)
     if caller_is_anchor and await is_paused(db, user):
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
 
@@ -140,6 +149,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             price=price, is_match=match_billing, payer_id=peer_id if caller_is_anchor else caller_id,
             caller_media_receipt=data.media_receipts, allow_push=allow_push,
             expected_sessions=(caller_session, peer_session),
+            card_income_supported=bool(data.card_income_supported and caller_is_anchor),
         )
         if random_target and 'call_id' in snapshot:
             snapshot.update(peer_id=peer_id, peer_name=peer_name, peer_avatar=peer_avatar)
@@ -151,19 +161,29 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             return invite_unavailable('peer_ineligible')
         if (peer.do_not_disturb_until or 0) > int(time()):
             return ok({'state': 'busy'})
+        if not caller_is_anchor:
+            if not ws_manager.is_session_online(peer.user_id, peer.login_session_id):
+                return invite_unavailable('host_socket_unavailable')
+            if caller_id in sessions.active or peer.user_id in sessions.active:
+                return ok({'state': 'busy'})
         try:
             price = caller_price if caller_price is not None else call_price(peer.call_price)
         except (ValueError, OverflowError):
             return invite_unavailable('invalid_call_price')
+        if not caller_is_anchor and data.expected_call_price is not None and data.expected_call_price != price:
+            return ok({'state': 'price_changed', 'quoted_call_price': price})
         if not caller_is_anchor and initial_debit(user, price, False) is None:
             return ok({'state': 'payer_balance_insufficient'})
-        return ok(await dial(peer, price, allow_push=True))
+        # A host may still call regular users via push; a regular user dialing a
+        # host must reach the current session over WebSocket or fail unbilled.
+        return ok(await dial(peer, price, allow_push=caller_is_anchor))
 
     if caller_price is None and initial_debit(user, 0, True) is None:
         return ok({'state': 'payer_balance_insufficient'})
     query = query.where(User.do_not_disturb_until <= int(time()))
     if caller_price is None:
-        query = query.where(User.call_price >= 0)
+        query = query.where(User.call_price >= 0,
+                            User.user_id.not_in(recent_skipped_match_peers(caller_id, utc_now())))
     else:
         # Match initial_debit's ordinary call-card or diamond eligibility.
         in_playback = active_simulated_viewers().where(Call.user_id == User.user_id).correlate(User).exists()
@@ -186,12 +206,16 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
             )
         else:
             candidates = online - excluded
+            if match_billing:
+                candidates -= sessions.recent_match_skips(caller_id)
             if not candidates:
                 continue
             tier = query.where(User.user_id.in_(candidates))
         for peer in await db.scalars(tier):
             if caller_id in sessions.active:
                 return ok({'state': 'busy'})
+            if match_billing and not ws_manager.is_session_online(peer.user_id, peer.login_session_id):
+                continue
             try:
                 price = caller_price if caller_price is not None else call_price(peer.call_price)
             except (ValueError, OverflowError):
@@ -215,7 +239,9 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
     if call is None:
         raise HTTPException(404, 'Call not found')
     if data.action == 'accept':
-        sessions.accept(call, user_id, device.hex, settings, callee_media_receipt=data.media_receipts)
+        sessions.accept(call, user_id, device.hex, settings,
+                         callee_media_receipt=data.media_receipts,
+                         card_income_supported=data.card_income_supported)
     elif data.action == 'end':
         sessions.end(call, user_id, device.hex, settings, end_reason=data.end_reason)
     else:

@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace
@@ -63,6 +63,8 @@ def billing_api(tmp_path, monkeypatch):
     app.include_router(tasks.router)
     app.include_router(transactions.router)
     app.dependency_overrides[chat.current_user] = current_user
+    app.dependency_overrides[chat.current_user_readonly] = current_user
+    app.dependency_overrides[chat.get_db_readonly] = database.get_db
     app.dependency_overrides[gifts.current_user] = current_user
     app.dependency_overrides[transactions.current_user_readonly] = current_user
     with TestClient(app) as client:
@@ -220,7 +222,6 @@ def test_chat_to_real_anchor_delivers_original_message_without_ai_reply(billing_
             assert (content["gift_id"], content["count"]) == (message["gift_id"], message["gift_count"])
         else:
             assert content == message["content"]
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         assert ws.receive_json() == {
             "event": "ws_event_send_chat_message", "data": response["data"] | {"user_id": 10},
         }
@@ -239,7 +240,6 @@ def test_chat_text_is_redacted_in_response_storage_delivery_and_history(billing_
         })
         assert response.status_code == 200
         assert response.json()["data"]["content"] == expected
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         event = ws.receive_json()
         assert event["event"] == "ws_event_send_chat_message"
         assert event["data"]["content"] == expected
@@ -328,7 +328,7 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     sent = response.json()
     assert sent["code"] == 200
     assert api.query("SELECT sender_id, receiver_id, is_delivered FROM chat_messages") == [(10, 30, 0)]
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30)]
     api.query("UPDATE app_gifts SET gift_name='New name', gift_price=99 WHERE id=1")
     assert api.query("""SELECT r.sender_id, r.receiver_id, c.gift_name, c.quantity, c.unit_diamonds,
             t.user_id, t.amount, t.asset_type, t.transaction_type
@@ -351,7 +351,7 @@ def test_paid_gift_to_real_anchor_is_delivered_on_reconnect(billing_api):
     with api.connect(30) as ws:
         ws.send_json({"action": "ping"})
         assert ws.receive_json()["event"] == "error"  # Delivered messages are not replayed again.
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30)]
     api.gift_reply.assert_not_awaited()
 
 
@@ -414,7 +414,6 @@ def test_paid_gift_to_online_real_anchor_only_delivers_after_success(billing_api
         gift = {"user_id": 30, "gift_id": 1}
         assert api.client.post("/api/user/sendGift", json=gift | {"num": 2}).json()["code"] == 2001
         assert api.client.post("/api/user/sendGift", json=gift).json()["code"] == 200
-        assert ws.receive_json()["event"] == "ws_event_user_assets_changed"
         push = ws.receive_json()
         assert push["event"] == "ws_event_send_chat_message"
         assert push["data"]["type"] == "gift"
@@ -431,21 +430,132 @@ def test_ai_anchor_keeps_chat_and_paid_gift_auto_replies(billing_api):
     api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)
 
 
-def test_solicitation_can_select_real_anchor(billing_api):
+def test_solicitation_excludes_offline_real_anchor_even_with_push(billing_api, monkeypatch):
+    from app import android_push
     from app.routers.chat import _pick_random_anchor
 
-    async def pick_with_ai_anchor_excluded():
-        async with billing_api.sessions() as db:
-            return await _pick_random_anchor(db, 10, {20})
+    api = billing_api
+    monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
+    api.query("UPDATE app_users SET firebase_token = 'device-token' WHERE user_id = 30")
 
-    anchor = billing_api.client.portal.call(pick_with_ai_anchor_excluded)
-    assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+    async def pick(recent=()):
+        async with api.sessions() as db:
+            return await _pick_random_anchor(db, 10, set(recent))
+
+    assert api.client.portal.call(pick).user_id == 20
+    assert api.client.portal.call(pick, {20}) is None
+
+    with api.connect(30) as anchor_socket:
+        anchor_socket.send_json({"action": "ping"})
+        assert anchor_socket.receive_json()["event"] == "error"
+        anchor = api.client.portal.call(pick, {20})
+        assert anchor is not None and anchor.user_id == 30 and anchor.is_real
+        api.query("UPDATE app_users SET login_session_id = 'replaced' WHERE user_id = 30")
+        assert api.client.portal.call(pick, {20}) is None  # A superseded socket is not online.
+        assert api.client.portal.call(pick).user_id == 20
+        api.query("UPDATE app_users SET login_session_id = 'fixture' WHERE user_id = 30")
+        api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+            SELECT id, user_id, 'US', 'English', 'exiting', '2026-12-26 00:00:00' FROM app_users WHERE user_id = 30""")
+        assert api.client.portal.call(pick, {20}) is None  # Exit overrides a live socket.
+
+
+@pytest.mark.parametrize("changed", ["disconnect", "exiting"])
+def test_real_anchor_opener_is_dropped_if_eligibility_changes_during_generation(billing_api, monkeypatch, changed):
+    from app.models import User
+    from app.routers import chat
+
+    api = billing_api
+    sender_online = True
+    monkeypatch.setattr(chat.ws_manager, "is_session_online", lambda uid, sid: sender_online)
+    send = AsyncMock()
+    monkeypatch.setattr(chat, "send_live_chat_text", send)
+
+    async def generate(**_):
+        nonlocal sender_online
+        if changed == "disconnect":
+            sender_online = False
+        else:
+            api.query("UPDATE host_applications SET status = 'exiting' WHERE user_id = 30")
+        return "Hello!"
+
+    ai = AsyncMock(side_effect=generate)
+    monkeypatch.setattr(chat.ai_client, "chat_endpoint", ai)
+    api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+        SELECT id, user_id, 'US', 'English', 'active', '2026-12-26 00:00:00' FROM app_users WHERE user_id = 30""")
+
+    async def send_opener():
+        async with api.sessions() as db:
+            anchor = await db.scalar(select(User).where(User.user_id == 30))
+            return await chat._send_solicit_message(db, anchor, 10)
+
+    assert api.client.portal.call(send_opener) is False
+    ai.assert_awaited_once()
+    send.assert_not_awaited()
+    assert api.query("SELECT id FROM chat_messages") == []
+
+
+@pytest.mark.parametrize("anchor_id, sender_online, online", [(30, True, True), (30, True, False),
+                                                           (30, False, True), (20, False, True)])
+def test_real_anchor_solicitation_is_live_only(billing_api, monkeypatch, anchor_id, sender_online, online):
+    from app.models import User
+    from app.routers import chat
+
+    api = billing_api
+    text = "Hello, want to chat?"
+    api.query("UPDATE app_users SET nickname = 'Host' WHERE user_id = ?", (anchor_id,))
+    ai = AsyncMock(return_value=text)
+    monkeypatch.setattr(chat.ai_client, "chat_endpoint", ai)
+
+    async def send_opener():
+        async with api.sessions() as db:
+            anchor = await db.scalar(select(User).where(User.user_id == anchor_id))
+            return await chat._send_solicit_message(db, anchor, 10)
+
+    with (
+        api.connect(30) if sender_online else nullcontext() as anchor_socket,
+        api.connect(10) if online else nullcontext() as ws,
+    ):
+        if anchor_socket is not None:
+            anchor_socket.send_json({"action": "ping"})
+            assert anchor_socket.receive_json()["event"] == "error"
+        if ws is not None:
+            ws.send_json({"action": "ping"})
+            assert ws.receive_json()["event"] == "error"
+
+        if anchor_id == 30 and not sender_online:
+            assert api.client.portal.call(send_opener) is False
+            ai.assert_not_awaited()
+        else:
+            assert api.client.portal.call(send_opener) is online
+        if ws is not None and (anchor_id == 20 or sender_online):
+            push = ws.receive_json()
+            assert push["event"] == "ws_event_send_chat_message"
+            data = push["data"]
+            assert data["content"] == text
+            assert data["type"] == "text"
+            assert data["user_id"] == anchor_id
+            assert data["sender_nickname"] == "Host"
+            assert len(data["id"]) == 32
+            assert data["timestamp"] > 0
+            if anchor_id == 30:
+                assert data["sequence"] is None
+
+    history = api.client.get("/api/chat/history").json()["data"]["messages"]
+    if anchor_id == 30:
+        assert api.query("SELECT id FROM chat_messages") == []
+        assert history == []
+        with api.connect(10) as ws:
+            ws.send_json({"action": "ping"})
+            assert ws.receive_json()["event"] == "error"
+    else:
+        assert api.query("SELECT sender_id, receiver_id, content FROM chat_messages") == [(20, 10, text)]
+        assert [message["id"] for message in history] == [data["id"]]
 
 
 def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(billing_api):
     api = billing_api
     session_id = "a0a00000000000000000000000000001"
-    api.query("UPDATE app_users SET is_review = 1 WHERE user_id = 30")
+    api.query("UPDATE app_users SET is_review = 1, balance = 30 WHERE user_id = 30")
     api.query("UPDATE app_users SET balance = 50, chat_card_num = 0 WHERE user_id = 10")
     api.query(f"""INSERT INTO realtime_call_billing
         (session_id, caller_id, callee_id, is_match, price, paid_until, opened, finished, room_closed)
@@ -472,8 +582,6 @@ def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(bill
             })
             assert response.json()["code"] == 200
             assert source.receive_json()["event"] == "ws_event_user_assets_changed"
-            if receiver_id == 30:
-                assert socket.receive_json()["event"] == "ws_event_user_assets_changed"
             push = socket.receive_json()
             assert push["event"] == "ws_event_send_chat_message"
             assert push["data"]["type"] == "gift"
@@ -481,7 +589,7 @@ def test_review_account_exchanges_text_and_gifts_with_real_peer_during_call(bill
             assert push["data"]["content"]["count"] == 2
 
     assert api.query("SELECT COUNT(*) FROM chat_messages WHERE is_delivered = 1") == [(4,)]
-    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, 30), (30, -30)]
+    assert api.query("SELECT user_id, amount FROM app_transactions ORDER BY id") == [(10, -30), (30, -30)]
     api.chat_reply.assert_not_awaited()
     api.gift_reply.assert_not_awaited()
 
@@ -567,6 +675,43 @@ def test_completed_gift_updates_task_progress(billing_api):
     assert api.query("SELECT task_id, progress, status FROM app_task_records") == [(100, 1, 1)]
 
 
+@pytest.mark.parametrize('chat_cards', [0, 1])
+@pytest.mark.parametrize('managed', [False, True])
+def test_chat_to_real_host_charges_sender_without_creating_host_income(billing_api, chat_cards, managed):
+    api = billing_api
+    api.query('UPDATE app_users SET chat_card_num = ? WHERE user_id = 10', (chat_cards,))
+    api.query('UPDATE app_users SET balance = 9 WHERE user_id = 30')
+    if managed:
+        api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
+            SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id = 30""")
+        api.query('INSERT INTO host_settlement_config (id, diamonds_per_usd) VALUES (1, 1000)')
+
+    response = api.client.post('/api/chat/send', json={'receiver_id': 30, 'content': 'hello'})
+
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id = 10') == [
+        (20 if chat_cards else 10, 0),
+    ]
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 30') == [(9,)]
+    assert api.query('SELECT user_id, amount FROM app_transactions') == [(10, -1 if chat_cards else -10)]
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM chat_messages') == [(1,)]
+
+
+def test_gift_to_real_host_without_settlement_only_charges_sender(billing_api):
+    api = billing_api
+    api.query('UPDATE app_users SET balance = 9 WHERE user_id = 30')
+
+    response = api.client.post('/api/user/sendGift', json={'user_id': 30, 'gift_id': 1, 'num': 1})
+
+    assert response.status_code == 200 and response.json()['code'] == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 10') == [(5,)]
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 30') == [(9,)]
+    assert api.query('SELECT user_id, amount FROM app_transactions') == [(10, -15)]
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM app_gift_records') == [(1,)]
+
+
 def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
     billing_api.query('UPDATE app_users SET balance = 45 WHERE user_id = 10')
     billing_api.query("INSERT INTO host_settlement_config (id, diamonds_per_usd, call_share_bps) VALUES (1, 1000, 6000)")
@@ -632,3 +777,194 @@ def test_paid_gift_to_ai_anchor_returns_same_message_as_history(billing_api):
     history = api.client.get("/api/chat/history").json()["data"]
     assert history["messages"] == [sent["data"] | {"user_id": 20, "is_self_sent": True}]
     api.gift_reply.assert_awaited_once_with(sender_id=20, receiver_id=10)
+
+
+def _enable_free_chat(api, value='1'):
+    api.query("UPDATE app_users SET package_name='com.chatstar.kekiki', balance=0 WHERE user_id=10")
+    api.query("INSERT INTO app_config (package_name, key, value) VALUES (?, ?, ?)",
+              ('com.chatstar.kekiki', 'free_host_chat_enabled_v2', value))
+
+
+def _send_chat(api, to, sender=10, *, kind='text', protected=True):
+    return api.client.post('/api/chat/send-free' if protected else '/api/chat/send',
+                           headers={'user-id': str(sender)}, json={
+                               'receiver_id': to, 'msg_type': kind, 'content': 'Hello',
+                               'media_url': 'https://example.test/file',
+                           }).json()['code']
+
+
+@pytest.mark.parametrize('cards', [0, 1])
+def test_real_chat_text_is_free_without_reply_or_daily_contact_cap(billing_api, cards):
+    api = billing_api
+    _enable_free_chat(api)
+    api.query('UPDATE app_users SET chat_card_num=? WHERE user_id=10', (cards,))
+    for peer in range(31, 35):
+        api.query('INSERT INTO app_users (user_id, is_anchor, is_real) VALUES (?, 1, 1)', (peer,))
+    policy = api.client.get('/api/chat/policy/30')
+    assert policy.headers['cache-control'] == 'no-store'
+    assert policy.json()['data'] == {'free_chat': True, 'media_allowed': False}
+    for peer in range(30, 35):
+        assert _send_chat(api, peer) == 200
+    for protected in (True, False):
+        assert _send_chat(api, 30, protected=protected) == 200
+    assert api.query('SELECT COUNT(*) FROM chat_messages WHERE sender_id=10') == [(7,)]
+    assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id=10') == [(0, cards)]
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+    api.chat_reply.assert_not_awaited()
+
+
+@pytest.mark.parametrize('consent', ['mutual_follow', 'reply'])
+def test_free_chat_images_require_vip_or_host_and_contact_consent_video_disabled(billing_api, consent):
+    api = billing_api
+    _enable_free_chat(api)
+    assert _send_chat(api, 30, kind='image') == 2412
+    assert _send_chat(api, 30) == 200
+    assert _send_chat(api, 10, sender=30, kind='image') == 2412
+    if consent == 'reply':
+        api.query("""INSERT INTO chat_messages (sender_id, receiver_id, msg_type, content, replay_on_reconnect)
+                      VALUES (30, 10, 'text', 'auto response', 1)""")
+        assert _send_chat(api, 30, kind='image') == 2412
+        assert _send_chat(api, 10, sender=30) == 200
+    else:
+        api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (10,30), (10,30)')
+        assert _send_chat(api, 30, kind='image') == 2412  # duplicates are not mutual
+        api.query('INSERT INTO app_user_follows (user_id, follow_user_id) VALUES (30,10)')
+    assert api.client.get('/api/chat/policy/30').json()['data']['media_allowed'] is True
+    for protected in (True, False):
+        assert _send_chat(api, 30, kind='image', protected=protected) == 2415
+        assert _send_chat(api, 10, sender=30, kind='video', protected=protected) == 2414
+    api.query("UPDATE app_users SET vip_expire_time=unixepoch()+3600 WHERE user_id=10")
+    assert _send_chat(api, 30, kind='image') == 200
+    assert _send_chat(api, 10, sender=30, kind='image') == 200
+    assert _send_chat(api, 30, kind='video') == 2414
+    api.query("UPDATE app_users SET vip_expire_time=unixepoch()-1 WHERE user_id=10")
+    assert _send_chat(api, 30, kind='image') == 2415
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+
+
+@pytest.mark.parametrize('blocker, blocked', [(10, 30), (30, 10)])
+def test_free_text_respects_blocks_in_both_directions(billing_api, blocker, blocked):
+    api = billing_api
+    _enable_free_chat(api)
+    api.query('INSERT INTO app_user_blocks (user_id, block_user_id) VALUES (?,?)', (blocker, blocked))
+    assert _send_chat(api, 30) == 2414
+    assert _send_chat(api, 10, sender=30, protected=False) == 2414
+    assert api.query('SELECT COUNT(*) FROM chat_messages') == [(0,)]
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+
+
+def test_free_chat_fail_closed_legacy_and_ai_unchanged(billing_api):
+    api = billing_api
+    assert _send_chat(api, 30) == 2414
+    assert api.client.get('/api/chat/policy/30').json()['data']['free_chat'] is False
+    _enable_free_chat(api)
+    assert _send_chat(api, 20) == 2414
+    assert api.query('SELECT chat_card_num FROM app_users WHERE user_id=10') == [(1,)]
+    assert _send_chat(api, 20, protected=False) == 200  # AI chat is a separate legacy flow
+    assert api.query('SELECT chat_card_num FROM app_users WHERE user_id=10') == [(0,)]
+    api.chat_reply.assert_awaited_once()
+    api.query("UPDATE app_config SET value='0'")
+    assert _send_chat(api, 30) == 2414  # a stale free composer cannot charge by accident
+    assert api.client.get('/api/chat/policy/30').json()['data']['free_chat'] is False
+    assert api.query('SELECT COUNT(*) FROM app_transactions WHERE user_id=10') == [(1,)]
+
+
+def test_parallel_free_text_cannot_bypass_burst_guard_and_window_reopens(billing_api):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = billing_api
+    _enable_free_chat(api)
+    api.query('INSERT INTO app_users (user_id, is_anchor, is_real) VALUES (31,1,1)')
+    for _ in range(19):
+        assert _send_chat(api, 30) == 200
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        codes = sorted(pool.map(lambda host: _send_chat(api, host), (30, 31)))
+    assert codes == [200, 2413]
+    assert _send_chat(api, 30, protected=False) == 2413
+    assert api.query('SELECT COUNT(*) FROM chat_messages WHERE sender_id=10') == [(20,)]
+    api.query('UPDATE chat_messages SET created_time = created_time - 61')
+    assert _send_chat(api, 31) == 200
+    assert api.query('SELECT COUNT(*) FROM app_transactions') == [(0,)]
+
+
+def test_gifts_still_debit_diamonds_when_free_chat_is_enabled(billing_api):
+    api = billing_api
+    _enable_free_chat(api)
+    api.query('UPDATE app_users SET balance=20 WHERE user_id=10')
+    response = api.client.post('/api/user/sendGift', json={'user_id': 30, 'gift_id': 1, 'num': 1})
+    assert response.json()['code'] == 200
+    assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id=10') == [(5, 1)]
+    assert api.query('SELECT amount FROM app_transactions WHERE user_id=10') == [(-15,)]
+
+
+def test_chat_clear_survives_history_restore_and_preserves_other_viewer(billing_api):
+    api = billing_api
+    sender, peer, unrelated = 10, 30, 20
+    path = '/api/chat/history/preferences'
+    old_incoming = 'a' * 32
+    new_incoming = 'b' * 32
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content,
+                  is_delivered, is_read, created_time) VALUES
+        (1, 'old-outgoing', 10, 30, 'text', 'old outgoing', 1, 0, 100),
+        (2, ?, 30, 10, 'text', 'old incoming', 0, 0, 100),
+        (3, 'other-chat', 20, 10, 'text', 'another chat', 1, 0, 100)
+    ''', (old_incoming,))
+    changed = api.client.post(path, json={'peer_id': peer, 'action': 'clear'})
+    assert changed.status_code == 200
+    assert changed.headers['cache-control'] == 'private, no-store'
+    rules = changed.json()['data']['rules']
+    assert [(r['peer_id'], r['through_id'], r['keep_conversation']) for r in rules] == [(peer, 2, True)]
+    assert api.client.get(path).json()['data']['rules'] == rules
+    for other in (peer, unrelated):
+        assert api.client.get(path, headers={'user-id': str(other)}).json()['data']['rules'] == []
+    assert api.client.get(f'/api/chat/incoming/{old_incoming}').status_code == 404
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content,
+                  is_delivered, is_read, created_time) VALUES
+        (4, ?, 30, 10, 'text', 'new incoming', 0, 0, 100)
+    ''', (new_incoming,))
+    assert api.client.get(f'/api/chat/incoming/{new_incoming}').status_code == 200
+    # Reconnect cannot replay the older unseen message that the viewer cleared.
+    with api.connect(sender) as ws:
+        assert ws.receive_json()['data']['id'] == new_incoming
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] == 'error'
+    assert api.query('SELECT is_delivered FROM chat_messages WHERE id = 2') == [(0,)]
+
+    def restored(user_id, **params):
+        page = api.client.get('/api/chat/history', headers={'user-id': str(user_id)}, params=params).json()['data']
+        return [m['id'] for m in page['messages']], page['next_before_id']
+
+    assert restored(sender, limit=1) == ([new_incoming], 4)
+    assert restored(sender, limit=1, before_id=4) == (['other-chat'], None)
+    assert restored(peer) == ([new_incoming, old_incoming, 'old-outgoing'], None)
+
+    removed = api.client.post(path, json={'peer_id': peer, 'action': 'delete'}).json()['data']['rules']
+    assert [(r['through_id'], r['revision'], r['keep_conversation']) for r in removed] == [(4, 2, False)]
+    assert restored(sender) == (['other-chat'], None)
+    assert restored(peer) == ([new_incoming, old_incoming, 'old-outgoing'], None)
+    assert api.query('SELECT count(*) FROM chat_messages') == [(4,)]
+
+
+def test_clear_all_has_its_own_cutoff_and_rejects_invalid_scope(billing_api):
+    api = billing_api
+    path = '/api/chat/history/preferences'
+    for body in ({'peer_id': 10, 'action': 'clear'}, {'peer_id': 0, 'action': 'clear'},
+                 {'peer_id': -1, 'action': 'delete'}, {'peer_id': 30, 'action': 'invalid'},
+                 {'peer_id': 30, 'action': 'delete', 'viewer_id': 20}):
+        assert api.client.post(path, json=body).status_code == 422
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content) VALUES
+        (11, 'system-before', 999999, 10, 'text', 'old system'),
+        (12, 'peer-before', 30, 10, 'text', 'old peer'),
+        (13, 'other-account', 30, 20, 'text', 'private')
+    ''')
+    api.client.post(path, json={'peer_id': 30, 'action': 'clear'}).raise_for_status()
+    data = api.client.post(path, json={'peer_id': 0, 'action': 'delete'}).json()['data']
+    assert [(r['peer_id'], r['through_id'], r['revision']) for r in data['rules']] == [(0, 12, 2)]
+    assert api.client.get('/api/chat/history').json()['data']['messages'] == []
+    api.query('''INSERT INTO chat_messages (id, msg_no, sender_id, receiver_id, msg_type, content) VALUES
+        (14, 'system-after', 999999, 10, 'text', 'new system'),
+        (15, 'peer-after', 30, 10, 'text', 'new peer')
+    ''')
+    data = api.client.post(path, json={'peer_id': 30, 'action': 'clear'}).json()['data']
+    assert [(r['peer_id'], r['through_id'], r['revision']) for r in data['rules']] == [(0, 12, 2), (30, 15, 3)]
+    assert [m['id'] for m in api.client.get('/api/chat/history').json()['data']['messages']] == ['system-after']

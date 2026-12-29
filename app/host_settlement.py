@@ -8,14 +8,17 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import database
+from app.host_guild import active_membership, allocate, close_guild_statements
 from app.host_identity import host_party
-from app.models import HostApplication, HostEarning, HostPayout, HostSettlementConfig, RealtimeBilling, User
+from app.call_fees import prorated_income
+from app.models import HostApplication, HostEarning, HostEarningAllocation, HostGuildMembership, HostPayout, HostSettlementConfig, RealtimeBilling, User
 
 TZ = ZoneInfo('Asia/Shanghai')
 MICROS_PER_CENT = 10_000
 MIN_PAYOUT_CENTS = 1_000
 HOST_INCOME_STATES = ('active', 'paused', 'exiting', 'exited')
-HOST_BLOCKED_STATES = ('paused', 'exiting', 'exited', 'closed')
+HOST_EXIT_STATES = ('exiting', 'exited', 'closed')
+HOST_BLOCKED_STATES = ('paused', *HOST_EXIT_STATES)
 logger = logging.getLogger(__name__)
 
 
@@ -47,11 +50,15 @@ async def host_status(db: AsyncSession, user: User) -> str | None:
     return await db.scalar(select(HostApplication.status).where(host_party(user)))
 
 
-def host_status_not_in(user, states):
-    return ~select(HostApplication.account_id).where(
+def host_status_in(user, states):
+    return select(HostApplication.account_id).where(
         host_party(user),
         HostApplication.status.in_(states)
     ).correlate(user).exists()
+
+
+def host_status_not_in(user, states):
+    return ~host_status_in(user, states)
 
 
 def not_paused(user):
@@ -77,31 +84,98 @@ async def has_unfinished_call(db: AsyncSession, user_id: int) -> bool:
 
 
 async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
-                         gift_quantity=None, gift_unit_diamonds=None, existing_call=False):
+                         gift_quantity=None, gift_unit_diamonds=None, existing_call=False, guild_membership_id=None):
     if diamonds <= 0 or anchor is None or not anchor.is_real or not anchor.is_anchor or anchor.is_review:
         return
     status = await host_status(db, anchor)
     if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
-    share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
-    config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
-                               .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
-    if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
-        raise RuntimeError('An active host has no settlement conversion rate')
-    rate, share_bps, net_revenue_bps = config
-    db.add(HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
-                       diamonds_per_usd=rate, share_bps=share_bps, net_revenue_bps=net_revenue_bps,
-                       usd_micros=share_micros(diamonds, rate, share_bps, net_revenue_bps),
-                       gift_quantity=gift_quantity, gift_unit_diamonds=gift_unit_diamonds,
-                       recognized_at=utcnow() if recognized else None))
+    if kind == 'task':
+        # Platform-funded rewards go directly to the host, independently of
+        # call/gift, net revenue and guild sharing. Snapshot the settlement rate.
+        rate = await db.scalar(select(HostSettlementConfig.diamonds_per_usd)
+                               .where(HostSettlementConfig.id == 1).with_for_update(read=True))
+        if not rate or rate <= 0:
+            return
+        share_bps = net_revenue_bps = 10_000
+    else:
+        share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
+        config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
+                                   .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
+        if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
+            raise RuntimeError('An active host has no settlement conversion rate')
+        rate, share_bps, net_revenue_bps = config
+    membership = await active_membership(db, anchor) if kind == 'gift' else None
+    earning = HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
+                          guild_membership_id=membership.id if membership else guild_membership_id,
+                          diamonds_per_usd=rate, share_bps=share_bps, net_revenue_bps=net_revenue_bps,
+                          usd_micros=share_micros(diamonds, rate, share_bps, net_revenue_bps),
+                          gift_quantity=gift_quantity, gift_unit_diamonds=gift_unit_diamonds,
+                          recognized_at=utcnow() if recognized else None)
+    db.add(earning)
+    if membership and recognized:
+        await db.flush([earning])
+        allocate(db, earning, membership, earning.recognized_at)
+    return earning
+
+
+async def adjust_call_earnings(db, session_id, first_seconds, duration_seconds):
+    """Prorate persisted RTC host earnings after the final call duration is known.
+
+    User debits are intentionally untouched. Each earning keeps its original
+    exchange-rate/share snapshot; only its diamond amount and derived USD value
+    are reduced to complete ten-second intervals.
+    """
+    rows = list(await db.scalars(select(HostEarning).where(
+        HostEarning.source_key.like(f'call:{session_id}:%')
+    )))
+    guild_call = any(earning.guild_membership_id is not None for earning in rows)
+    if guild_call:
+        # Eligibility is the actual finalization time, not the payer ack or a backdated end.
+        await db.scalar(select(HostSettlementConfig.id).where(HostSettlementConfig.id == 1).with_for_update(read=True))
+        finalized_at = utcnow()
+    memberships = {}
+    duration = max(0, int(duration_seconds or 0))
+    first_seconds = max(1, int(first_seconds or 60))
+    for earning in rows:
+        try:
+            period = int(earning.source_key.rsplit(':', 1)[1])
+        except (ValueError, IndexError):
+            continue
+        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
+        segment_limit = first_seconds if period == 1 else 60
+        segment_seconds = min(segment_limit, max(0, duration - segment_start))
+        diamonds = prorated_income(earning.diamonds, segment_seconds)
+        if diamonds <= 0:
+            await db.delete(earning)
+            continue
+        earning.diamonds = diamonds
+        earning.usd_micros = share_micros(
+            diamonds, earning.diamonds_per_usd, earning.share_bps, earning.net_revenue_bps
+        )
+        mid = earning.guild_membership_id
+        if mid is not None and earning.recognized_at is not None:
+            if mid not in memberships:
+                memberships[mid] = await db.get(HostGuildMembership, mid)
+            if memberships[mid]:
+                existing = list(await db.scalars(select(HostEarningAllocation).where(
+                    HostEarningAllocation.earning_id == earning.id,
+                    HostEarningAllocation.statement_id.is_(None),
+                )))
+                for allocation in existing:
+                    await db.delete(allocation)
+                allocate(db, earning, memberships[mid], finalized_at)
 
 
 async def recognize_segment(db, session_id, period):
     # Share the monthly close lock until the recognized timestamp is committed.
     await db.scalar(select(HostSettlementConfig.id).where(HostSettlementConfig.id == 1).with_for_update(read=True))
-    await db.execute(update(HostEarning).where(
+    at = utcnow()
+    rows = list(await db.scalars(select(HostEarning).where(
         HostEarning.source_key == f'call:{session_id}:{period}', HostEarning.recognized_at.is_(None)
-    ).values(recognized_at=utcnow()))
+    )))
+    for earning in rows:
+        earning.recognized_at = at
 
 
 async def discard_segment(db, session_id, period):
@@ -124,7 +198,7 @@ async def close_month(db, now: dt.datetime) -> int:
     if config is None or (config.last_closed_month and config.last_closed_month >= month):
         return 0
     earned = select(HostEarning.account_id, func.sum(HostEarning.usd_micros).label('micros')).where(
-        HostEarning.recognized_at < cutoff
+        HostEarning.recognized_at < cutoff, HostEarning.guild_membership_id.is_(None)
     ).group_by(HostEarning.account_id).subquery()
     billed = select(HostPayout.account_id, func.sum(HostPayout.gross_cents).label('cents'),
                     func.max(HostPayout.month).label('last_month')).group_by(HostPayout.account_id).subquery()
@@ -144,6 +218,8 @@ async def close_month(db, now: dt.datetime) -> int:
             db.add(HostPayout(account_id=account_id, month=month, gross_cents=cents,
                               paypal_email=paypal_email, due_on=due_on, status='pending'))
             count += 1
+    count += await close_guild_statements(db, month, cutoff, due_on,
+                                         minimum_cents=MIN_PAYOUT_CENTS, micros_per_cent=MICROS_PER_CENT)
     config.last_closed_month = month
     await db.flush()
     return count

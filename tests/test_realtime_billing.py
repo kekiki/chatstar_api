@@ -19,6 +19,95 @@ def environment(monkeypatch):
         monkeypatch.setenv(key, value)
 
 
+@pytest.mark.parametrize(('seconds', 'expected'), [
+    (0, 0), (9, 0), (10, 600), (19, 600), (20, 1200), (59, 3000), (60, 3600),
+])
+def test_host_income_rounds_down_to_ten_seconds(environment, seconds, expected):
+    from app.call_fees import prorated_income
+
+    assert prorated_income(3600, seconds) == expected
+
+
+def test_realtime_host_current_income_is_cumulative_and_ten_second_rounded(environment, monkeypatch):
+    from app import realtime_billing as billing
+
+    fixed_time = datetime(2026, 11, 25, 12)
+    clock = SimpleNamespace(now=fixed_time)
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+
+    payment = billing.MeterUpdate(
+        fixed_time + timedelta(seconds=60), False, 0, True, applied_period=1,
+    )
+    clock.now += timedelta(seconds=9)
+    assert payment.host_current_income(3600, False) == 0
+    clock.now += timedelta(seconds=1)
+    assert payment.host_current_income(3600, False) == 600
+    clock.now += timedelta(seconds=50)
+    assert payment.host_current_income(3600, False) == 3600
+
+    card = billing.MeterUpdate(
+        fixed_time + timedelta(seconds=60), True, 60, True,
+        host_free_call_card=True, applied_period=1,
+    )
+    clock.now = fixed_time + timedelta(seconds=30)
+    assert card.host_current_income(3600, False) == 0
+
+    pending = billing.MeterUpdate(
+        fixed_time + timedelta(seconds=60), False, 0, True, applied_period=0,
+    )
+    assert pending.host_current_income(3600, False) == 0
+
+
+@pytest.mark.parametrize('applied_period,elapsed,expected', [(1, 0, 1200), (2, 10, 1800)])
+def test_realtime_income_keeps_only_twenty_seconds_of_match_card_after_renewal(
+    environment, monkeypatch, applied_period, elapsed, expected,
+):
+    from app import realtime_billing as billing
+
+    renewed_at = datetime(2026, 11, 25, 12)
+    monkeypatch.setattr(billing, 'now', lambda: renewed_at + timedelta(seconds=elapsed))
+    payment = billing.MeterUpdate(renewed_at + timedelta(seconds=60), True, 20, True,
+                                  period=2, card_income_enabled=True, applied_period=applied_period)
+    assert payment.host_current_income(3600, True) == expected
+
+
+def test_partial_realtime_host_income_does_not_change_user_debit(environment, tmp_path, monkeypatch):
+    from app.database import Base
+    from app.models import Transaction, User
+    from app import realtime_billing as billing
+
+    fixed_time = datetime(2026, 11, 25, 12)
+    clock = SimpleNamespace(now=fixed_time)
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+
+    async def run():
+        engine = create_async_engine(f'sqlite+aiosqlite:///{tmp_path / "partial.sqlite"}')
+        factory = async_sessionmaker(engine)
+        try:
+            async with engine.begin() as db:
+                await db.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(user_id=1, balance=1000), User(user_id=2, is_anchor=True)])
+
+            meter = billing.RealtimeMeter(factory)
+            await meter.reserve(SimpleNamespace(id='partial', caller=2, callee=1, payer_id=1,
+                                               price=600, is_match=False))
+            opened = await meter.open('partial')
+            assert opened and await meter.acknowledge('partial', opened.period)
+            clock.now += timedelta(seconds=10)
+            await meter.finish('partial', clock.now, reason='manual', ended_by='user')
+
+            async with factory() as db:
+                assert (await db.scalar(select(User.balance).where(User.user_id == 1))) == 400
+                assert (await db.scalar(select(User.balance).where(User.user_id == 2))) == 100
+                rows = list(await db.scalars(select(Transaction).order_by(Transaction.id)))
+                assert [(row.user_id, row.amount) for row in rows] == [(1, -600), (2, 600), (2, -500)]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('is_match,with_card,seconds,first_asset,first_amount', [
     (False, True, 60, 2, 1), (False, False, 60, 0, 600),
     (True, True, 20, 3, 1), (True, False, 20, 0, 400),
@@ -152,6 +241,82 @@ def test_first_segment_notices_use_committed_billing_and_are_host_only(
             call.payment = await meter.debit(call.id)
             assert call.payment.period == 2
             assert notice_keys.isdisjoint(calls.snapshot(call, 2, 'host'))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('match,with_card,supported,switch_on,earns', [
+    (True, True, True, True, True),
+    (True, True, False, True, False),
+    (True, True, True, False, False),
+    (True, False, True, True, False),
+    (False, True, True, True, True),
+    (False, True, False, True, False),
+])
+def test_user_initiated_card_income_uses_the_answering_host_capability(
+    environment, monkeypatch, match, with_card, supported, switch_on, earns,
+):
+    from app import realtime_billing as billing, realtime_calls as service
+    from app.database import Base
+    from app.models import HostApplication, HostEarning, HostSettlementConfig, RealtimeBilling, User
+
+    clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
+    monkeypatch.setattr(billing, 'now', lambda: clock.now)
+    monkeypatch.setattr(service, 'now', lambda: clock.now)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        factory = async_sessionmaker(engine)
+        calls = service.RealtimeCalls(AsyncMock(return_value=1), billing.RealtimeMeter(factory))
+        pair = {str(user): {'sid': f'participant-{user}', 'identity': str(user),
+                           'permission': {'canSubscribe': True}, 'tracks': [
+            {'source': 'CAMERA', 'sid': f'video-{user}'},
+            {'source': 'MICROPHONE', 'sid': f'audio-{user}'},
+        ]} for user in (1, 2)}
+        config = SimpleNamespace(permission_first=False, subscribe_on_accept=True,
+                                 participants=AsyncMock(return_value=pair), delete_room=AsyncMock())
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add_all([User(id=1, user_id=1, balance=5000, call_card_num=int(with_card and not match),
+                                 match_card_num=int(with_card and match)),
+                            User(id=2, user_id=2, is_anchor=True, is_real=True),
+                            HostApplication(account_id=2, user_id=2, status='active', country='US',
+                                            languages='English', updated_at=clock.now),
+                            HostSettlementConfig(id=1, diamonds_per_usd=1200, card_income_enabled=switch_on)])
+            invitation = await calls.create(1, 2, '', '', 'payer', config, payer_id=1, price=3600,
+                                            is_match=match, caller_media_receipt=True)
+            call = calls.calls[invitation['call_id']]
+            try:
+                calls.accept(call, 2, 'host', config, callee_media_receipt=True, card_income_supported=supported)
+                for user, device, peer in ((1, 'payer', 2), (2, 'host', 1)):
+                    assert calls.confirm_media(call, user, device, service.MediaReceipt(
+                        f'participant-{user}', f'participant-{peer}', f'video-{peer}', f'audio-{peer}'))
+                async with asyncio.timeout(2):
+                    await call.media_setup_resolved.wait()
+                payer = calls.snapshot(call, 1, 'payer')['payment']
+                assert (payer['used_card'], payer['free_seconds']) == (with_card, 20 if match else 60)
+                host = calls.snapshot(call, 2, 'host')
+                notice = 'host_free_match_seconds' if match else 'host_free_call_card'
+                assert (notice in host) == (not earns)
+                assert await calls.acknowledge_payment(call, 1, 'payer', 1)
+                clock.now += timedelta(seconds=10)
+                assert calls.snapshot(call, 2, 'host')['host_current_income'] == (600 if earns else 0)
+            finally:
+                calls.end(call, 1, 'payer', config)
+                await asyncio.gather(*tuple(calls.tasks), return_exceptions=True)
+
+            async with factory() as db:
+                row = await db.get(RealtimeBilling, call.id)
+                assert row.card_income_supported is supported
+                payer = await db.get(User, 1)
+                assert payer.balance == (5000 if with_card else 4600)
+                assert payer.call_card_num == payer.match_card_num == 0
+                earning = await db.scalar(select(HostEarning))
+                assert (earning.diamonds if earning else None) == (600 if earns else None)
         finally:
             await engine.dispose()
 
@@ -296,15 +461,19 @@ def test_room_closes_while_billing_cancellation_and_settlement_wait(environment)
 
 @pytest.mark.parametrize('subscribe_field', ['canSubscribe', 'can_subscribe'])
 @pytest.mark.parametrize('renewal_media', [
-    'unsubscribed', 'missing_tracks', 'camera_muted',
-    'transient_service_error', 'persistent_service_error',
+    'unsubscribed', 'missing_tracks', 'camera_muted', 'missing_participant',
+    'participant_recovers', 'subscription_recovers', 'tracks_republished',
+    'transient_service_error', 'persistent_service_error', 'stalled_service', 'hangup_during_recheck',
 ])
 def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
-        environment, monkeypatch, subscribe_field, renewal_media):
+        environment, monkeypatch, caplog, subscribe_field, renewal_media):
     from app import realtime_calls as service
     from app.realtime_billing import MeterUpdate
 
     monkeypatch.setattr(service, 'MEDIA_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(service, 'RENEWAL_RECOVERY_SECONDS', 0.15)
+    monkeypatch.setattr(service, 'RENEWAL_RECHECK_SECONDS', 0.01)
+    caplog.set_level(logging.INFO, logger=service.__name__)
 
     async def run():
         clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
@@ -350,6 +519,31 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                 meter.debit.assert_not_awaited()
 
                 clock.now = deadline
+                config.participants.reset_mock()
+                if renewal_media in ('participant_recovers', 'subscription_recovers', 'tracks_republished'):
+                    first_pair = dict(peers)
+                    if renewal_media == 'participant_recovers':
+                        first_pair.pop('2')
+                    elif renewal_media == 'subscription_recovers':
+                        peers['2']['permission'][subscribe_field] = False
+                    else:
+                        first_pair['2'] = {**peers['2'], 'tracks': []}
+
+                    async def read_snapshot(_room):
+                        if config.participants.await_count <= 2:
+                            meter.debit.assert_not_awaited()
+                        return first_pair if config.participants.await_count == 1 else peers
+
+                    config.participants.side_effect = read_snapshot
+                    while call.payment.period == 1:
+                        await asyncio.sleep(0.001)
+                    meter.debit.assert_awaited_once_with(call.id)
+                    assert config.participants.await_count >= 2
+                    assert config.open_media.await_count == (4 if renewal_media == 'subscription_recovers' else 3)
+                    event, = [r.event_fields for r in caplog.records
+                              if r.getMessage() == 'realtime_call.renewal_check']
+                    assert event['outcome'] == 'recovered' and event['attempt_count'] == 2
+                    return
                 if renewal_media == 'transient_service_error':
                     monkeypatch.setattr(service, 'PARTICIPANT_RETRY_DELAYS', (0,))
                     config.participants.side_effect = [httpx.ConnectTimeout('temporary'), peers]
@@ -364,7 +558,27 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                     config.participants.side_effect = httpx.ConnectTimeout('unavailable')
                     await call.billing_task
                     assert call.state == 'media_failed'
+                    assert call.audit_reason == 'renewal_livekit_unavailable'
                     assert meter.debit.await_count == 0
+                    return
+                if renewal_media in ('stalled_service', 'hangup_during_recheck'):
+                    checking = asyncio.Event()
+
+                    async def stall(_room):
+                        checking.set()
+                        await asyncio.Future()
+
+                    config.participants.side_effect = stall
+                    await checking.wait()
+                    assert call.state == 'accepted'
+                    if renewal_media == 'hangup_during_recheck':
+                        store.end(call, 1, 'a', config, end_reason='manual')
+                        await asyncio.gather(call.billing_task, return_exceptions=True)
+                        assert call.audit_reason == 'user_manual'
+                    else:
+                        await call.billing_task
+                        assert call.audit_reason == 'renewal_livekit_unavailable'
+                    meter.debit.assert_not_awaited()
                     return
                 if renewal_media == 'camera_muted':
                     peers['2']['tracks'][0]['muted'] = True
@@ -375,10 +589,21 @@ def test_rtc_restores_subscriptions_during_paid_period_without_recharging(
                     return
                 if renewal_media == 'unsubscribed':
                     peers['2']['permission'][subscribe_field] = False
+                    config.open_media.side_effect = RuntimeError('permission unavailable')
+                    reason = 'renewal_subscription_missing'
+                elif renewal_media == 'missing_participant':
+                    peers.pop('2')
+                    reason = 'participant_left'
                 else:
                     peers['2']['tracks'] = []
+                    reason = 'renewal_tracks_missing'
                 await call.billing_task
-                assert call.state == ('ended' if renewal_media == 'unsubscribed' else 'media_failed')
+                assert call.state == ('ended' if reason == 'participant_left' else 'media_failed')
+                assert call.audit_reason == reason
+                assert config.participants.await_count >= 2
+                event, = [r.event_fields for r in caplog.records
+                          if r.getMessage() == 'realtime_call.renewal_check']
+                assert event['reason'] == reason and event['billing_period'] == 1
                 meter.debit.assert_not_awaited()
         finally:
             store.end(call, 1, 'a', config)
@@ -578,13 +803,18 @@ def test_media_gate_and_cleanup(environment, tmp_path, monkeypatch, caplog, outc
                 rows = (await db.scalars(select(Transaction).order_by(Transaction.id))).all()
                 amounts = {'never_connected': [], 'room_service_timeout': [], 'grant_failed': [],
                            'callee_ended_during_setup': [],
-                           'one_receiver': [], 'no_ack': [-1, 600, 1, -600], 'connected': [-1, 600],
-                           'permission_revoked': [], 'subscription_retry_and_repair': [-1, 600],
-                           'auto_subscribed': [-1, 600], 'explicit_fallback': [-1, 600],
-                           'direct_receipts': [-1, 600], 'direct_repair': [-1, 600],
+                           'one_receiver': [], 'no_ack': [-1, 600, 1, -600],
+                           # The call is ended immediately after media setup. The user still
+                           # pays the original card/diamond segment, but the host income is
+                           # reversed because less than ten seconds were actually spoken.
+                           'connected': [-1, 600, -600],
+                           'permission_revoked': [], 'subscription_retry_and_repair': [-1, 600, -600],
+                           'auto_subscribed': [-1, 600, -600], 'explicit_fallback': [-1, 600, -600],
+                           'direct_receipts': [-1, 600, -600], 'direct_repair': [-1, 600, -600],
                            'stale_direct_receipt': [], 'replaced_direct_participant': [],
-                           'direct_one_receiver': [], 'replaced_legacy_track': [], 'direct_retry_identity': [-1, 600],
-                           'direct_stale_snapshot': [-1, 600]}
+                           'direct_one_receiver': [], 'replaced_legacy_track': [],
+                           'direct_retry_identity': [-1, 600, -600],
+                           'direct_stale_snapshot': [-1, 600, -600]}
                 assert [row.amount for row in rows] == amounts[outcome]
                 assert (await db.scalar(select(Call)) is not None) == success
                 audit = await db.scalar(select(CallAudit))
@@ -768,19 +998,24 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
 
             columns = {col['name'] for col in inspect(db).get_columns('realtime_call_billing')}
             assert {'payer_id', 'last_renewed_at', 'previous_paid_until', 'billing_period', 'applied_period'} <= columns
-            assert db.execute(text('SELECT session_id, payer_id FROM realtime_call_billing')).one() == ('existing', None)
+            assert db.execute(text('SELECT session_id, payer_id, host_wallet_income_disabled '
+                                   'FROM realtime_call_billing')).one() == ('existing', None, False)
             assert db.execute(text('SELECT call_id, first_income_credited FROM simulated_call_billing')).one() == (1, False)
-            assert db.execute(text('SELECT id, legacy_first_diamond_charge FROM app_calls')).one() == (1, None)
+            assert db.execute(text('SELECT id, legacy_first_diamond_charge, host_wallet_income_disabled '
+                                   'FROM app_calls')).one() == (1, None, False)
             assert db.execute(text('SELECT id, is_match, tracks_assets FROM call_audits')).one() == (1, None, False)
     finally:
         engine.dispose()
 
 
 @pytest.mark.parametrize('pending_phase', ['first', 'renewal', 'none'])
-def test_restart_reconciles_using_persisted_payment_acknowledgement(environment, tmp_path, monkeypatch, pending_phase):
+@pytest.mark.parametrize('is_real', [False, True])
+def test_restart_reconciles_using_persisted_payment_acknowledgement(
+    environment, tmp_path, monkeypatch, pending_phase, is_real,
+):
     from app import realtime_billing as billing
     from app.database import Base
-    from app.models import Call, CallAudit, Transaction, User
+    from app.models import Call, CallAudit, HostEarning, Transaction, User
     from app.realtime_calls import RealtimeCalls
 
     clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
@@ -794,12 +1029,15 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
             async with engine.begin() as db:
                 await db.run_sync(Base.metadata.create_all)
             async with factory.begin() as db:
-                db.add_all([User(user_id=1, balance=1500), User(user_id=2, is_anchor=True)])
+                db.add_all([User(user_id=1, balance=1500), User(user_id=2, is_anchor=True, is_real=is_real, balance=7)])
             await meter.reserve(SimpleNamespace(id='rtc', caller=2, callee=1, payer_id=1, price=600, is_match=False))
             first = await meter.open('rtc')
             if pending_phase != 'first':
                 assert await meter.acknowledge('rtc', first.period)
                 clock.now = first.paid_until
+                if is_real:
+                    repeated_open = await meter.open('rtc')
+                    assert repeated_open.host_current_income(600, False) == 0
                 second = await meter.debit('rtc')
                 assert second.period == 2
                 if pending_phase == 'none':
@@ -811,9 +1049,10 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
             config = SimpleNamespace(delete_room=AsyncMock())
             for _ in range(2):
                 await restarted._cleanup('rtc', config, clock.now)
-            kept = {'first': 0, 'renewal': 600, 'none': 1200}[pending_phase]
+            debited = {'first': 0, 'renewal': 600, 'none': 1200}[pending_phase]
+            earned = 0 if is_real or pending_phase == 'first' else 600
             async with factory() as db:
-                assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - kept, kept]
+                assert list(await db.scalars(select(User.balance).order_by(User.user_id))) == [1500 - debited, 7 + earned]
                 audit = await db.scalar(select(CallAudit))
                 assert (audit.user_id, audit.anchor_id, audit.dialed_by) == (1, 2, 'anchor')
                 assert (audit.end_reason, audit.ended_at, audit.ended_by) == ('service_restart', None, None)
@@ -822,8 +1061,11 @@ def test_restart_reconciles_using_persisted_payment_acknowledgement(environment,
                 if pending_phase == 'renewal':
                     assert record.updated_time == first.paid_until
                 rows = (await db.scalars(select(Transaction))).all()
-                assert sum(row.amount for row in rows if row.user_id == 1) == -kept
-                assert sum(row.amount for row in rows if row.user_id == 2) == kept
+                assert sum(row.amount for row in rows if row.user_id == 1) == -debited
+                assert sum(row.amount for row in rows if row.user_id == 2) == earned
+                if is_real:
+                    assert not any(row.user_id == 2 for row in rows)
+                    assert await db.scalar(select(HostEarning)) is None
         finally:
             await engine.dispose()
 

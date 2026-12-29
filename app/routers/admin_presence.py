@@ -15,7 +15,7 @@ from app.ws_manager import ws_manager
 router = APIRouter()
 UserId = Annotated[int, Field(strict=True, gt=0, le=2_147_483_647)]
 # Compare wallets at the app's standard first-minute price, not at a specific peer's price.
-DASHBOARD_CALL_PRICE = 3600
+DASHBOARD_CALL_PRICE = 2400
 
 
 class PresenceRequest(BaseModel):

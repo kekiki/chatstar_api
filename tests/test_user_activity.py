@@ -144,14 +144,16 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         assert {user["user_id"] for user in data["items"]} == expected
 
 
-def test_get_users_randomizes_presence_groups_before_pagination(activity_api, monkeypatch):
+def test_get_users_prioritizes_connected_anchors_and_does_not_advertise_push_only(activity_api, monkeypatch):
     from app import android_push, presence
     from app.models import Media, User
-    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
+    from app.online_status import BUSY, LIVE, OFFLINE, ONLINE
     from app.routers import users
 
     api = activity_api
-    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 45, 51, 52}.__contains__)
+    connected_sessions = {uid: 'current' for uid in (44, 45, 51, 52, 53)} | {54: 'old'}
+    monkeypatch.setattr(presence.ws_manager, "is_session_online",
+                        lambda uid, sid: bool(sid and connected_sessions.get(uid) == sid))
     monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
     monkeypatch.setattr(presence, "time", lambda: 1_800_000_000)
     monkeypatch.setattr(users, "time", lambda: 1_800_000_000)
@@ -159,15 +161,18 @@ def test_get_users_randomizes_presence_groups_before_pagination(activity_api, mo
     async def seed():
         async with api.sessions.begin() as db:
             db.add_all([
-                User(user_id=44, is_anchor=True, is_real=True),
-                User(user_id=45, is_anchor=True, is_real=True, do_not_disturb_until=1_800_000_001),
+                User(user_id=44, is_anchor=True, is_real=True, login_session_id='current'),
+                User(user_id=45, is_anchor=True, is_real=True, login_session_id='current',
+                     do_not_disturb_until=1_800_000_001),
                 User(user_id=46, is_anchor=True, is_real=True, firebase_token="push", login_session_id="fixture"),
                 User(user_id=47, is_anchor=True, is_real=True, like_count=1000, fans_count=1000),
                 User(user_id=48, is_anchor=True, is_real=True, follow_count=1000),
                 User(user_id=49, is_anchor=True),
                 User(user_id=50, is_anchor=True, fans_count=1),
-                User(user_id=51, is_anchor=True, is_real=True, country="Canada"),
-                User(user_id=52, is_anchor=True, is_real=True, language_code="th"),
+                User(user_id=51, is_anchor=True, is_real=True, login_session_id='current', country="Canada"),
+                User(user_id=52, is_anchor=True, is_real=True, login_session_id='current', language_code="th"),
+                User(user_id=53, is_anchor=True, is_real=True, login_session_id='current'),
+                User(user_id=54, is_anchor=True, is_real=True, firebase_token="push", login_session_id="fixture"),
                 *(Media(user_id=uid, is_video=True, video_type=1) for uid in (43, 49, 50)),
             ])
 
@@ -181,22 +186,29 @@ def test_get_users_randomizes_presence_groups_before_pagination(activity_api, mo
         data = response.json()["data"]
         return data, [(item["user_id"], item["online_status"]) for item in data["items"]]
 
-    expected = {43: LIVE, 44: ONLINE, 45: BUSY, 46: PUSH_REACHABLE, 47: OFFLINE, 48: OFFLINE, 49: LIVE, 50: ONLINE}
+    expected = {
+        43: LIVE, 44: ONLINE, 45: BUSY, 46: OFFLINE, 47: OFFLINE,
+        48: OFFLINE, 49: LIVE, 50: ONLINE, 53: ONLINE, 54: OFFLINE,
+    }
     for sort_by in ("like_count", "created_time", "follow_count", "fans_count"):
-        data, first = get_page(sort_by=sort_by, page_size=4)
-        _, second = get_page(sort_by=sort_by, page_size=4, page=2)
-        assert data["total"] == 8 and data["total_pages"] == 2
-        combined = first + second
-        assert len(first) == len(second) == 4 and dict(combined) == expected
-        assert [status == OFFLINE for _, status in combined] == [False] * 6 + [True] * 2
+        data, first = get_page(sort_by=sort_by, page_size=3)
+        _, second = get_page(sort_by=sort_by, page_size=3, page=2)
+        assert data["total"] == 10 and data["total_pages"] == 4
+        assert len(first) == len(second) == 3
+        assert dict(first) == {44: ONLINE, 45: BUSY, 53: ONLINE}
+        assert dict(second) == {43: LIVE, 49: LIVE, 50: ONLINE}
 
-    # Make the shuffler deterministic so the test verifies both groups can
-    # reorder on refresh without depending on chance.
+    # Reverse each group deterministically to verify that shuffling a page
+    # changes its internal order without undoing the presence priority.
     monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=lambda ids: None))
     _, original = get_page(is_live=False)
+    assert len(original) == 10 and dict(original) == expected
+    assert {uid for uid, _ in original[:3]} == {44, 45, 53}
+    assert {uid for uid, _ in original[-4:]} == {46, 47, 48, 54}
+    assert [status == OFFLINE for _, status in original] == [False] * 6 + [True] * 4
     monkeypatch.setattr(users, "random", SimpleNamespace(shuffle=list.reverse))
     _, shuffled = get_page(is_live=False)
-    assert shuffled == original[:6][::-1] + original[6:][::-1]
+    assert shuffled == original[:3][::-1] + original[3:6][::-1] + original[6:][::-1]
 
     data, first_live = get_page(is_live=True, page_size=1)
     _, second_live = get_page(is_live=True, page_size=1, page=2)
@@ -204,6 +216,37 @@ def test_get_users_randomizes_presence_groups_before_pagination(activity_api, mo
     assert data["total"] == data["total_pages"] == 2
     assert len(first_live) == len(second_live) == 1 and dict(first_live + second_live) == {43: LIVE, 49: LIVE}
     assert past_end == []
+
+
+def test_get_users_prioritizes_online_and_busy_regular_users_before_push(activity_api, monkeypatch):
+    from app import android_push, presence
+    from app.models import User
+    from app.online_status import BUSY, OFFLINE, ONLINE, PUSH_REACHABLE
+
+    api = activity_api
+    monkeypatch.setattr(android_push, "project_id", lambda: "fixture")
+    monkeypatch.setattr(presence.ws_manager, "is_online", {44, 46}.__contains__)
+    monkeypatch.setattr(presence, "time", lambda: 1_800_000_000)
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_real=False, firebase_token="push", login_session_id="fixture"),
+                User(user_id=45, is_real=False, firebase_token="push", login_session_id="fixture"),
+                User(user_id=46, is_real=False, do_not_disturb_until=1_800_000_001),
+                User(user_id=47, is_real=False, firebase_token="push", login_session_id="fixture",
+                     do_not_disturb_until=1_800_000_001),
+            ])
+
+    api.client.portal.call(seed)
+
+    def get_items(**params):
+        response = api.client.get("/api/user/getUsers", headers={"Authorization": api.token(43)}, params=params)
+        assert response.status_code == 200, response.text
+        return [(item["user_id"], item["online_status"]) for item in response.json()["data"]["items"]]
+
+    assert set(get_items(page=1, page_size=3)) == {(44, ONLINE), (46, BUSY), (47, BUSY)}
+    assert get_items(page=2, page_size=3) == [(45, PUSH_REACHABLE), (42, OFFLINE)]
 
 
 @pytest.mark.parametrize(("action", "verb", "event", "counter", "table", "column"), [
@@ -481,7 +524,9 @@ def test_new_guest_login_records_activity_with_one_connection(activity_api):
         "user-agent": "ChatStar,1.0",
     })
     assert response.status_code == 200
-    user_id = response.json()["data"]["user"]["user_id"]
+    profile = response.json()["data"]["user"]
+    assert profile["is_anchor"] is False and profile["has_host_income"] is False
+    user_id = profile["user_id"]
     assert api.rows() == [("2026-01-01", user_id)]
 
 
@@ -1063,7 +1108,7 @@ def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activi
         async with api.sessions.begin() as db:
             db.add_all([
                 User(user_id=50, package_name=package, country='US', call_card_num=1, match_card_num=1),
-                User(user_id=51, package_name=package, country='US', balance=3600),
+                User(user_id=51, package_name=package, country='US', balance=2400),
                 User(user_id=52, package_name=package, country='US', balance=400),
                 User(user_id=53, package_name=package, country='US', balance=9999, do_not_disturb_until=2_000_000_000),
                 User(user_id=54, package_name=package, country='US', is_anchor=True, is_real=True),
@@ -1081,7 +1126,7 @@ def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activi
     response = api.client.get('/api/presence/summary', params={'package': package, 'country': 'US'})
     assert response.status_code == 200
     assert response.headers['cache-control'] == 'no-store'
-    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=2, paid_callable=1)
+    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=1, paid_callable=0)
 
 
 def test_call_records_show_realtime_calls_to_both_participants(activity_api):
@@ -1127,6 +1172,64 @@ def test_call_records_show_realtime_calls_to_both_participants(activity_api):
     assert entries(first_page) == [(2, 42, 42)]
     assert entries(history(anchor_headers, user_id=43, page=2, page_size=1)) == [(1, 42, 42)]
     assert api.client.get("/api/call/records", headers=anchor_headers, params={"user_id": 42}).status_code == 403
+
+
+def test_call_records_include_finalized_unanswered_attempts_before_pagination(activity_api):
+    from app.call_fees import CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH
+    from app.models import Call, CallAudit, User
+    from app.realtime_billing import RealtimeMeter
+
+    api = activity_api
+    dialed = datetime(2026, 1, 1, 10)
+    ended = dialed + timedelta(seconds=30)
+    meter = RealtimeMeter(api.sessions)
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add(User(user_id=44, login_session_id="fixture"))
+            db.add(Call(id=1, user_id=42, anchor_id=43, call_type=CALL_TYPE_RTC, is_ended=True, is_paid=True,
+                        created_time=dialed - timedelta(seconds=60), updated_time=dialed))
+            db.add(CallAudit(call_id=1, user_id=42, anchor_id=43, call_type="real", dialed_by="user",
+                             dialed_at=dialed - timedelta(seconds=65), ended_at=dialed, duration_seconds=60))
+        for session, caller, callee, is_match, reason in (
+            ("timeout", 42, 43, False, "timeout"),
+            ("reject", 43, 42, False, "user_manual"),
+            ("cancel", 42, 43, True, "user_manual"),
+            ("ringing", 42, 43, False, None),
+        ):
+            await meter.reserve(SimpleNamespace(id=session, caller=caller, callee=callee, payer_id=42, price=600,
+                                                is_match=is_match, dialed_at=dialed))
+            if reason:
+                await meter.finish(session, ended, reason=reason)
+
+    api.client.portal.call(seed)
+
+    def history(user_id, page=1, page_size=20):
+        response = api.client.get("/api/call/records", headers={"Authorization": f"Bearer {api.token(user_id)}"},
+                                  params={"page": page, "page_size": page_size})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    first_page = history(42, page_size=2)
+    second_page = history(42, page=2, page_size=2)
+    assert first_page["total"] == second_page["total"] == 4
+    assert first_page["total_pages"] == second_page["total_pages"] == 2
+    records = first_page["items"] + second_page["items"]
+    assert [record["call_id"] for record in records] == [-4, -3, -2, 1]
+    assert [record["call_type"] for record in records] == [CALL_TYPE_RTC_MATCH] + [CALL_TYPE_RTC] * 3
+    for record in records[:3]:
+        assert record["is_ended"] is True and record["is_paid"] is False
+        assert record["duration_seconds"] == 0
+        assert record["created_time"] == int(dialed.timestamp())
+        assert record["updated_time"] == int(ended.timestamp())
+    assert records[-1]["duration_seconds"] == 60 and records[-1]["is_paid"] is True
+    assert all(record["peer_id"] == record["peer_info"]["user_id"] == 43 for record in records)
+    anchor_records = history(43)["items"]
+    assert [record["call_id"] for record in anchor_records] == [-4, -3, -2, 1]
+    assert all(record["peer_id"] == record["peer_info"]["user_id"] == 42 for record in anchor_records)
+    assert history(44)["items"] == []
+    assert api.query("SELECT id FROM app_calls") == [(1,)]
+    assert api.query("SELECT id FROM app_transactions") == []
 
 
 def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, monkeypatch):
@@ -1178,7 +1281,7 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
         assert detail(42) == detail(44) == ONLINE
         call = SimpleNamespace(state="ringing")
         realtime_calls.sessions.active.update({42: call, 44: call})
-        assert detail(44) == ONLINE
+        assert detail(42) == ONLINE and detail(44) == BUSY
         call.state = "accepted"
         assert detail(42) == detail(44) == BUSY
 
@@ -1199,6 +1302,275 @@ def test_presence_prioritizes_socket_then_call_or_do_not_disturb(activity_api, m
 
     assert set_dnd(True)["do_not_disturb_until"] > now[0]
     assert detail(44) == OFFLINE
+
+
+def test_real_host_direct_invite_follows_current_websocket_without_charging_until_media(activity_api, monkeypatch):
+    from sqlalchemy import select
+    from app import android_push
+    from app.models import User
+    from app.online_status import OFFLINE, ONLINE
+    from app.realtime_calls import EVENT, LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    push = AsyncMock(return_value=True)
+    store = RealtimeCalls(push_invite=push)
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.balance = 1000
+            db.add(User(user_id=44, is_anchor=True, is_real=True, balance=0,
+                        is_reward_received=True, call_price=600, firebase_token='push',
+                        login_session_id='fixture'))
+
+    api.client.portal.call(seed)
+    path = '/api/call/realtime'
+    headers = api.headers | {'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def invite():
+        # Legacy request without an expected quote still follows the server gate.
+        return api.client.post(path, headers=headers, json={'peer_id': 44, 'billing_version': 3}).json()['data']
+
+    def host_status():
+        return api.client.get('/api/user/getUserDetail', headers=headers,
+                              params={'user_id': 44}).json()['data']['online_status']
+
+    assert host_status() == OFFLINE
+    assert invite() == {'state': 'unavailable'}
+    assert api.query('SELECT COUNT(*) FROM realtime_call_billing') == [(0,)]
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as host:
+        host.send_json({'action': 'ping'})
+        host.receive_json()
+        assert host_status() == ONLINE
+        ringing = invite()
+        packet = host.receive_json()
+        assert packet['event'] == EVENT
+        assert packet['data']['call_id'] == ringing['call_id'] and ringing['state'] == 'ringing'
+        canceled = api.client.post(f"{path}/{ringing['call_id']}", headers=headers,
+                                   json={'action': 'end', 'billing_version': 3}).json()['data']
+        assert canceled['state'] == 'canceled'
+
+    assert host_status() == OFFLINE
+    assert invite() == {'state': 'unavailable'}
+    push.assert_not_awaited()
+    assert api.query('SELECT balance FROM app_users WHERE user_id IN (42, 44) ORDER BY user_id') == [(1000,), (0,)]
+    assert api.query('SELECT opened, billing_period FROM realtime_call_billing') == [(0, 0)]
+
+
+def test_rematch_rotates_real_hosts_even_before_end_audit_commits(activity_api, monkeypatch):
+    from sqlalchemy import select
+    from app.call_fees import CALL_TYPE_MATCH
+    from app.models import Media, User
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    # Do not write any audits: the immediate next request must use the in-flight skip.
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    online = {44}
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: set(online))
+    monkeypatch.setattr(realtime_calls.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid in online and sid == 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.match_card_num = 1
+            for uid in (44, 45):
+                db.add(User(user_id=uid, is_anchor=True, is_real=True, call_price=600,
+                            login_session_id='fixture'))
+            db.add(Media(user_id=43, is_video=True, video_type=1, url='https://example.test/call.mp4'))
+
+    api.client.portal.call(seed)
+    path = '/api/call/realtime'
+    headers = api.headers | {'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def match():
+        return api.client.post(path, headers=headers, json={'mode': 'match', 'billing_version': 3}).json()['data']
+
+    def end(call, reason):
+        result = api.client.post(f"{path}/{call['call_id']}", headers=headers,
+                                 json={'action': 'end', 'billing_version': 3, 'end_reason': reason})
+        assert result.json()['data']['state'] == 'canceled'
+
+    first = match()
+    assert first['peer_id'] == 44
+    end(first, 'client_disconnected')
+    retry = match()
+    assert retry['peer_id'] == 44  # A disconnect is not a dislike.
+    end(retry, 'manual')
+
+    online.add(45)
+    next_call = match()
+    assert next_call['peer_id'] == 45
+    end(next_call, 'manual')
+    assert match() == {'state': 'no_match'}  # Does not ping-pong to either host.
+    assert api.query('SELECT COUNT(*) FROM call_audits') == [(0,)]
+
+    fallback = api.client.post('/api/call/prepare', headers=headers, json={'call_type': CALL_TYPE_MATCH}).json()['data']
+    assert fallback['peer_id'] == 43 and fallback['billing_pending'] is True
+    assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(1,)]
+    paid = api.client.post('/api/call/start', headers=headers, json={'call_id': fallback['call_id']}).json()['data']
+    assert paid['used_card'] is True and paid['free_seconds'] == 20
+    assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(0,)]
+
+
+def test_rematch_uses_persisted_skips_after_restart_and_only_for_its_caller(activity_api, monkeypatch):
+    from app.models import CallAudit, User
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: {44})
+    monkeypatch.setattr(realtime_calls.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid == 44 and sid == 'fixture')
+    ended_at = api.clock.now.replace(tzinfo=None)
+    clock = [ended_at + timedelta(seconds=599)]
+    monkeypatch.setattr(realtime_calls, 'utc_now', lambda: clock[0])
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True, call_price=600, login_session_id='fixture'),
+                User(user_id=45, match_card_num=1, login_session_id='fixture'),
+                CallAudit(user_id=42, anchor_id=44, call_type='real', is_match=True,
+                          dialed_by='user', dialed_at=ended_at - timedelta(seconds=45),
+                          ended_by='user', end_reason='user_manual', ended_at=ended_at),
+            ])
+
+    api.client.portal.call(seed)
+    api.query('UPDATE app_users SET balance=1000 WHERE user_id=42')
+    path = '/api/call/realtime'
+
+    def sign(user_id):
+        return {'Authorization': api.token(user_id), 'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def invite(user_id, **data):
+        return api.client.post(path, headers=sign(user_id), json=data | {'billing_version': 3}).json()['data']
+
+    def end(user_id, call):
+        api.client.post(f"{path}/{call['call_id']}", headers=sign(user_id),
+                        json={'action': 'end', 'billing_version': 3})
+
+    assert invite(42, mode='match') == {'state': 'no_match'}
+    direct = invite(42, peer_id=44)
+    assert direct['state'] == 'ringing'  # Explicit direct dialing is not blocked.
+    end(42, direct)
+    other_user = invite(45, mode='match')
+    assert other_user['peer_id'] == 44
+    end(45, other_user)
+    clock[0] += timedelta(seconds=1)
+    expired = invite(42, mode='match')
+    assert expired['peer_id'] == 44
+    end(42, expired)
+
+
+def test_exiting_host_disappears_from_discovery_but_remains_offline_in_social_lists(activity_api, monkeypatch):
+    from app import android_push
+    from app.models import HostApplication, User, UserFollow
+    from app.online_status import OFFLINE, ONLINE
+    from app.presence_subscriptions import presence_subscriptions
+
+    api = activity_api
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(id=44, user_id=44, is_anchor=True, is_real=True, is_reward_received=True,
+                     login_session_id='fixture', firebase_token='device'),
+                HostApplication(account_id=44, user_id=44, status='active', country='Laos', languages='English',
+                                updated_at=api.clock.now.replace(tzinfo=None)),
+                UserFollow(user_id=42, follow_user_id=44),
+                UserFollow(user_id=44, follow_user_id=42),
+            ])
+
+    api.client.portal.call(seed)
+
+    def headers(uid):
+        return {'Authorization': f'Bearer {api.token(uid)}'}
+
+    def check_social(expected):
+        for route in ('/api/user/follows', '/api/user/fans'):
+            data = api.client.get(route, headers=api.headers).json()['data']
+            assert data['total'] == 1
+            item, = data['items']
+            assert (item['user_id'], item['online_status']) == (44, expected)
+        detail = api.client.get('/api/user/getUserDetail', params={'user_id': 44}, headers=api.headers)
+        assert detail.json()['data']['online_status'] == expected
+
+    def discovery(viewer_id):
+        data = api.client.get('/api/user/getUsers', headers=headers(viewer_id)).json()['data']
+        assert data['total'] == len(data['items'])
+        return {item['user_id'] for item in data['items']}
+
+    def receive_status(socket):
+        packet = socket.receive_json()
+        assert packet['event'] == 'ws_event_presence'
+        return packet['data']['items']
+
+    check_social(OFFLINE)
+    assert discovery(42) == {43, 44}
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(42)}') as viewer:
+        with api.client.websocket_connect(f'/api/ws/connect?token={api.token(44)}') as host:
+            host.send_json({'action': 'ping'})
+            host.receive_json()
+            viewer.send_json({'action': 'subscribe_presence', 'data': {'user_ids': [44], 'subscription_id': 1}})
+            assert receive_status(viewer) == [{'user_id': 44, 'online_status': ONLINE}]
+            check_social(ONLINE)
+
+            response = api.client.post('/api/host/exit', headers=headers(44))
+            assert response.status_code == 200, response.text
+            assert discovery(42) == {43}
+            check_social(OFFLINE)
+            api.client.portal.call(presence_subscriptions.refresh)
+            assert receive_status(viewer) == [{'user_id': 44, 'online_status': OFFLINE}]
+
+            # Finalization demotes in-place hosts without removing their existing social links.
+            api.query("UPDATE host_applications SET status='exited' WHERE account_id=44")
+            api.query('UPDATE app_users SET is_anchor=0 WHERE id=44')
+            assert discovery(43) == {42}
+            check_social(OFFLINE)
+            host.send_json({'action': 'ping'})
+            host.receive_json()  # The account can still connect normally.
+        check_social(OFFLINE)  # Push reachability cannot override the public offline state.
+
+
+def test_closed_linked_host_is_offline_without_marking_its_login_account_offline(activity_api, monkeypatch):
+    from app import presence
+    from app.models import HostApplication, User, UserFollow
+    from app.online_status import OFFLINE, ONLINE
+
+    api = activity_api
+    monkeypatch.setattr(presence.ws_manager, 'is_online', lambda uid: uid in {44, 45})
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(id=44, user_id=44),
+                User(id=45, user_id=45, is_anchor=True, is_real=True),
+                HostApplication(account_id=44, user_id=44, host_account_id=45, host_user_id=45,
+                                status='closed', country='Laos', languages='English',
+                                updated_at=api.clock.now.replace(tzinfo=None)),
+                UserFollow(user_id=42, follow_user_id=44),
+                UserFollow(user_id=42, follow_user_id=45),
+            ])
+
+    api.client.portal.call(seed)
+    data = api.client.get('/api/user/follows', headers=api.headers).json()['data']
+    assert {item['user_id']: item['online_status'] for item in data['items']} == {44: ONLINE, 45: OFFLINE}
 
 
 def test_legacy_regular_user_can_be_reached_by_push(activity_api, monkeypatch):
@@ -1291,7 +1663,7 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
     from app.database import _upgrade_chat_message_replay
 
     with create_engine("sqlite://").begin() as db:
-        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, receiver_id INTEGER, "
+        db.execute(text("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY, receiver_id INTEGER, sender_id INTEGER, "
                         "content TEXT, is_delivered BOOLEAN)"))
         db.execute(text("INSERT INTO chat_messages (id, content) VALUES (1, 'legacy')"))
         _upgrade_chat_message_replay(db)
@@ -1304,6 +1676,7 @@ def test_chat_message_replay_migration_preserves_legacy_delivery_policy(activity
         ]
         assert [index['name'] for index in inspect(db).get_indexes('chat_messages')] == [
             'ix_chat_messages_pending_asset_refresh',
+            'ix_chat_messages_pending_replay',
         ]
 
 
@@ -1374,6 +1747,30 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
     assert submit(current_data).json()['data']['status'] == 'pending'
     assert api.query('SELECT status, rejection_reason FROM host_applications') == [('pending', None)]
     assert client.get('/api/host', headers=headers).json()['data']['rejection_reason'] is None
+
+
+    # The admin approves the original row. The existing session now resolves
+    # to the host role and reads settlements without a new token or account ID.
+    api.query("UPDATE app_users SET is_anchor = TRUE, is_real = TRUE, balance = 987 WHERE user_id = 42")
+    api.query("UPDATE host_applications SET status = 'active' WHERE user_id = 42")
+    profile = client.get('/api/user/info', headers=headers).json()['data']
+    assert profile['user_id'] == 42 and profile['balance'] == 987
+    assert profile['is_anchor'] and profile['has_host_income']
+    assert not profile['has_legacy_linked_profile']
+    assert client.get('/api/host', headers=headers).json()['data']['has_host_income'] is True
+
+    from app.realtime_billing import RealtimeMeter
+
+    async def reserve_as_user():
+        return await RealtimeMeter(api.sessions).reserve(SimpleNamespace(
+            id='stale-preflight', caller=42, callee=43, payer_id=42, price=1000,
+            is_match=False, expected_sessions=('fixture', 'fixture')))
+
+    assert client.portal.call(reserve_as_user) is False
+    assert api.query("SELECT session_id FROM realtime_call_billing WHERE session_id = 'stale-preflight'") == []
+    assert client.get('/api/host/income', headers=headers).status_code == 200
+    assert submit(current_data).status_code == 409
+    assert client.post('/api/auth/switchIdentity', headers=headers, json={'identity': 'user'}).status_code == 410
 
 
 @pytest.mark.parametrize('online', [True, False], ids=['online', 'reconnect'])
@@ -1854,7 +2251,8 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
     assert profile['user_id'] == host_uid and profile['is_anchor'] is True
     assert profile['balance'] == 123 and profile['follow_count'] == 1
     assert profile['do_not_disturb_until'] == 987
-    assert profile['alternate_identity'] == 'user' and profile['has_password'] is True
+    assert profile['has_legacy_linked_profile'] and profile['has_password'] is True
+    assert 'alternate_identity' not in profile
     assert session['alternateUserId'] == 42
     assert api.rows() == []
     assert api.query('SELECT balance, login_session_id, firebase_token FROM app_users WHERE user_id=42') == [(9000, None, None)]
@@ -1865,8 +2263,8 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
     active = {'Authorization': session['accessToken']}
     assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
     switched = api.client.post('/api/auth/switchIdentity', headers=active, json={'identity': 'user'})
-    assert switched.status_code == 200, switched.text
-    assert switched.json()['data']['user']['user_id'] == 42
+    assert switched.status_code == 410, switched.text
+    assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
 
 
 @pytest.mark.parametrize('unavailable', ['pending', 'closed', 'host_review', 'device_review', 'missing_host'])
@@ -1927,21 +2325,19 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     asyncio.run(seed())
     client = api.client
     old = api.headers
-    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 409
-    assert client.post(path, headers=old, json={'identity': 'host', 'user_id': 43}).status_code == 422
+    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 410
     api.query('UPDATE host_applications SET host_account_id=500, host_user_id=?, status=\'active\', '
               "paypal_email='test@example.org'", (host_uid,))
     app = client.get('/api/host', headers=old).json()['data']
-    assert app['alternate_identity'] == 'host' and app['already_host'] is False
+    assert app['has_host_income'] is False and app['already_host'] is False
     assert client.get('/api/host/income', headers=old).status_code == 403
     assert client.post('/api/host/exit', headers=old).status_code == 409
     assert client.get('/api/user/getUserDetail', headers=old, params={'user_id': host_uid}).status_code == 200
     info = client.get('/api/user/getUsers', headers=old).json()['data']
     assert host_uid not in [item['user_id'] for item in info['items']]
     other_host = {'Authorization': api.token(43)}
-    assert client.post(path, headers=other_host, json={'identity': 'host'}).status_code == 409
     public = client.get('/api/user/getUserDetail', headers=other_host, params={'user_id': host_uid}).json()['data']
-    assert 'alternate_identity' not in public and 'host_account_id' not in public
+    assert 'has_legacy_linked_profile' not in public and 'host_account_id' not in public
 
     for url, body in [('/api/user/sendGift', {'user_id': host_uid, 'gift_id': 9}),
                       ('/api/chat/send', {'receiver_id': host_uid, 'content': 'hello'}),
@@ -1959,15 +2355,13 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
             id=call_id, caller=42, callee=43, payer_id=42, price=1000,
             is_match=False, expected_sessions=expected_sessions))
 
-    assert asyncio.run(reserve('waiting', ('fixture', 'fixture'))) is not False
-    assert client.post(path, headers=old, json={'identity': 'host'}).status_code == 409
-    api.query("UPDATE realtime_call_billing SET finished=1 WHERE session_id='waiting'")
-    response = client.post(path, headers=old, json={'identity': 'host'})
+    api.query("UPDATE app_users SET device_id='bound-device' WHERE user_id=42")
+    response = client.post('/api/auth/loginGuest', headers=_login_headers('bound-device'))
     assert response.status_code == 200, response.text
     session = response.json()['data']
     assert session['user']['user_id'] == host_uid
     assert session['user']['balance'] == 0 and session['user']['follow_count'] == 0
-    assert session['user']['alternate_identity'] == 'user'
+    assert session['user']['has_legacy_linked_profile'] is True
     assert api.query('SELECT login_session_id, firebase_token FROM app_users WHERE user_id=42') == [(None, None)]
     assert client.get('/api/user/info', headers=old).status_code == 401
     assert asyncio.run(reserve('late', ('fixture', 'fixture'))) is False
@@ -1990,20 +2384,221 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     assert client.post('/api/host/exit', headers=host).json()['data']['status'] == 'exiting'
     api.query("UPDATE host_applications SET status='exited'")
     assert client.get('/api/host/income', headers=host).json()['data']['awaiting_payment_cents'] == 1200
-    result = client.post(path, headers=host, json={'identity': 'user'})
-    assert result.status_code == 200, result.text
-    user = result.json()['data']
-    assert user['user']['user_id'] == 42 and user['user']['balance'] == 10000
-    assert user['user']['is_anchor'] is False
-    assert client.get('/api/user/info', headers=host).status_code == 401
-    assert client.get('/api/host/income', headers={'Authorization': user['accessToken']}).status_code == 403
-
-    new_host = client.post(path, headers={'Authorization': user['accessToken']}, json={'identity': 'host'}).json()['data']
-    switched = {'Authorization': new_host['accessToken']}
-    assert client.post('/api/user/setPassword', headers=switched, json={'password': 'owner-test-password'}).status_code == 200
+    assert client.post(path, headers=host, json={'identity': 'user'}).status_code == 410
+    assert client.get('/api/host/income', headers=host).status_code == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id=42') == [(10000,)]
+    assert client.post('/api/user/setPassword', headers=host, json={'password': 'owner-test-password'}).status_code == 200
     assert api.query('SELECT password FROM app_users WHERE user_id=?', (host_uid,)) == [(None,)]
     logged_in = client.post('/api/auth/loginPassword', headers=_login_headers('bound-device'),
                             json={'user_id': 42, 'password': 'owner-test-password'})
     assert logged_in.status_code == 200, logged_in.text
     assert logged_in.json()['data']['user']['user_id'] == host_uid
-    assert client.get('/api/user/info', headers=switched).status_code == 401
+    assert client.get('/api/user/info', headers=host).status_code == 401
+
+
+def test_aib_user_excludes_real_and_managed_hosts(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True),
+                User(user_id=45, is_anchor=True, is_real=False),
+                User(user_id=46, is_anchor=True, is_real=True),
+                HostApplication(
+                    account_id=44,
+                    user_id=44,
+                    host_user_id=44,
+                    country="US",
+                    languages="en",
+                    status="active",
+                    updated_at=datetime.now(),
+                ),
+                Media(user_id=44, url="https://example.test/real.mp4", is_video=True, video_type=1),
+                Media(user_id=45, url="https://example.test/legacy.mp4", is_video=True, video_type=1),
+                Media(user_id=46, url="https://example.test/real-unmanaged.mp4", is_video=True, video_type=1),
+            ])
+
+    api.client.portal.call(seed)
+    response = api.client.post("/api/user/getAibUser")
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == 45
+
+
+def test_aib_prepare_rejects_real_host_without_debiting(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, is_real=True, call_price=2400),
+                HostApplication(
+                    account_id=44,
+                    user_id=44,
+                    host_user_id=44,
+                    country="US",
+                    languages="en",
+                    status="active",
+                    updated_at=datetime.now(),
+                ),
+                Media(user_id=44, url="https://example.test/real.mp4", is_video=True, video_type=1),
+            ])
+
+    api.client.portal.call(seed)
+    response = api.client.post(
+        "/api/call/prepare",
+        json={"call_type": 1, "peer_id": 44},
+        headers=api.headers,
+    )
+    assert response.status_code == 409, response.text
+    assert api.query("SELECT COUNT(*) FROM app_calls")[0][0] == 0
+
+
+@pytest.fixture
+def callable_aib_host(activity_api, monkeypatch):
+    from app.models import HostApplication, User
+    from app.routers import realtime_calls
+    from app.ws_manager import ws_manager
+    from sqlalchemy import select
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            viewer = await db.scalar(select(User).where(User.user_id == 42))
+            viewer.balance = 1000
+            real = User(user_id=44, is_anchor=True, is_real=True, nickname="Real host",
+                        login_session_id="host-session", call_price=60)
+            db.add(real)
+            await db.flush()
+            db.add(HostApplication(
+                account_id=real.id,
+                user_id=44,
+                country="US",
+                languages="en",
+                status="active",
+                updated_at=datetime.now(),
+            ))
+
+    api.client.portal.call(seed)
+    monkeypatch.setattr(realtime_calls, "config", lambda request: object())
+    monkeypatch.setattr(realtime_calls.sessions, "active", {})
+    monkeypatch.setattr(ws_manager, "_connections", {44: {object(): "host-session"}})
+    return api
+
+
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_aib_candidate_returns_preflighted_realtime_mode(callable_aib_host, protocol):
+    api = callable_aib_host
+    response = api.client.post(
+        "/api/user/getAibCandidate",
+        json={"supports_realtime": True, "call_protocol": protocol, "peer_id": 44},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == {
+        "user_id": 44,
+        "mode": "realtime",
+        "nickname": "Real host",
+        "avatar": "",
+        "gender": 0,
+        "is_real": True,
+        "realtime_ready": True,
+    }
+    assert not api.query("SELECT session_id FROM realtime_call_billing")
+
+
+@pytest.mark.parametrize("reason", ["blocked", "blocked_by_host", "paired", "paused", "busy", "offline",
+                                     "stale_login", "do_not_disturb", "invalid_price", "too_expensive",
+                                     "not_configured"])
+def test_aib_candidate_skips_unavailable_real_host(callable_aib_host, monkeypatch, reason):
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from app.models import HostApplication, User
+    from app.models.user_block import UserBlock
+    from app.routers import realtime_calls
+    from app.ws_manager import ws_manager
+
+    api = callable_aib_host
+
+    async def make_unavailable():
+        async with api.sessions.begin() as db:
+            host = await db.scalar(select(User).where(User.user_id == 44))
+            if reason in ("blocked", "blocked_by_host"):
+                source, target = (42, 44) if reason == "blocked" else (44, 42)
+                db.add(UserBlock(user_id=source, block_user_id=target))
+            elif reason == "paired":
+                owner = await db.scalar(select(User).where(User.user_id == 42))
+                application = await db.get(HostApplication, host.id)
+                await db.delete(application)
+                db.add(HostApplication(account_id=owner.id, user_id=42, host_account_id=host.id,
+                                       host_user_id=44, country="US", languages="en", status="active",
+                                       updated_at=datetime.now()))
+            elif reason == "paused":
+                application = await db.get(HostApplication, host.id)
+                application.status = "paused"
+            elif reason == "stale_login":
+                host.login_session_id = "new-login-session"
+            elif reason == "do_not_disturb":
+                host.do_not_disturb_until = int(datetime.now().timestamp()) + 60
+            elif reason == "invalid_price":
+                host.call_price = -1
+            elif reason == "too_expensive":
+                host.call_price = 2000
+
+    if reason == "busy":
+        realtime_calls.sessions.active[44] = object()
+    elif reason == "offline":
+        ws_manager._connections.clear()
+    elif reason == "not_configured":
+        def no_realtime_config(request):
+            raise HTTPException(503, "Real-time calls not configured")
+
+        monkeypatch.setattr(realtime_calls, "config", no_realtime_config)
+    api.client.portal.call(make_unavailable)
+    for target in ({"peer_id": 44}, {}):
+        response = api.client.post(
+            "/api/user/getAibCandidate",
+            json={"supports_realtime": True, "call_protocol": 3, **target},
+            headers=api.headers,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] is None
+
+
+def test_aib_candidate_legacy_capability_excludes_realtime_hosts(activity_api):
+    from app.models import HostApplication, Media, User
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            real = User(user_id=44, is_anchor=True, is_real=True)
+            db.add_all([
+                real,
+                User(user_id=45, is_anchor=True, is_real=False),
+                Media(user_id=45, url="https://example.test/aib.mp4", is_video=True, video_type=1),
+            ])
+            await db.flush()
+            db.add(HostApplication(
+                account_id=real.id,
+                user_id=44,
+                country="US",
+                languages="en",
+                status="active",
+                updated_at=datetime.now(),
+            ))
+
+    api.client.portal.call(seed)
+    response = api.client.post(
+        "/api/user/getAibCandidate",
+        json={"supports_realtime": False, "call_protocol": 1},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user_id"] == 45
+    assert response.json()["data"]["mode"] == "aib"

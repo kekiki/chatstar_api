@@ -7,14 +7,17 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
 from app.host_agreement import PUBLIC_URL, VERSION_PATTERN, acceptance_data, current_agreement, matching_acceptance
+from app.host_booking_schedule import enabled as schedule_enabled
+from app.host_guild import active_membership
 from app.host_identity import hosting_binding
 from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, utcnow
-from app.models import HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig, User
+from app.models import (GuildSettlementStatement, HostAgreementAcceptance, HostApplication, HostEarning,
+                        HostEarningAllocation, HostGuild, HostGuildMembership, HostPayout, HostSettlementConfig, User)
 from app.security import current_user, current_user_readonly
 from app.wallet import locked_wallet
 
@@ -92,8 +95,10 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
                         app.account_id == user.id and app.user_id == user.user_id else None)
     return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
                'status': app.status if app else None,
+               'booking_schedule_enabled': bool(schedule_enabled() and user.is_anchor and user.is_real
+                                                and user.is_review is False and (not app or app.status == 'active')),
                'rejection_reason': rejection_reason,
-               'alternate_identity': ('user' if on_host else 'host') if linked and not user.is_review else None,
+               'has_host_income': bool(app and (not linked or on_host) and app.status in HOST_INCOME_STATES),
                'agreement': agreement_data(agreement) if agreement else None,
                'agreement_acceptance': acceptance_data(accepted),
                'paypal_on_file': has_paypal})
@@ -166,7 +171,7 @@ async def apply(data: Apply, user: User = Depends(current_user),
     if not data.agreement.accepted:
         raise HTTPException(422, 'Active acceptance is required')
     app = await owned_application(db, user)
-    if user.is_anchor or user.is_review:
+    if user.is_anchor or user.is_review or (app and app.host_account_id is not None):
         raise HTTPException(409, 'This account cannot apply for hosting')
     if app and app.status == 'pending':
         return ok({'status': 'pending'})
@@ -226,6 +231,8 @@ async def request_exit(user: User = Depends(current_user),
         raise HTTPException(409, 'No hosting cooperation to end')
     if app.status in ('active', 'paused'):
         await lock_host_close(db)
+        if await active_membership(db, user):
+            raise HTTPException(409, 'End the guild contract before ending hosting')
         app.status = 'exiting'
         app.exit_requested_at = app.updated_at = utcnow()
     return ok({'status': app.status})
@@ -245,21 +252,97 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
     app = await owned_application(db, user)
     if not app or app.status not in HOST_INCOME_STATES or (app.host_account_id and app.host_account_id != user.id):
         raise HTTPException(403, 'Host earnings are not available for this account')
-    recognized = (HostEarning.account_id == user.id, HostEarning.recognized_at.is_not(None))
-    total = await db.scalar(select(func.coalesce(func.sum(HostEarning.usd_micros), 0)).where(*recognized))
-    billed, awaiting_payment = (await db.execute(select(
+    recognized = (HostEarning.account_id == user.id, HostEarning.recognized_at.is_not(None),
+                  HostEarning.guild_membership_id.is_(None))
+    billed, awaiting_payment, last_month, final_count = (await db.execute(select(
         func.coalesce(func.sum(HostPayout.gross_cents), 0),
         func.coalesce(func.sum(case((HostPayout.status != 'paid', HostPayout.gross_cents), else_=0)), 0),
+        func.max(case((HostPayout.is_final.is_(False), HostPayout.month))),
+        func.count(case((HostPayout.is_final.is_(True), 1))),
     ).where(HostPayout.account_id == user.id))).one()
+    # Only an issued statement closes out diamonds. Skipped months carry over;
+    # any sub-cent remainder from a statement carries forward in USD only.
+    unbilled_diamonds = HostEarning.diamonds
+    if last_month is not None:
+        start = dt.datetime.strptime(last_month, '%Y-%m').replace(tzinfo=TZ)
+        cutoff = (start + dt.timedelta(days=32)).replace(day=1)
+        cutoff = cutoff.astimezone(dt.timezone.utc).replace(tzinfo=None)
+        unbilled_diamonds = case((HostEarning.recognized_at >= cutoff, HostEarning.diamonds), else_=0)
+    total, diamonds = (await db.execute(select(
+        func.coalesce(func.sum(HostEarning.usd_micros), 0),
+        func.coalesce(func.sum(unbilled_diamonds), 0),
+    ).where(*recognized))).one()
     offset = (page - 1) * 25
-    earnings = list(await db.scalars(select(HostEarning).where(*recognized).order_by(
-        HostEarning.recognized_at.desc(), HostEarning.id.desc()).offset(offset).limit(26)))
+    # RTC ledger keys are call:<32-character session ID>:<period>. Group only
+    # for display, before pagination; gifts and refund adjustments stay separate.
+    session_id_length = 32
+    activity_key = case(
+        ((HostEarning.kind == 'call') & HostEarning.source_key.like('call:' + '_' * session_id_length + ':%'),
+         func.substr(HostEarning.source_key, 1, len('call:') + session_id_length)),
+        else_=HostEarning.source_key,
+    ).label('activity_key')
+    latest_at = func.max(HostEarning.recognized_at).label('recognized_at')
+    earnings = (await db.execute(select(
+        HostEarning.kind,
+        func.sum(HostEarning.usd_micros).label('usd_micros'),
+        func.sum(HostEarning.diamonds).label('diamonds'),
+        latest_at,
+        activity_key,
+    ).where(*recognized).group_by(HostEarning.kind, 'activity_key').order_by(
+        latest_at.desc(), func.max(HostEarning.id).desc()).offset(offset).limit(26))).all()
     payouts = list(await db.scalars(select(HostPayout).where(HostPayout.account_id == user.id).order_by(
         HostPayout.is_final.desc(), HostPayout.month.desc(), HostPayout.id.desc()).offset(offset).limit(26)))
+    guild = await guild_income(db, user, activity_key, offset)
+    guild_more = guild.pop('more') if guild else False
     return ok({'currency': 'USD', 'minimum_cents': MIN_PAYOUT_CENTS,
                'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed),
+               'unbilled_diamonds': 0 if final_count else int(diamonds),
                'awaiting_payment_cents': int(awaiting_payment),
-               'more': len(earnings) > 25 or len(payouts) > 25,
-               'earnings': [{'kind': row.kind, 'usd_micros': row.usd_micros, 'diamonds': row.diamonds,
-                             'date': row.recognized_at.replace(tzinfo=dt.timezone.utc).astimezone(TZ).date().isoformat()} for row in earnings[:25]],
+               'more': len(earnings) > 25 or len(payouts) > 25 or guild_more,
+               **({'guild': guild} if guild else {}),
+               'earnings': [{'kind': row.kind, 'usd_micros': int(row.usd_micros), 'diamonds': int(row.diamonds),
+                             'date': row.recognized_at.replace(tzinfo=dt.timezone.utc).astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S')}
+                            for row in earnings[:25]],
                'payouts': [_payout_response(row) for row in payouts[:25]]})
+
+
+async def guild_income(db, user, activity_key, offset):
+    current = await active_membership(db, user)
+    if not current and not await db.scalar(select(HostGuildMembership.id).where(
+        HostGuildMembership.host_account_id == user.id, HostGuildMembership.host_user_id == user.user_id,
+    ).limit(1)):
+        return None
+    host_allocation = HostEarningAllocation
+    statement = GuildSettlementStatement
+    total = await db.scalar(select(func.coalesce(func.sum(host_allocation.usd_micros), 0)).where(
+        host_allocation.recipient_kind == 'host', host_allocation.recipient_id == user.id,
+    ))
+    bill_filter = (statement.recipient_kind == 'host', statement.recipient_id == user.id)
+    billed, pending = (await db.execute(select(
+        func.coalesce(func.sum(statement.gross_cents), 0),
+        func.coalesce(func.sum(case((statement.status != 'paid', statement.gross_cents), else_=0)), 0),
+    ).where(*bill_filter))).one()
+    bills = list(await db.scalars(select(statement).where(*bill_filter)
+                                  .order_by(statement.month.desc(), statement.id.desc()).offset(offset).limit(26)))
+    from sqlalchemy.orm import aliased
+    guild_allocation = aliased(HostEarningAllocation)
+    finalized = func.max(guild_allocation.eligible_at)
+    ledger = (await db.execute(select(
+        HostEarning.kind, HostGuild.name, HostGuildMembership.mode, activity_key, finalized.label('date'),
+        func.sum(host_allocation.usd_micros).label('host_usd_micros'),
+    ).join(HostGuildMembership, HostEarning.guild_membership_id == HostGuildMembership.id)
+        .join(HostGuild, HostGuildMembership.guild_id == HostGuild.id)
+        .join(guild_allocation, and_(guild_allocation.earning_id == HostEarning.id, guild_allocation.recipient_kind == 'guild'))
+        .outerjoin(host_allocation, and_(host_allocation.earning_id == HostEarning.id, host_allocation.recipient_kind == 'host'))
+        .where(HostEarning.account_id == user.id, HostGuildMembership.host_user_id == user.user_id)
+        .group_by(HostEarning.kind, HostGuild.name, HostGuildMembership.mode, 'activity_key')
+        .order_by(finalized.desc(), func.max(HostEarning.id).desc()).offset(offset).limit(26))).all()
+    return {'current': {'name': (await db.get(HostGuild, current.guild_id)).name, 'mode': current.mode} if current else None,
+            'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed), 'awaiting_payment_cents': int(pending),
+            'payouts': [{'month': b.month, 'gross_cents': b.gross_cents, 'fee_cents': b.fee_cents, 'due_on': b.due_on,
+                         'status': b.status, 'net_cents': b.gross_cents - b.fee_cents if b.fee_cents is not None else None}
+                        for b in bills[:25]],
+            'earnings': [{'kind': e.kind, 'guild_name': e.name, 'mode': e.mode, 'host_usd_micros': e.host_usd_micros,
+                          'date': e.date.replace(tzinfo=dt.timezone.utc).astimezone(TZ).date().isoformat()}
+                         for e in ledger[:25]],
+            'more': len(ledger) > 25 or len(bills) > 25}

@@ -89,6 +89,31 @@ def playback_api(tmp_path, monkeypatch):
                               query=query, wallet=wallet, ledger=ledger, records=records)
 
 
+@pytest.mark.parametrize('prepared', [False, True])
+@pytest.mark.parametrize('short_failure', [False, True])
+def test_real_host_playback_has_no_wallet_credit_or_reversal(playback_api, prepared, short_failure):
+    api = playback_api
+    api.query('UPDATE app_users SET is_real = 1, balance = 13 WHERE user_id = 43')
+    api.query('UPDATE app_users SET call_card_num = 0 WHERE user_id = 42')
+    if prepared:
+        call_id = api.prepare()
+        assert api.post('start', call_id=call_id).json()['code'] == 200
+    else:
+        call_id = api.post('create', call_type=0, peer_id=43).json()['data']['call_id']
+    assert api.wallet()[0] == 900
+    if not short_failure:
+        api.advance(60)
+        params = {'billing_period': 1} if prepared else {}
+        assert api.post('renew', call_id=call_id, **params).json()['code'] == 200
+        assert api.wallet()[0] == 300
+    api.advance(15)
+    assert api.post('end', call_id=call_id, user_hangup=not short_failure).json()['code'] == 200
+    assert api.wallet()[0] == (1500 if short_failure else 300)
+    assert api.query('SELECT balance FROM app_users WHERE user_id = 43') == [(13,)]
+    assert api.query('SELECT amount FROM app_transactions WHERE user_id = 43') == []
+    assert api.query('SELECT COUNT(*) FROM host_earnings') == [(0,)]
+
+
 def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api):
     api = playback_api
     call_id = api.prepare()
@@ -97,9 +122,15 @@ def test_pending_playback_does_not_charge_and_cancel_does_not_open(playback_api)
     assert api.records() == []
     assert api.post("renew", call_id=call_id, billing_period=1).status_code == 409
     assert api.client.post("/api/call/start", json={"call_id": call_id}, headers={"user-id": "43"}).status_code == 403
+    api.advance(5)
     assert api.post("end", call_id=call_id, user_hangup=False).json()["code"] == 200
     assert api.post("start", call_id=call_id).status_code == 409
-    assert api.records() == []
+    record, = api.records()
+    assert (record["call_id"], record["peer_id"], record["call_type"]) == (call_id, 43, 0)
+    assert record["is_ended"] is True and record["is_paid"] is False
+    assert record["updated_time"] - record["created_time"] == 5
+    assert record["duration_seconds"] == 0
+    assert api.client.get("/api/call/records", headers={"user-id": "43"}).json()["data"]["items"] == []
     assert api.ledger() == []
 
 
@@ -233,6 +264,32 @@ def test_simulated_matching_only_uses_ai_anchor_videos(playback_api, action):
     assert result['code'] == 200 and result['data']['peer_id'] == 44
 
 
+def test_ai_fallback_rotates_after_manual_hangup_without_charging_failed_search(playback_api):
+    api = playback_api
+    api.query('UPDATE app_users SET match_card_num = 0 WHERE user_id = 42')
+    first = api.post('prepare', call_type=2).json()['data']
+    assert first['peer_id'] == 43 and api.ledger() == []
+    assert api.post('start', call_id=first['call_id']).json()['data']['free_seconds'] == 20
+    assert api.ledger() == [(-400, 0, 5)]
+    assert api.post('end', call_id=first['call_id'], user_hangup=True, end_reason='manual').json()['code'] == 200
+
+    assert api.post('prepare', call_type=2).status_code == 400
+    assert api.ledger() == [(-400, 0, 5)]
+
+    api.query('INSERT INTO app_users (user_id, is_anchor, is_real, call_price) VALUES (44, 1, 0, 600)')
+    api.query("INSERT INTO app_medias (user_id, is_video, video_type, url) VALUES "
+              "(44, 1, 1, 'https://example.test/other-call.mp4')")
+    second = api.post('prepare', call_type=2).json()['data']
+    assert second['peer_id'] == 44
+    # Playback failure is not a manual skip and does not debit the prepared call.
+    api.post('end', call_id=second['call_id'], user_hangup=False, end_reason='playback_failed')
+    assert api.post('prepare', call_type=2).json()['data']['peer_id'] == 44
+    assert api.ledger() == [(-400, 0, 5)]
+    api.advance(600)
+    api.query('DELETE FROM app_medias WHERE user_id=44')
+    assert api.post('prepare', call_type=2).json()['data']['peer_id'] == 43
+
+
 def test_ordinary_diamond_start_locks_price_and_rechecks_wallet(playback_api):
     api = playback_api
     api.query("UPDATE app_users SET call_card_num = 0 WHERE user_id = 42")
@@ -294,8 +351,82 @@ def test_old_create_and_live_keep_their_existing_contract(playback_api):
     assert api.post("prepare", call_type=3, peer_id=43).status_code == 400
     live = api.post("create", call_type=3, peer_id=43).json()["data"]
     assert live["free_seconds"] == 30
-    assert live["call_price"] == 1800
+    assert live["call_price"] == 720
     assert "billing_pending" not in live
+
+
+def test_legacy_live_ticket_uses_the_existing_quote_after_a_price_edit(playback_api):
+    api = playback_api
+    api.query('UPDATE app_users SET balance=3000 WHERE user_id=42')
+    live = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert live['call_price'] == 720
+    api.query('UPDATE app_users SET call_price=900 WHERE user_id=43')
+    reused = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert (reused['call_id'], reused['call_price']) == (live['call_id'], 720)
+    assert api.post('renew', call_id=live['call_id']).json()['code'] == 200
+    assert api.wallet()[0] == 2280
+    assert api.post('end', call_id=live['call_id'], user_hangup=True).json()['code'] == 200
+    assert api.query('SELECT balance FROM app_users WHERE user_id=43') == [(0,)]
+
+
+def test_legacy_live_renew_checks_and_debits_the_quoted_whole_diamonds(playback_api):
+    from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE
+
+    api = playback_api
+    api.query('UPDATE app_users SET call_price=601 WHERE user_id=43')
+    api.query('UPDATE app_users SET balance=720 WHERE user_id=42')
+    live = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert type(live['call_price']) is int and live['call_price'] == 721
+    assert api.post('renew', call_id=live['call_id']).json()['code'] == 2001
+    assert api.wallet()[0] == 720
+    assert api.ledger() == []
+
+    api.query('UPDATE app_users SET balance=721 WHERE user_id=42')
+    assert api.post('renew', call_id=live['call_id']).json()['code'] == 200
+    assert api.wallet()[0] == 0
+    assert api.ledger() == [(-721, ASSET_DIAMOND, TRANSACTION_LIVE)]
+
+
+def test_retired_live_sales_block_preview_and_renew_without_touching_wallet(playback_api, monkeypatch):
+    from app import config
+
+    api = playback_api
+    unpaid = api.post('create', call_type=3, peer_id=43).json()['data']['call_id']
+    monkeypatch.setattr(config, 'LEGACY_LIVE_TICKET_SALES_ENABLED', False)
+    assert api.post('create', call_type=3, peer_id=43).status_code == 410
+    assert api.post('start', call_id=unpaid).status_code == 410
+    assert api.post('renew', call_id=unpaid).status_code == 410
+    assert api.wallet()[0] == 1500
+    assert api.ledger() == []
+    assert api.post('end', call_id=unpaid, user_hangup=True).json()['code'] == 200
+
+    direct = api.prepare()
+    assert api.post('start', call_id=direct).json()['code'] == 200
+
+
+def test_retired_live_sales_honor_paid_reentry_without_new_debit_or_extension(playback_api, monkeypatch):
+    from app import config
+    from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE
+
+    api = playback_api
+    call_id = api.post('create', call_type=3, peer_id=43).json()['data']['call_id']
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.ledger() == [(-720, ASSET_DIAMOND, TRANSACTION_LIVE)]
+    original_window = api.query('SELECT created_time FROM app_calls WHERE id = ?', call_id)
+    monkeypatch.setattr(config, 'LEGACY_LIVE_TICKET_SALES_ENABLED', False)
+    resumed = api.post('create', call_type=3, peer_id=43).json()['data']
+    assert resumed['is_paid'] is True
+    assert resumed['call_id'] == call_id
+    assert api.post('start', call_id=call_id).json()['code'] == 200
+    assert api.post('renew', call_id=call_id).json()['code'] == 200
+    assert api.query('SELECT created_time FROM app_calls WHERE id = ?', call_id) == original_window
+
+    expired_time = (datetime.now() - timedelta(hours=7)).isoformat(sep=' ')
+    api.query('UPDATE app_calls SET created_time = ? WHERE id = ?', expired_time, call_id)
+    assert api.post('create', call_type=3, peer_id=43).status_code == 410
+    assert api.post('renew', call_id=call_id).status_code == 410
+    assert api.wallet()[0] == 780
+    assert api.ledger() == [(-720, ASSET_DIAMOND, TRANSACTION_LIVE)]
 
 
 def test_parallel_start_and_renew_debit_once(playback_api):

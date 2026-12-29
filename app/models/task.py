@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, Date, UniqueConstraint
+from sqlalchemy import Column, Integer, String, DateTime, Date, UniqueConstraint, BigInteger
 from app.database import Base
 import datetime
 
@@ -6,6 +6,13 @@ import datetime
 CATEGORY_SIGNIN = 0   # 签到任务
 CATEGORY_DAILY = 1    # 每日任务
 CATEGORY_NEWCOMER = 2 # 新手任务
+
+AUDIENCE_USER = "user"
+AUDIENCE_HOST = "host"
+
+def task_audience(user):
+    return AUDIENCE_HOST if user.is_anchor else AUDIENCE_USER
+
 
 # 任务记录状态
 STATUS_DOING = 0    # 进行中
@@ -22,15 +29,19 @@ TYPE_SEND_GIFT = "send_gift" # 送礼
 TYPE_MATCH_TIMES = "match_times" # 匹配次数
 TYPE_RECHARGE_TIMES = "recharge_times" # 充值次数
 
+TYPE_ONLINE_DURATION = "online_duration" # 在线时长（分钟）
+
+
 class Task(Base):
     __tablename__ = "app_tasks"
     id = Column(Integer, primary_key=True)
     name = Column(String(100))
     desc = Column(String(255))
     icon = Column(String(255))
-    num = Column(Integer, default=0) # 签到任务:第几天(1-7); 其他任务:需要完成的次数
+    num = Column(Integer, default=0) # 签到任务:第几天(1-7); 其他任务:需要完成的次数/分钟数
     category = Column(Integer, default=0, index=True) # 0:签到任务，1:每日任务，2:新手任务
     type = Column(String(50), default="", index=True) # 事件类型: 关注、解锁VIP、首充等
+    audience = Column(String(8), nullable=False, server_default=AUDIENCE_USER)
     reward_diamonds = Column(Integer, default=0)
     call_card_num = Column(Integer, default=0)
     match_card_num = Column(Integer, default=0)
@@ -63,6 +74,18 @@ class TaskRecord(Base):
     category = Column(Integer, default=0, index=True) # 0:签到任务，1:每日任务，2:新手任务
     progress = Column(Integer, default=0) # 签到任务:连续签到第几天; 其他任务:已完成次数
     status = Column(Integer, default=0) # 0:进行中 1:已完成待领取 2:已领取(签到即领取)
+    # Distinguish records earned on a configured host calendar from pre-cutover records.
+    host_task_timezone = Column(String(64))
     task_date = Column(Date, index=True) # 每日任务:所属日期; 签到任务:签到日期; 新手任务:NULL
     created_time = Column(DateTime, default=lambda: datetime.datetime.now(), index=True)
     updated_time = Column(DateTime, default=lambda: datetime.datetime.now(), onupdate=lambda: datetime.datetime.now())
+
+
+class DailyTaskOnlineTime(Base):
+    __tablename__ = "daily_task_online_time"
+
+    user_id = Column(Integer, primary_key=True)
+    task_date = Column(Date, primary_key=True)
+    audience = Column(String(8), primary_key=True)
+    online_ms = Column(Integer, nullable=False)
+    last_end_ms = Column(BigInteger, nullable=False)

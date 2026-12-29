@@ -52,6 +52,9 @@ class WSManager:
     def is_online(self, user_id: int) -> bool:
         return bool(self._connections.get(user_id))
 
+    def is_session_online(self, user_id: int, session_id: str | None) -> bool:
+        return bool(session_id and session_id in self._connections.get(user_id, {}).values())
+
     def online_user_ids(self) -> set[int]:
         return set(self._connections)
 

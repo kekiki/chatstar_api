@@ -1,18 +1,20 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import Integer, case, func, literal, or_, select, update
 from typing import Optional
 
 from app import config
 from app.host_identity import are_paired
 from app.host_settlement import HOST_INCOME_STATES, host_status, not_managed_host
 from app.call_fees import (
-    CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
+    CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH,
+    MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
-    initial_debit, refund_call_debit,
+    initial_debit, live_call_price, prorated_income, refund_call_debit,
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
+from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import managed_object_key, protected_video_key
 from app.private_playback import sign_private_playback_url
 from app.presence import get_user_online_statuses
@@ -37,6 +39,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["calls"])
 
 SIMULATED_START_WINDOW = datetime.timedelta(minutes=2)
+LEGACY_LIVE_REENTRY_WINDOW = datetime.timedelta(hours=6)
+
+
+def _legacy_live_cutoff():
+    return datetime.datetime.now() - LEGACY_LIVE_REENTRY_WINDOW
+
+
+def _legacy_live_retired():
+    return HTTPException(status_code=410, detail="Legacy live ticket sales have ended")
+
+
+def _legacy_live_paid_access(call):
+    if not call.is_paid or call.created_time <= _legacy_live_cutoff():
+        raise _legacy_live_retired()
+    return {"code": 200, "data": {}}
 
 
 def _video_available():
@@ -135,6 +152,37 @@ def _simulated_duration(billing: SimulatedBilling, ended_at: datetime.datetime) 
     return completed_seconds + max(0, elapsed)
 
 
+def _income_target(price: int, is_match: bool, duration: float, periods: int, first_seconds: int) -> int:
+    """Return host income for completed ten-second intervals only."""
+    duration = max(0, int(duration or 0))
+    first_seconds = max(1, int(first_seconds or 60))
+    total = 0
+    for period in range(1, max(0, periods) + 1):
+        base = 0 if period == 1 and is_match else price
+        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
+        segment_limit = first_seconds if period == 1 else 60
+        segment_seconds = min(segment_limit, max(0, duration - segment_start))
+        total += prorated_income(base, segment_seconds)
+    return total
+
+
+def _simulated_income_baseline(call: Call, billing: SimulatedBilling) -> int:
+    if call.host_wallet_income_disabled:
+        return 0
+    first_income = 0 if call.call_type == CALL_TYPE_MATCH else billing.call_price
+    return first_income + max(0, billing.billing_period - 1) * billing.call_price
+
+
+def _legacy_income_baseline(call: Call) -> int:
+    if call.call_type == CALL_TYPE_LIVE or call.host_wallet_income_disabled:
+        return 0
+    # New legacy calls persist this exact total. The fallback supports rows
+    # created before the field was introduced without changing their debit.
+    if call.legacy_income_credited:
+        return call.legacy_income_credited
+    return 0 if call.call_type == CALL_TYPE_MATCH else (call.legacy_call_price or 0)
+
+
 def _notify_assets_after_commit(background: BackgroundTasks, user: User):
     background.add_task(ws_manager.send_to_user, user.user_id, WS_EVENT_USER_ASSETS_CHANGED,
                         userinfo_assets_payload(user))
@@ -171,15 +219,31 @@ async def prepare_call(
         raise HTTPException(status_code=400, detail="Simulated calls require a regular user and an anchor video")
 
     is_match = data.call_type == CALL_TYPE_MATCH
+    if data.call_type == CALL_TYPE_AIB:
+        # AIB is the legacy playback flow. A real/managed host must never be
+        # admitted here: the client version in the field cannot turn a
+        # /call/prepare response into a LiveKit session. The AIB candidate
+        # endpoint also filters these users, but keep this guard for stale
+        # screens and old cached candidate IDs.
+        target = await db.scalar(select(User).where(User.user_id == data.peer_id))
+        if target is not None and (target.is_real or await host_status(db, target) in (*HOST_INCOME_STATES, 'closed')):
+            log_event(logger, logging.INFO, 'call.prepare_rejected', user_id=user.user_id,
+                      peer_id=data.peer_id, call_type=data.call_type,
+                      reason='real_host_requires_realtime')
+            raise HTTPException(status_code=409, detail='Real-time call is required')
+
     query = select(Media, User.call_price).join(User, User.user_id == Media.user_id).where(
         Media.video_type == 1, Media.is_video.is_(True), _video_available(),
         User.is_anchor.is_(True), User.call_price >= 0, not_managed_host(User),
     )
-    if is_match:
+    if is_match or data.call_type == CALL_TYPE_AIB:
         # The app tries real-time matching first; playback is the AI fallback.
+        # AIB must remain a playback-only path even for old clients.
         query = query.where(User.is_real.is_(False))
     else:
         query = query.where(Media.user_id == data.peer_id)
+    if is_match:
+        query = query.where(User.user_id.not_in(recent_skipped_match_peers(user.user_id, _call_now())))
     candidates = (await db.execute(query)).all()
     if not candidates:
         raise HTTPException(status_code=400, detail="No call video available")
@@ -280,19 +344,16 @@ async def createCall(
         if not anchor:
             raise HTTPException(status_code=404, detail="User not found")
 
-        call_price = anchor.call_price * 3
-        recent_call_time = datetime.datetime.now() - datetime.timedelta(hours=6)
-        result = await db.execute(
-            select(Call)
-            .where(
-                Call.user_id == user.user_id,
-                Call.anchor_id == data.peer_id,
-                Call.call_type == data.call_type,
-                Call.created_time > recent_call_time,
-            )
-            .order_by(Call.created_time.desc())
-            .limit(1)
+        sales_enabled = config.LEGACY_LIVE_TICKET_SALES_ENABLED
+        recent_calls = select(Call).where(
+            Call.user_id == user.user_id,
+            Call.anchor_id == data.peer_id,
+            Call.call_type == CALL_TYPE_LIVE,
+            Call.created_time > _legacy_live_cutoff(),
         )
+        if not sales_enabled:
+            recent_calls = recent_calls.where(Call.is_paid.is_(True))
+        result = await db.execute(recent_calls.order_by(Call.created_time.desc()).limit(1))
         call = result.scalar_one_or_none()
         if call and (snapshot_key := call.protected_object_key):
             if user.is_anchor or not anchor.is_anchor or user.user_id == anchor.user_id:
@@ -304,10 +365,15 @@ async def createCall(
                     or selected.protected_object_key != snapshot_key):
                 call = None
         if call:
+            if call.legacy_call_price is None:
+                call.legacy_call_price = anchor.call_price
             return {
                 "code": 200,
-                "data": _playback_data(call, response) | {'call_price': call_price},
+                "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price)},
             }
+
+        if not sales_enabled:
+            raise _legacy_live_retired()
 
         free_seconds = 30
         media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
@@ -324,6 +390,7 @@ async def createCall(
             anchor_id=media.user_id,
             **_playback_source(media),
             call_type=data.call_type,
+            legacy_call_price=anchor.call_price,
         )
         db.add(call)
         if is_ai_anchor(anchor):
@@ -335,7 +402,7 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": _playback_data(call, response) | {'call_price': call_price, 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price), 'free_seconds': free_seconds},
         }
     
     else:
@@ -370,6 +437,7 @@ async def createCall(
             call_type=data.call_type,
             is_paid=is_paid,
             legacy_first_diamond_charge=0 if used_card else debit.amount,
+            host_wallet_income_disabled=bool(anchor.is_real),
             legacy_call_price=call_price,
             created_time=_call_now(),
             updated_time=_call_now(),
@@ -378,8 +446,10 @@ async def createCall(
         await db.flush()
         audit = _record_simulated_dial(db, call, call.created_time)
         await apply_call_debit(db, user, debit, False, notify=False, audit=audit)
-        income = anchor_income(debit, call_price, is_match=False, first=True)
+        income = (anchor_income(debit, call_price, is_match=False, first=True)
+                  if not call.host_wallet_income_disabled else 0)
         await change_anchor_income(db, anchor, income, False)
+        call.legacy_income_credited = income
         _notify_assets_after_commit(background, user)
         if income:
             _notify_assets_after_commit(background, anchor)
@@ -400,6 +470,9 @@ async def renewCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
+    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
+        # Honor paid access without another charge or extending its window.
+        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended or billing.billing_period == 0:
@@ -425,14 +498,15 @@ async def renewCall(
         debit = CallDebit(ASSET_DIAMOND, billing.call_price, 60)
         is_match = call.call_type == CALL_TYPE_MATCH
         await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=audit)
-        await change_anchor_income(db, anchor, debit.amount, is_match)
+        income = 0 if call.host_wallet_income_disabled else debit.amount
+        await change_anchor_income(db, anchor, income, is_match)
         now = _call_now()
         billing.billing_period += 1
         billing.paid_until = now + datetime.timedelta(seconds=debit.seconds)
         call.updated_time = now
         call.is_paid = True
         _notify_assets_after_commit(background, wallet)
-        if debit.amount:
+        if income:
             _notify_assets_after_commit(background, anchor)
         return _simulated_payment_state(billing, now)
 
@@ -444,7 +518,9 @@ async def renewCall(
     if call.call_type == CALL_TYPE_LIVE:
         await locked_wallet(db, user.user_id)
         if (call.updated_time - call.created_time).total_seconds() < 30:
-            live_price = int(anchor.call_price * 3)
+            if call.legacy_call_price is None:
+                call.legacy_call_price = anchor.call_price
+            live_price = live_call_price(call.legacy_call_price)
             if (user.balance or 0) >= live_price:
                 user.balance = (user.balance or 0) - live_price
                 await add_transaction(user, -live_price, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_LIVE, db=db)
@@ -477,9 +553,12 @@ async def renewCall(
             is_match = call.call_type == CALL_TYPE_MATCH
             await apply_call_debit(db, user, CallDebit(ASSET_DIAMOND, price, 60), is_match,
                                    notify=False, audit=await _simulated_audit(db, call))
-            await change_anchor_income(db, anchor, price, is_match)
+            income = 0 if call.host_wallet_income_disabled else price
+            await change_anchor_income(db, anchor, income, is_match)
+            call.legacy_income_credited = _legacy_income_baseline(call) + income
             if price:
                 _notify_assets_after_commit(background, user)
+            if income:
                 _notify_assets_after_commit(background, anchor)
             call.updated_time = _call_now()
             call.legacy_paid_until = call.updated_time + datetime.timedelta(seconds=60)
@@ -503,6 +582,9 @@ async def startCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
+    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
+        # Honor paid access without another charge or extending its window.
+        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended:
@@ -526,7 +608,9 @@ async def startCall(
         if is_match:
             await add_task_progress(db, user.user_id, TYPE_MATCH_TIMES, 1)
         await apply_call_debit(db, wallet, debit, is_match, notify=False, audit=await _simulated_audit(db, call))
-        income = anchor_income(debit, billing.call_price, is_match=is_match, first=True)
+        call.host_wallet_income_disabled = bool(anchor.is_real)
+        income = (anchor_income(debit, billing.call_price, is_match=is_match, first=True)
+                  if not call.host_wallet_income_disabled else 0)
         await change_anchor_income(db, anchor, income, is_match)
         billing.first_income_credited = income > 0
         now = _call_now()
@@ -589,18 +673,23 @@ async def endCall(
 
     _finish_simulated_audit(audit, reason, ended_at, duration)
 
+    income_credited = (_simulated_income_baseline(call, billing) if billing is not None
+                       else _legacy_income_baseline(call))
+    refund_income = False
     if not data.user_hangup and call.is_paid and (ended_at - call.created_time).total_seconds() < 30:
+        refund_income = True
         if billing is None and call.legacy_first_diamond_charge is None:
             anchor = await db.scalar(select(User).where(User.user_id == call.anchor_id))
             if not anchor:
                 raise HTTPException(status_code=404, detail="Anchor not found")
-            # Legacy calls did not store the debited price. Preserve their ledger behavior.
-            await add_transaction(user, anchor.call_price, asset_type=ASSET_DIAMOND,
+            # Keep the legacy ledger amount, using the saved quote if available.
+            price = call.legacy_call_price if call.legacy_call_price is not None else anchor.call_price
+            await add_transaction(user, price, asset_type=ASSET_DIAMOND,
                                   transaction_type=TRANSACTION_REFUND, db=db)
         else:
             if billing is None:
                 refund_price = call.legacy_first_diamond_charge
-                reverse_income = refund_price > 0
+                reverse_income = refund_price > 0 and not call.host_wallet_income_disabled
             else:
                 refund_price = billing.call_price if billing.billing_period == 1 and not billing.used_card else 0
                 reverse_income = billing.first_income_credited
@@ -613,6 +702,30 @@ async def endCall(
                 _notify_assets_after_commit(background, wallet)
             if (anchor := wallets.get(call.anchor_id)) is not None:
                 await change_anchor_income(db, anchor, -refund_price, False)
+                income_credited -= refund_price
+                _notify_assets_after_commit(background, anchor)
+
+    if income_credited:
+        if billing is not None:
+            first_seconds = billing.free_seconds or (MATCH_FREE_SECONDS if call.call_type == CALL_TYPE_MATCH else 60)
+            periods = billing.billing_period
+            target_income = 0 if refund_income else _income_target(
+                billing.call_price, call.call_type == CALL_TYPE_MATCH, duration, periods, first_seconds
+            )
+        else:
+            price = call.legacy_call_price or 0
+            first_income = 0 if call.call_type == CALL_TYPE_MATCH else price
+            renewals = ((income_credited - first_income) // price) if price else 0
+            periods = max(1, 1 + renewals)
+            first_seconds = MATCH_FREE_SECONDS if call.call_type == CALL_TYPE_MATCH else 60
+            target_income = 0 if refund_income else _income_target(
+                price, call.call_type == CALL_TYPE_MATCH, duration, periods, first_seconds
+            )
+        delta = target_income - income_credited
+        if delta:
+            _, anchor = await call_wallets(db, call.user_id, call.anchor_id)
+            if anchor is not None:
+                await change_anchor_income(db, anchor, delta, call.call_type == CALL_TYPE_MATCH)
                 _notify_assets_after_commit(background, anchor)
 
     if call.call_type == CALL_TYPE_CALL:
@@ -634,7 +747,7 @@ async def get_call_records(
     user: User = Depends(current_user_readonly),
     db: AsyncSession = Depends(get_db_readonly, scope="function"),
 ):
-    """Get paginated call records for a user, sorted by created_time desc.
+    """Get paginated calls and completed unanswered attempts for a user, newest first.
 
     Only the current user's own records can be queried; passing another
     user's ID is rejected.
@@ -645,7 +758,11 @@ async def get_call_records(
 
     # For RTC, user_id is the payer even when the anchor initiated the call.
     # Simulated calls only involve the viewer and stay in their history.
-    base_query = select(Call).where(
+    call_peer_id = case((Call.user_id == target_user_id, Call.anchor_id), else_=Call.user_id)
+    calls = select(
+        Call.id.label("call_id"), literal(None, Integer).label("audit_id"), Call.created_time,
+        call_peer_id.label("peer_id"),
+    ).where(
         or_(Call.user_id == target_user_id,
             (Call.anchor_id == target_user_id) & Call.call_type.in_(RTC_CALL_TYPES)),
         Call.call_type != CALL_TYPE_LIVE,
@@ -657,18 +774,41 @@ async def get_call_records(
                 (RealtimeBilling.billing_period == 1) & (RealtimeBilling.applied_period == 0)),
         ).exists(),
     )
-    total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
-    total = total_result.scalar() or 0
-    peer_id_column = case((Call.user_id == target_user_id, Call.anchor_id), else_=Call.user_id)
-    result = await db.execute(
-        base_query.add_columns(SimulatedBilling, peer_id_column)
-        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
-        .order_by(Call.created_time.desc()).offset((page - 1) * page_size).limit(page_size)
+    # Unanswered RTC attempts have no billable Call. Unanswered playback has one,
+    # but its billing never started. Neither overlaps the existing history above.
+    audit_peer_id = case((CallAudit.user_id == target_user_id, CallAudit.anchor_id), else_=CallAudit.user_id)
+    attempts = (
+        select(CallAudit.call_id, CallAudit.id, CallAudit.dialed_at, audit_peer_id)
+        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == CallAudit.call_id)
+        .where(
+            CallAudit.ended_at.is_not(None), CallAudit.duration_seconds == 0,
+            or_(
+                (CallAudit.call_type == "real") & CallAudit.call_id.is_(None)
+                & or_(CallAudit.user_id == target_user_id, CallAudit.anchor_id == target_user_id),
+                (CallAudit.call_type == "ai") & (CallAudit.user_id == target_user_id)
+                & (SimulatedBilling.billing_period == 0),
+            ),
+            # Existing apps require a peer_info object to decode a record.
+            select(User.user_id).where(User.user_id == audit_peer_id).exists(),
+        )
     )
-    calls = result.all()
+    history = calls.union_all(attempts).subquery()
+    total = await db.scalar(select(func.count()).select_from(history))
+    page_order = (history.c.created_time.desc(), history.c.call_id.desc().nulls_last(), history.c.audit_id.desc())
+    page_rows = (
+        select(history).order_by(*page_order).offset((page - 1) * page_size).limit(page_size)
+    ).subquery()
+    result = await db.execute(
+        select(Call, CallAudit, SimulatedBilling, page_rows.c.peer_id).select_from(page_rows)
+        .outerjoin(Call, Call.id == page_rows.c.call_id)
+        .outerjoin(CallAudit, CallAudit.id == page_rows.c.audit_id)
+        .outerjoin(SimulatedBilling, SimulatedBilling.call_id == Call.id)
+        .order_by(page_rows.c.created_time.desc(), page_rows.c.call_id.desc().nulls_last(), page_rows.c.audit_id.desc())
+    )
+    records = result.all()
 
     # 批量取对端用户信息，避免 N+1 查询
-    peer_ids = {peer_id for _, _, peer_id in calls if peer_id}
+    peer_ids = {peer_id for _, _, _, peer_id in records if peer_id}
     peers = {}
     if peer_ids:
         peer_result = await db.execute(select(User).where(User.user_id.in_(peer_ids)))
@@ -677,24 +817,40 @@ async def get_call_records(
     online_statuses = await get_user_online_statuses(db, list(peers.values()))
 
     items = []
-    for call, billing, peer_id in calls:
+    for call, audit, billing, peer_id in records:
         peer = peers.get(peer_id)
-        duration_seconds = 0
-        if call.is_ended and call.created_time and call.updated_time:
-            if billing is not None:
-                duration_seconds = int(_simulated_duration(billing, call.updated_time))
-            else:
-                duration_seconds = max(0, int((call.updated_time - call.created_time).total_seconds()))
-
+        if audit is not None:
+            # Audit-only RTC entries need an integer display ID without colliding with real Call IDs.
+            item = {
+                "call_id": call.id if call is not None else -audit.id,
+                "call_type": call.call_type if call is not None else (
+                    CALL_TYPE_RTC_MATCH if audit.is_match else CALL_TYPE_RTC
+                ),
+                "is_ended": True,
+                "is_paid": False,
+                "duration_seconds": 0,
+                "created_time": int(audit.dialed_at.timestamp()),
+                "updated_time": int(audit.ended_at.timestamp()),
+            }
+        else:
+            duration_seconds = 0
+            if call.is_ended and call.created_time and call.updated_time:
+                if billing is not None:
+                    duration_seconds = int(_simulated_duration(billing, call.updated_time))
+                else:
+                    duration_seconds = max(0, int((call.updated_time - call.created_time).total_seconds()))
+            item = {
+                "call_id": call.id,
+                "call_type": call.call_type,
+                "is_ended": call.is_ended,
+                "is_paid": call.is_paid,
+                "duration_seconds": duration_seconds,
+                "created_time": int(call.created_time.timestamp()) if call.created_time else None,
+                "updated_time": int(call.updated_time.timestamp()) if call.updated_time else None,
+            }
         items.append({
-            "call_id": call.id,
+            **item,
             "peer_id": peer_id,
-            "call_type": call.call_type,
-            "is_ended": call.is_ended,
-            "is_paid": call.is_paid,
-            "duration_seconds": duration_seconds,
-            "created_time": int(call.created_time.timestamp()) if call.created_time else None,
-            "updated_time": int(call.updated_time.timestamp()) if call.updated_time else None,
             "peer_info": {
                 "user_id": peer.user_id,
                 "nickname": peer.nickname,

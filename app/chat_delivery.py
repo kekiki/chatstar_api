@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from time import time
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -9,6 +10,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import android_push, database
+from app.chat_history import visible_chat_message
 from app.logging_config import log_event
 from app.models import ChatMessage, Gift, User
 from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
@@ -31,6 +33,15 @@ def gift_message_content(gift: Gift, count: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def gift_request_message_content(gift: Gift, count: int, income_price: int) -> str:
+    payload = gift.to_dict()
+    payload["gift_id"] = payload.pop("id")
+    payload["count"] = count
+    payload["income_price"] = income_price
+    payload["claimed"] = False
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def store_chat_message(db: AsyncSession, sender_id: int, receiver_id: int, msg_type: str, content: str,
                        *, replay_on_reconnect: bool = False) -> ChatMessage:
     message = ChatMessage(msg_no=uuid4().hex, sender_id=sender_id, receiver_id=receiver_id,
@@ -47,6 +58,16 @@ def chat_message_event_data(message: ChatMessage, sender_nickname: str | None) -
     return data
 
 
+async def send_live_chat_text(sender_id: int, receiver_id: int, content: str,
+                              *, sender_nickname: str | None = None) -> bool:
+    """Push a text message over WebSocket only, with no history or offline replay."""
+    message = ChatMessage(msg_no=uuid4().hex, sender_id=sender_id, receiver_id=receiver_id,
+                          msg_type="text", content=content, created_time=int(time()))
+    return bool(await ws_manager.send_to_user(
+        receiver_id, WS_EVENT_SEND_CHAT_MESSAGE, chat_message_event_data(message, sender_nickname),
+    ))
+
+
 async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | None = None) -> None:
     """Push a just-committed message or replay offline messages on reconnect."""
     if not ws_manager.is_online(receiver_id) and (message_id is None or not android_push.project_id()):
@@ -60,6 +81,7 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                 User, User.user_id == ChatMessage.sender_id,
             ).where(
                 ChatMessage.receiver_id == receiver_id, ChatMessage.is_delivered.is_(False),
+                visible_chat_message(ChatMessage.sender_id),
             )
             if message_id is not None:
                 query = query.where(ChatMessage.id == message_id)
@@ -137,6 +159,7 @@ async def deliver_online_system_messages() -> None:
                     ChatMessage.is_delivered.is_(False),
                     ChatMessage.sender_id == SYSTEM_USER_ID,
                     ChatMessage.replay_on_reconnect.is_(True),
+                    visible_chat_message(ChatMessage.sender_id),
                 ).order_by(ChatMessage.id).limit(REPLAY_BATCH_SIZE)
             )).all()
         for message_id, receiver_id in pending:

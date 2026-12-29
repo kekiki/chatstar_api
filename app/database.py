@@ -67,6 +67,45 @@ AsyncSessionLocal = async_sessionmaker(
 Base = declarative_base()
 
 
+def _upgrade_host_booking_slot_duration(sync_conn) -> None:
+    """Allow the 3-minute pilot duration on an existing schedule table."""
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    if not inspector.has_table('host_booking_slots'):
+        return
+    constraints = inspector.get_check_constraints('host_booking_slots')
+    old = next((item for item in constraints
+                if item.get('name') == 'ck_host_booking_slot_minutes'
+                and '5, 10' in (item.get('sqltext') or '')), None)
+    if old is None:
+        return
+    if sync_conn.dialect.name == 'postgresql':
+        sync_conn.execute(text('ALTER TABLE host_booking_slots DROP CONSTRAINT IF EXISTS ck_host_booking_slot_minutes'))
+        sync_conn.execute(text(
+            'ALTER TABLE host_booking_slots ADD CONSTRAINT ck_host_booking_slot_minutes '
+            'CHECK (minutes IN (3, 5, 10))'
+        ))
+        return
+    if sync_conn.dialect.name != 'sqlite':
+        return
+    # SQLite cannot alter a CHECK constraint. Rebuild this additive table while
+    # preserving existing rows and the same named indexes.
+    from app.models.host_booking_slot import HostBookingSlot
+
+    for index in inspector.get_indexes('host_booking_slots'):
+        name = index.get('name')
+        if name:
+            sync_conn.execute(text(f' DROP INDEX IF EXISTS "{name}"'.lstrip()))
+    sync_conn.execute(text('ALTER TABLE host_booking_slots RENAME TO host_booking_slots_old'))
+    HostBookingSlot.__table__.create(sync_conn)
+    sync_conn.execute(text(
+        'INSERT INTO host_booking_slots (id, host_id, starts_at, minutes, status, source) '
+        'SELECT id, host_id, starts_at, minutes, status, source FROM host_booking_slots_old'
+    ))
+    sync_conn.execute(text('DROP TABLE host_booking_slots_old'))
+
+
 def _upgrade_pay_orders(sync_conn) -> None:
     """Lightweight startup migration: add Google Play columns to existing tables.
 
@@ -134,11 +173,15 @@ def _upgrade_call_billing(sync_conn):
         'realtime_call_billing': {'payer_id': 'INTEGER', 'last_renewed_at': 'TIMESTAMP',
                                   'previous_paid_until': 'TIMESTAMP', 'billing_period': 'INTEGER',
                                   'applied_period': 'INTEGER',
-                                  'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE'},
+                                  'host_usd_managed': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                                  'host_wallet_income_disabled': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                                  'card_income_supported': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                                  'card_income_enabled': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'call_audits': {'is_match': 'BOOLEAN', 'tracks_assets': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
-                      'legacy_paid_until': 'TIMESTAMP'},
+                      'legacy_paid_until': 'TIMESTAMP', 'legacy_income_credited': 'INTEGER NOT NULL DEFAULT 0',
+                      'host_wallet_income_disabled': 'BOOLEAN NOT NULL DEFAULT FALSE'},
     }.items():
         columns = {column['name'] for column in inspector.get_columns(table)}
         for name, definition in ddl.items():
@@ -288,6 +331,19 @@ def _upgrade_host_rejection(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} rejection_reason VARCHAR(500)'))
 
 
+def _upgrade_host_card_income(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    columns = {column['name'] for column in inspector.get_columns('host_settlement_config')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    if 'card_income_enabled' not in columns:
+        sync_conn.execute(text(
+            f'ALTER TABLE host_settlement_config ADD COLUMN{guard} '
+            'card_income_enabled BOOLEAN NOT NULL DEFAULT FALSE'
+        ))
+
+
 def _upgrade_host_shares(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -344,14 +400,58 @@ def _upgrade_paypal_checkouts(sync_conn):
             sync_conn.execute(text(f'ALTER TABLE paypal_checkouts ADD COLUMN{guard} {name} {definition}'))
 
 
+def _upgrade_host_guild_routing(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    for table in ('host_earnings', 'realtime_call_billing'):
+        if 'guild_membership_id' not in {col['name'] for col in inspector.get_columns(table)}:
+            sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} guild_membership_id INTEGER'))
+
+
+def _upgrade_welcome_reward_notice(sync_conn):
+    from sqlalchemy import inspect, text
+
+    if 'welcome_reward_notice' not in {col['name'] for col in inspect(sync_conn).get_columns('app_users')}:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        # Nullable with no default or backfill: existing accounts have no notice.
+        sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} welcome_reward_notice JSON'))
+
+
+def _upgrade_task_audience(sync_conn):
+    from sqlalchemy import inspect, text
+
+    if 'audience' not in {column['name'] for column in inspect(sync_conn).get_columns('app_tasks')}:
+        guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+        sync_conn.execute(text(f"ALTER TABLE app_tasks ADD COLUMN{guard} audience VARCHAR(8) NOT NULL DEFAULT 'user'"))
+
+
+def _upgrade_host_task_timezone(sync_conn):
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(sync_conn)
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    columns = {column['name'] for column in inspector.get_columns('app_users')}
+    for name, definition in (('host_task_timezone', 'VARCHAR(64)'), ('host_task_timezone_set_at_ms', 'BIGINT')):
+        if name not in columns:
+            sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} {name} {definition}'))
+    if 'host_task_timezone' not in {column['name'] for column in inspector.get_columns('app_task_records')}:
+        sync_conn.execute(text(f'ALTER TABLE app_task_records ADD COLUMN{guard} host_task_timezone VARCHAR(64)'))
+
+
 async def init_db_tables():
     """Create database tables for all registered models and run schema upgrades."""
     import app.models
     from sqlalchemy import text
+    from app.host_task_timezone import backfill_host_task_timezones
     from app.welcome_rewards import backfill_claimed_devices
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_host_booking_slot_duration)
+        await conn.run_sync(_upgrade_task_audience)
+        await conn.run_sync(_upgrade_host_task_timezone)
         await conn.run_sync(_upgrade_package_payment_channels)
         await conn.run_sync(_upgrade_product_channel_rewards)
         await conn.run_sync(_upgrade_paypal_checkouts)
@@ -361,8 +461,11 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_identity)
         await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
+        await conn.run_sync(_upgrade_host_guild_routing)
+        await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
+        await conn.run_sync(_upgrade_welcome_reward_notice)
         await conn.run_sync(_upgrade_user_presence)
         await conn.run_sync(_upgrade_user_login_session)
         await conn.run_sync(_upgrade_user_login_credentials)
@@ -371,6 +474,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_call_billing)
         await conn.run_sync(_upgrade_media_playback)
         await conn.run_sync(backfill_claimed_devices)
+        await conn.run_sync(backfill_host_task_timezones)
 
 
 # Use function-scoped Depends for these HTTP sessions. Routes and their auth

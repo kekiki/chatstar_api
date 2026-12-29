@@ -36,14 +36,9 @@ chatstar_api/
 │       ├── auth.py            # 认证路由（注册、登录）
 │       ├── users.py           # 用户路由（用户信息）
 │       ├── orders.py          # 订单路由（创建、查询、验证）
-│       ├── files.py           # 文件上传路由（Zoho 集成）
-│       └── web.py             # 网页路由（法律页面）
-├── scripts/                   # 工具脚本
-│   └── test_orders.py         # 订单测试脚本
-└── web/                       # 静态 HTML 页面
-    ├── terms.html             # 服务条款
-    ├── privacy.html           # 隐私政策
-    └── child-safety.html      # 儿童安全政策
+│       └── files.py           # 文件上传路由（Zoho 集成）
+└── scripts/                   # 工具脚本
+    └── test_orders.py         # 订单测试脚本
 ```
 
 ## 🏗️ 模块说明
@@ -101,11 +96,6 @@ chatstar_api/
 ### `routers/files.py`
 - `/api/upload` - 上传文件到 Zoho WorkDrive
 - `/api/link/{file_id}` - 根据文件 ID 生成直链
-
-### `routers/web.py`
-- `/terms` - 服务条款页面
-- `/privacy` - 隐私政策页面
-- `/child-safety` - 儿童安全政策页面
 
 ## 🚀 使用方式
 

@@ -1,16 +1,21 @@
 """Models package"""
 from .user import User
+from .host_booking_slot import HostBookingSlot
+from .acquisition import AndroidAcquisition
 from .order import Order
 from .product import Product
 from .app_list import AppList
+from .new_user_reward import AppNewUserReward
 from .black_white import BlackWhiteUser, BlackWhiteIp, BlackWhiteDevice
 from .user_follows import UserFollow
 from .user_likes import UserLike
 from .media import Media
+from .user_upload import UserUpload
 from .app_review import AppReview
 from .gift import Gift, GiftCharge, GiftRecord, GiftRefund
 from .task import Task, TaskRecord
 from .message import ChatMessage
+from .chat_history_rule import ChatHistoryRule
 from .user_block import UserBlock
 from .user_report import UserReport
 from .transaction import Transaction
@@ -24,4 +29,6 @@ from .restore_credential import AndroidRestoreChallengeUse, AndroidRestoreCreden
 
 from .host_settlement import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig
 
-__all__ = ["User", "Order", "Product", "AppList", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig"]
+from .host_guild import GuildSettlementStatement, HostEarningAllocation, HostGuild, HostGuildMembership, HostPersonalReactivation
+
+__all__ = ["HostBookingSlot", "AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]

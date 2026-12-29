@@ -17,6 +17,9 @@ class HostSettlementConfig(Base):
                             nullable=False, server_default='5000')
     net_revenue_bps = Column(Integer, CheckConstraint('net_revenue_bps BETWEEN 0 AND 10000'),
                              nullable=False, server_default='10000')
+    # When enabled, supported clients let call/match cards create a one-minute
+    # call earning instead of treating the card segment as host-free.
+    card_income_enabled = Column(Boolean, nullable=False, server_default=false())
     last_closed_month = Column(String(7))
     agreement_version = Column(String(9))
     agreement_draft = deferred(Column(Text))
@@ -68,6 +71,8 @@ class HostEarning(Base):
 
     id = Column(Integer, primary_key=True)
     account_id = Column(Integer, nullable=False, index=True)
+    # NULL means the existing direct personal settlement path.
+    guild_membership_id = Column(Integer)
     source_key = Column(String(100), nullable=False, unique=True)
     kind = Column(String(16), nullable=False)
     diamonds = Column(BigInteger, nullable=False)

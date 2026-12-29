@@ -4,7 +4,7 @@ import datetime as dt
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -12,6 +12,7 @@ import httpx
 from jose import jwt
 
 from app.logging_config import log_event
+from app.match_rotation import MATCH_SKIP_WINDOW
 from app.ws_manager import ws_manager
 from app.realtime_billing import MeterUpdate, RealtimeMeter, now
 
@@ -34,6 +35,8 @@ MEDIA_SETUP_POLL_SECONDS = 0.25
 MEDIA_POLL_SECONDS = 3
 PARTICIPANT_RETRY_DELAYS = (0.25, 0.75)
 PARTICIPANT_RETRY_TIMEOUT_SECONDS = 8
+RENEWAL_RECOVERY_SECONDS = 8
+RENEWAL_RECHECK_SECONDS = 0.5
 PAYMENT_ACK_SECONDS = 10
 logger = logging.getLogger(__name__)
 _CALL_ROOM = re.compile(r'chatstar-1v1-([0-9a-f]{32})')
@@ -196,6 +199,9 @@ class RealtimeCall:
     ended_by: str | None = None
     audit_reason: str = 'server_error'
     payment: MeterUpdate | None = None
+    # New clients opt into card-income UI/settlement semantics. Legacy clients
+    # omit this field and keep the historical host-free behavior.
+    card_income_supported: bool = False
     pushed_until: int = 0
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     billing_task: asyncio.Task | None = field(default=None, repr=False)
@@ -218,7 +224,27 @@ class RealtimeCalls:
         self.push_cancel = push_cancel
         self.tasks: set[asyncio.Task] = set()
         self._finalizing: set[str] = set()
+        # Close the race between acknowledging a hangup and async audit settlement.
+        self._match_skips: dict[int, dict[int, float]] = {}
         self.meter = meter or RealtimeMeter()
+
+    def recent_match_skips(self, caller: int) -> set[int]:
+        now_mono = asyncio.get_running_loop().time()
+        return {peer for peer, deadline in self._match_skips.get(caller, {}).items()
+                if deadline > now_mono}
+
+    def _remember_match_skip(self, caller: int, peer: int) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + MATCH_SKIP_WINDOW.total_seconds()
+        self._match_skips.setdefault(caller, {})[peer] = deadline
+        loop.call_at(deadline, self._expire_match_skip, caller, peer, deadline)
+
+    def _expire_match_skip(self, caller: int, peer: int, deadline: float) -> None:
+        skips = self._match_skips.get(caller)
+        if skips is not None and skips.get(peer) == deadline:
+            skips.pop(peer)
+            if not skips:
+                self._match_skips.pop(caller)
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -249,13 +275,15 @@ class RealtimeCalls:
     async def create(self, caller: int, callee: int, caller_name: str, caller_avatar: str,
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
                      is_match: bool = False, caller_media_receipt: bool = False, allow_push: bool = False,
-                     expected_sessions: tuple[str | None, str | None] | None = None) -> dict:
+                     expected_sessions: tuple[str | None, str | None] | None = None,
+                     card_income_supported: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
                             {caller: device}, asyncio.get_running_loop().time() + RING_SECONDS,
                             price=price, is_match=is_match, payer_id=payer_id,
-                            caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions)
+                            caller_media_receipt=caller_media_receipt, expected_sessions=expected_sessions,
+                            card_income_supported=card_income_supported)
         self.calls[call.id] = call
         self.active[caller] = self.active[callee] = call
         self._schedule(call, config)
@@ -322,12 +350,15 @@ class RealtimeCalls:
             if call.payment is not None:
                 if user == call.payer:
                     data['payment'] = call.payment.to_wire(call.price, call.is_match)
-                elif (call.is_match and call.caller == call.payer
-                      and call.payment.period == 1 and call.payment.free_seconds > 0):
-                    # Match admission (card or diamonds) does not pay the host.
-                    data['host_free_match_seconds'] = call.payment.free_seconds
-                elif call.payment.host_free_call_card:
-                    data['host_free_call_card'] = True
+                else:
+                    data['host_current_income'] = call.payment.host_current_income(call.price, call.is_match)
+                    if (call.is_match and call.caller == call.payer
+                            and call.payment.period == 1 and call.payment.free_seconds > 0
+                            and (not call.payment.used_card or not call.payment.card_income_enabled)):
+                        # Diamond match admission and legacy card usage do not pay the host.
+                        data['host_free_match_seconds'] = call.payment.free_seconds
+                    elif call.payment.host_free_call_card:
+                        data['host_free_call_card'] = True
         return data
 
     def confirm_media(self, call: RealtimeCall, user: int, device: str,
@@ -375,7 +406,9 @@ class RealtimeCalls:
             if not await self.meter.acknowledge(call.id, period):
                 return False
             if call.payment is not None and call.payment.period == period:
+                call.payment = replace(call.payment, applied_period=period)
                 call.payment_ack.set()
+                self._publish(call)
         return True
 
     def heartbeat(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
@@ -386,10 +419,14 @@ class RealtimeCalls:
         self._schedule(call, config)
 
     def accept(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
-               *, callee_media_receipt: bool = False) -> None:
+               *, callee_media_receipt: bool = False, card_income_supported: bool = False) -> None:
         if user != call.callee or call.state != 'ringing':
             return
         call.devices[user] = device
+        if user == call.callee and call.callee != call.payer:
+            # The host is the callee for ordinary user-initiated calls. For
+            # host-initiated calls the capability is already captured on invite.
+            call.card_income_supported = bool(card_income_supported)
         call.subscribe_on_accept = (call.caller_media_receipt and callee_media_receipt
                                     and config.subscribe_on_accept and not call.warmup_issued)
         call.verifying_media = call.subscribe_on_accept
@@ -411,6 +448,8 @@ class RealtimeCalls:
         is_caller = user == call.caller
         ended_by = 'user' if user == call.payer else 'anchor'
         audit_reason = f'{ended_by}_manual' if end_reason == 'manual' else (end_reason or 'client_end_unclassified')
+        if call.is_match and is_caller and user == call.payer and end_reason == 'manual':
+            self._remember_match_skip(user, call.callee)
         if state == 'accepted':
             self.finish(call, 'ended', config, reason='caller_ended' if is_caller else 'callee_ended',
                         audit_reason=audit_reason, ended_by=ended_by)
@@ -454,10 +493,13 @@ class RealtimeCalls:
                 return retry_identity(user)
             return str(user)
 
+        def participant_pair(peers):
+            return [peers.get(identity_for(user, peers)) for user in users]
+
         async def connected(*, retry=False):
             peers = (await participants_with_retry(config, call.room) if retry
                      else await config.participants(call.room))
-            pair = [peers.get(identity_for(user, peers)) for user in users]
+            pair = participant_pair(peers)
             return pair if all(pair) else None
 
         camera = ('CAMERA', 1)
@@ -477,16 +519,70 @@ class RealtimeCalls:
                 if track.get('source') in camera + microphone and not track.get('muted')
             )) for participant in pair)
 
-        def track_state(participant):
+        def track_state(participant, *, unmuted=True):
             if not participant:
                 return 'not_active'
-            video = has_source(participant, camera, unmuted=True)
-            audio = has_source(participant, microphone, unmuted=True)
+            video = has_source(participant, camera, unmuted=unmuted)
+            audio = has_source(participant, microphone, unmuted=unmuted)
             if video and audio:
                 return 'both_published'
             if video:
                 return 'camera_only'
-            return 'microphone_only' if audio else 'no_unmuted_tracks'
+            return 'microphone_only' if audio else ('no_unmuted_tracks' if unmuted else 'no_tracks')
+
+        async def restore_subscriptions(pair):
+            for user, participant, peer in ((call.caller, pair[0], pair[1]),
+                                            (call.callee, pair[1], pair[0])):
+                if call.state == 'accepted' and not can_subscribe(participant):
+                    await config.open_media(call.room, paid_identities.get(user, user), peer)
+
+        async def check_renewal():
+            # One budget for all rechecks and repairs, including RoomService retries.
+            # Do not debit from a cached snapshot or from the result of a repair RPC.
+            started = clock()
+            pair = [None, None]
+            attempts = 0
+            failure = None
+            error_type = None
+            checking_room = False
+            try:
+                async with asyncio.timeout(RENEWAL_RECOVERY_SECONDS):
+                    while call.state == 'accepted':
+                        attempts += 1
+                        checking_room = True
+                        peers = await participants_with_retry(config, call.room)
+                        checking_room = False
+                        pair = participant_pair(peers)
+                        if not all(pair):
+                            failure = 'participant_left'
+                        elif not has_media_tracks(pair, unmuted=False):
+                            # Intentionally muted tracks still count as publications.
+                            failure = 'renewal_tracks_missing'
+                        elif not all(map(can_subscribe, pair)):
+                            failure = 'renewal_subscription_missing'
+                            try:
+                                await restore_subscriptions(pair)
+                            except (httpx.HTTPError, RuntimeError, TimeoutError) as exc:
+                                error_type = type(exc).__name__
+                        else:
+                            failure = None
+                            break
+                        await asyncio.sleep(RENEWAL_RECHECK_SECONDS)
+            except (TimeoutError, httpx.HTTPError) as exc:
+                if checking_room:
+                    failure = 'renewal_livekit_unavailable'
+                error_type = type(exc).__name__
+            if attempts > 1 or failure is not None:
+                log_event(logger, logging.WARNING if failure else logging.INFO,
+                          'realtime_call.renewal_check', call_id=call.id,
+                          billing_period=call.payment.period, attempt_count=attempts,
+                          outcome='failed' if failure else 'recovered', reason=failure,
+                          elapsed_ms=round((clock() - started) * 1000, 2), error_type=error_type,
+                          caller_track_state=track_state(pair[0], unmuted=False),
+                          callee_track_state=track_state(pair[1], unmuted=False),
+                          caller_can_subscribe=can_subscribe(pair[0]) if pair[0] else None,
+                          callee_can_subscribe=can_subscribe(pair[1]) if pair[1] else None)
+            return failure
 
         async def wait_for_tracks():
             attempts = both_active = errors = 0
@@ -711,7 +807,7 @@ class RealtimeCalls:
                                        for user, participant in zip(users, confirmed))
             # Both authenticated clients must receive media before the first debit.
             advance('first_debit')
-            payment = await self.meter.open(call.id)
+            payment = await self.meter.open(call.id, card_income_supported=call.card_income_supported)
             if call.state != 'accepted':
                 return
             if payment is None:
@@ -730,11 +826,8 @@ class RealtimeCalls:
                     try:
                         async with asyncio.timeout(remaining):
                             peers = await connected()
-                            if peers is not None and call.state == 'accepted':
-                                for user, participant, peer in ((call.caller, peers[0], peers[1]),
-                                                                 (call.callee, peers[1], peers[0])):
-                                    if not can_subscribe(participant):
-                                        await config.open_media(call.room, paid_identities.get(user, user), peer)
+                            if peers is not None:
+                                await restore_subscriptions(peers)
                     except (httpx.HTTPError, RuntimeError, TimeoutError):
                         # The participant may leave again during the update. Retry on the next poll.
                         pass
@@ -742,24 +835,12 @@ class RealtimeCalls:
                     await asyncio.sleep(min(MEDIA_POLL_SECONDS, max(0, remaining)))
                     continue
 
-                try:
-                    peers = await connected(retry=True)
-                except (TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError,
-                        httpx.HTTPStatusError) as exc:
-                    log_event(logger, logging.WARNING, 'realtime_call.renewal_check_unavailable',
-                              call_id=call.id, error_type=type(exc).__name__)
-                    self.finish(call, 'media_failed', config,
-                                reason='renewal_livekit_unavailable')
-                    return
+                failure = await check_renewal()
                 if call.state != 'accepted':
                     return
-                if peers is None or not all(map(can_subscribe, peers)):
-                    self.finish(call, 'ended', config, reason='participant_left')
-                    return
-                # An intentional mute keeps its publication. Missing tracks indicate
-                # the room has not recovered enough to start another paid segment.
-                if not has_media_tracks(peers, unmuted=False):
-                    self.finish(call, 'media_failed', config, reason='renewal_tracks_missing')
+                if failure is not None:
+                    self.finish(call, 'ended' if failure == 'participant_left' else 'media_failed',
+                                config, reason=failure)
                     return
                 payment = await self.meter.debit(call.id)
                 if payment is None:

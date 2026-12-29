@@ -181,12 +181,17 @@ python -m pytest -q tests
 deactivate
 ```
 
+## 自动来电候选
+
+- `/api/user/getAibCandidate` 的真人候选需要当前登录的 WebSocket 在线、主播空闲、未开勿扰，并通过常规实时拨号的身份、拉黑及费用检查。仅可推送但不在线的主播不用于自动来电；用户主动拨号规则不变。
+- `call_protocol=3` 在没有候选时返回 `data: null`。客户端只为带 `realtime_ready: true` 的真人候选展示自动来电，不用普通资料补选。先部署 API，再更新 App；不需要数据库迁移。
+
 ## 真人主播聊天和送礼
 
 - 真人主播在数据库中标记为 `is_anchor=true`、`is_real=true`。`POST /api/chat/send` 向真人主播发送文本、图片、视频或礼物消息，真人主播用同一接口回复。真人接收方通过 `ws_event_send_chat_message` 接收消息，不生成 AI 回复。
 - `POST /api/chat/send` 在保存和投递用户发送的纯文本前，会将 5 位及以上的连续数字、常见电话或手机号码、网址和邮箱地址分别替换为 `***`。发送接口返回脱敏后的文本，图片、视频和礼物数据不受影响。
 - 向真人主播购买并赠送礼物时调用 `POST /api/user/sendGift`。该接口会按原规则结算，并自动发送一条 `gift` 消息，无需再调用 `/api/chat/send` 补发。真人聊天消息先落库，离线时可在接收方重连后补发。
-- AI 主播保留原有自动回复流程。主动搭讪仍可使用真人主播身份；用户回复后，消息会投递给真人主播，不触发 AI 自动回复。
+- AI 主播保留原有自动回复流程。以真人主播身份发送的 AI 搭讪消息仅通过 WebSocket 即时推送，不写入服务端聊天记录，也不离线补发。用户回复仍正常入库并投递给真人主播，不触发 AI 自动回复。
 
 ## 关注与点赞通知
 
@@ -207,7 +212,8 @@ deactivate
 
 ## 用户在线状态
 
-- `online_status`：`0` 在线、`1` 离线、`2` 直播、`3` 忙线。AI 主播（`is_anchor=true` 且 `is_real=false`）保持原有状态规则。真实主播和普通用户未连接 WebSocket 时一律离线；已连接时，通话中或勿扰中为忙线，其余在线。
+- `online_status`：`0` 在线、`1` 离线、`2` 直播、`3` 忙线、`4` 可通过 Android 推送触达。AI 主播（`is_anchor=true` 且 `is_real=false`）保持原有状态规则。真人主播和普通用户未连接 WebSocket 时，如果服务端已配置推送，且账号有推送令牌和当前登录会话，可标记为 `4`；通话或勿扰仍按忙线处理。Flutter 对 `0` 和 `4` 都显示绿色在线圆点。
+- `GET /api/user/getUsers` 的主播列表和普通用户列表均在分页前排序：真实在线且空闲的账号与忙线账号同为最高优先级，其次是可通过推送触达的账号，然后是其他非离线状态，最后是离线账号。同一组内随机排列，原有筛选条件不变。
 - 通过 `POST /api/user/updateInfo` 提交 `{"do_not_disturb": true}` 开启 24 小时勿扰，提交 `false` 立即关闭。自己的资料返回 `do_not_disturb_until`（Unix 秒，`0` 表示关闭）。勿扰期间不接收实时通话邀请。
 - 真人状态查询和订阅推送使用同一套计算规则。服务端每秒批量检查当前被订阅的账号，首次订阅返回快照，之后只推送发生变化的状态，包含上下线、接通/结束通话、勿扰切换及到期、模拟通话付费时间到期。
 - Flutter 在线圆点、直播标签和通话按钮通过共享组件管理订阅，覆盖发现、会话列表、聊天页、用户详情、粉丝、关注、喜欢、黑名单和通话记录。仅在当前路由的可见区域内订阅，列表滑出、切换标签、页面覆盖、进入后台和组件销毁时释放。同一账号在多个可见组件中出现时合并为一项，重连后恢复当前可见集合。
@@ -250,31 +256,32 @@ deactivate
 - Subscribe-enabled join responses include a room-scoped `retry_token` for the second attempt. The retry uses a separate LiveKit identity, so a late initial handshake cannot displace it. Direct media setup has 35 seconds from acceptance, including both media receipts and room verification. Accepted responses report the time left as `media_setup_remaining_ms` while setup is pending; the app caps joins and retries to leave time for publication and confirmation. Billing follows only the participant identities and track SIDs verified against the two devices' receipts.
 - `REALTIME_CALL_SUBSCRIBE_ON_ACCEPT=0` rolls new calls back to the legacy v3 path. Mixed client versions, and calls with an already-issued warmup token, also use that path: publish-only tokens, server-side permission updates after both sides publish, and the existing dual-device media confirmation. Warmup is not issued to capable callers while subscribe-on-accept is enabled.
 - `REALTIME_CALL_PERMISSION_FIRST=1` is a default-off experiment: grant both subscription permissions, then explicitly subscribe only devices that haven't confirmed media after two seconds. This does not change billing verification or paid-period reconnect handling. `realtime_call.room_rpc` logs each mutation attempt without credentials or media payloads. `realtime_call.setup_track_checks` aggregates publication polling per call and records the last observed caller/callee track states even if setup is canceled; individual polls are logged at DEBUG.
-- The ordinary user pays regardless of who initiates. The anchor's `call_price` is truncated to whole diamonds and locked for the call. The first 60 seconds of a direct call, including a call started through anchor-initiated random matching, cost the ordinary user one call card or `call_price` diamonds. The anchor receives `call_price` diamonds either way. The first 20 seconds of a match initiated by an ordinary user cost one match card or 400 diamonds and generate no anchor income. Each subsequent 60 seconds credits the anchor exactly what the ordinary user pays. Debits and credits commit together. The paying device must send `paymentApplied` with the current `billing_period` within 10 seconds of the server publishing it; the receipt is recorded durably and is idempotent. Hangup, timeout, or server recovery reverses only an unacknowledged segment, including the first segment. The server closes the room when renewal fails.
-- Deploy the API before enabling the v3 client; older RTC clients cannot use this protocol. Verify media and both wallets with two devices and one account per role in an isolated test environment. The test entry bills normally. For Android background invitations, see the FCM configuration below.
+- The ordinary user pays regardless of who initiates. The anchor's `call_price` is truncated to whole diamonds and locked for the call. The first 60 seconds of a direct call, including a call started through anchor-initiated random matching, cost the ordinary user one call card or `call_price` diamonds. The anchor receives `call_price` diamonds either way. The first 20 seconds of a match initiated by an ordinary user cost one match card or 400 diamonds. Match-card and call-card segments normally generate no managed-host income; the Admin card-income switch can opt supported clients into one-minute `call_price` income for both cards, while legacy clients remain host-free. Each subsequent 60 seconds credits the anchor exactly what the ordinary user pays. Debits and credits commit together. The paying device must send `paymentApplied` with the current `billing_period` within 10 seconds of the server publishing it; the receipt is recorded durably and is idempotent. Hangup, timeout, or server recovery reverses only an unacknowledged segment, including the first segment. The server closes the room when renewal fails.
+- At a renewal boundary, the API allows up to 8 seconds for missing participants, subscriptions, or publications to recover. It repairs missing subscription permissions when both sides have published, then rechecks RoomService before charging. It does not charge a new segment while waiting for verification; muted tracks still count as published. `realtime_call.renewal_check` records recovered or failed checks with the billing period and room state, without room credentials.
+- Deploy the API before enabling the card-income switch. The capability is optional and additive: legacy RTC clients omit it and retain the historical host-free behavior; only supported clients get card income and hide the host-free notice. Verify media and both wallets with two devices and one account per role in an isolated test environment. The test entry bills normally. For Android background invitations, see the FCM configuration below.
 
 ## 模拟通话：开始播放后计费
 
 - 新版客户端用 `POST /api/call/prepare` 选预录视频、校验余额并锁定报价，不扣费。待开通记录两分钟内有效，未开通不出现在通话历史。
-- 通话页确认播放进度实际前进后请求 `POST /api/call/start`。同一通话重复请求不重复扣。普通视频首段 60 秒：扣一张通话卡或 `call_price` 钻石，两种情况下主播均收到 `call_price` 钻石。匹配首段 20 秒：扣一张匹配卡或 400 钻石，主播不分成。
-- 后续 `/api/call/renew` 携带当前 `billing_period`，由服务端校验到期后按锁定的整数 `call_price` 结算下一个 60 秒计费段。客户端在到期时检查实际播放进度，连续 10 秒没有进度则挂断。普通用户扣费与主播等额入账同一事务提交；触发退款时同步冲正该笔主播收益。
+- 通话页确认播放进度实际前进后请求 `POST /api/call/start`。同一通话重复请求不重复扣。普通视频首段 60 秒：扣一张通话卡或 `call_price` 钻石，两种情况下 AI 主播均收到 `call_price` 钻石，真人主播不获得钱包钻石。匹配首段 20 秒：扣一张匹配卡或 400 钻石，主播不分成。
+- 后续 `/api/call/renew` 携带当前 `billing_period`，由服务端校验到期后按锁定的整数 `call_price` 结算下一个 60 秒计费段。客户端在到期时检查实际播放进度，连续 10 秒没有进度则挂断。普通用户扣费与 AI 主播等额入账同一事务提交；触发退款时只冲正实际发放过的主播收益。
 - 先部署 API，再发新版 App。旧版非直播 `/api/call/create` 仍在创建时扣费，但使用同一套身份和收益规则；旧版续费不改请求格式，服务端按锁定价格和已付周期去重。直播维持原行为。播放信号来自客户端，不是 CDN 层的播放证明。
 
 ## 主播公开招募与 PayPal USD 月结
 
-1. 先部署本 API，启动会建 `host_settlement_config`、`host_applications`、`host_earnings`、`host_payouts`、`host_agreements`、`host_agreement_acceptances`，并升级 `realtime_call_billing`。Admin 和 API 必须使用同一数据库，再部署 Admin 和 Flutter。上线或测试前不要使用生产 PayPal 账户自动发款；本功能不会调用 PayPal、不处理银行卡或密码。
+1. 先部署本 API，启动会建 `host_settlement_config`、`host_applications`、`host_earnings`、`host_payouts`、`host_agreements`、`host_agreement_acceptances`，并升级 `realtime_call_billing` 和 `app_calls`。Admin 和 API 必须使用同一数据库，再部署 Admin 和 Flutter。上线或测试前不要使用生产 PayPal 账户自动发款；本功能不会调用 PayPal、不处理银行卡或密码。
 2. Admin「主播招募与结算」默认关闭招募、无记账费率。先确认并发布合作协议、填写每 USD 对应钻石数，再打开招募。App「我的 → Become a Host」在同一页提交服务地区、语言、联系邮箱和 PayPal 收款邮箱，确认年满 18 岁并勾选当前版本合作协议。后台核验年龄、本人身份和 USD 收款账户后，点击「通过并开通」即可开通付费接单，并向申请账号发送系统消息。若待审期间发布了新版协议，旧版申请须先撤回再提交。暂停不改变真人角色，但拦截新的实时通话和礼物，并停止下一段实时通话计费。
-3. 有效真人通话按服务端实际钻石扣款和通话分成比例记账，匹配首段、通话卡和未确认计费段不入账。礼物按实际钻石成交价和礼物分成比例记账。两项比例在 Admin「主播招募与结算 → 主播分成比例」独立配置，默认均为 50%。通话段和礼物在扣费时各自保存比例和钻石折算率，已记录的计费段（包括待确认段）、礼物和账单不追溯。免费钻石用于符合条件的真人通话或礼物均可产生分成；不重复发同一份可消费钻石给参与 USD 结算的主播，未纳入此流程的旧主播继续原有记账。单笔精确到百万分之一 USD，账单截到美分，余数滚入下期。
+3. 有效真人通话按服务端实际钻石扣款和通话分成比例记账。默认匹配首段和通话卡不入账；Admin「主播招募与结算」开启「通话卡 / 匹配卡计入主播收益」后，新版客户端的两种卡首段均按主播通话价格记入 1 分钟收益，旧版客户端仍不入账。未确认计费段不入账。礼物按实际钻石成交价和礼物分成比例记账。两项比例在 Admin「主播招募与结算 → 主播分成比例」独立配置，默认均为 50%。通话段和礼物在扣费时各自保存比例和钻石折算率，已记录的计费段（包括待确认段）、礼物和账单不追溯。免费钻石用于符合条件的真人通话或礼物均可产生分成；真人主播只通过符合条件的项目获得美元分成；聊天和其他未计入分成的消费不产生主播收入。新通话、聊天和礼物不再给真人主播发放钱包钻石，历史流水和余额不追溯。单笔精确到百万分之一 USD，账单截到美分，余数滚入下期。
 4. 月结任务随 API 运行：北京时间月初自动结算上月，启动时补算最近已结束账期；若停机跨过多个账期，未出账收入并入最近一次账单。扣手续费前累计至少 $10 才出账，预计每月 10 日前付，未过门槛的余额结转。你按账单在 PayPal 手动发 USD 全额，并按实际支付结果登记交易号；如 PayPal 已从主播收款扣费，不要在发款时再减一次。记录实际收款费后，App 可展示净到账；渠道未确认可用前不要勾选开通。
 5. 实时通话的未确认扣款退款不会产生收入。可定位到已确认原消费的全额退款，可以在后台追加分成冲正，下期抵扣；不覆盖原账单，也不把普通充值退款自动归到某笔通话或礼物。免费钻石可以产生真实应付，试运营前须核算赠送额度和预计成本。
 6. 退出结算：先升级 API（自动迁移结算表），再升级 Admin 和 App。主播可以在收入页申请结束合作，管理员也可在申请列表停止新接单；新付费通话和礼物立即停止，已打开的通话仍可按原规则结算。待通话结束、收入和退款核对完成后，在 Admin 确认最终结算。只对尚未出账的余额生成一张退出结算单，不设 $10 门槛；已出账的待付和失败账单继续按原单处理。截止日为退出申请次月 10 日（UTC+8）。普通账号和收入页仍可用。余额低于 1 美分或结算后发现需要补做退款冲正时转人工核对，不修改旧账单；手续费可能吃掉余额或收款异常时先联系主播，并保留应付款、标记「待处理」。
 
-### 独立主播号与切换
+### 1.0.3+21：同账号转为主播
 
-- 审核通过时创建并绑定独立真人主播号，通知发给原申请账号（在线即时送达，离线在重连时补发）。后台并列显示申请人 ID 和主播 ID。已存在的旧流程申请仍可完成初审、签约和开通；已经直接转为主播的账号不自动拆分。
-- 通过 App「我的」切到主播或普通用户。`POST /api/auth/switchIdentity` 只接受 `identity: "host"` / `"user"`，只允许切换本人绑定身份；服务端轮换凭证并撤销旧连接及推送绑定。存在未结束的实时通话时不切换。公开资料不返回绑定。
-- 普通用户号和主播号的个人资料、关系、消息、通话记录及账户资产独立；不迁移旧数据。分成和 USD 出账归主播号，普通端需切换后才能查款；退出后仍可用主播号查历史及待付款。
-- 用测试账号按「填写资料并签约提交 → 审核开通及系统通知 → 两个方向切换 → 分成出账 → 退出后查看」跑通后，再接首批真人主播。先升级 API（补 `host_account_id` 和 `host_user_id`），再升级 Admin 和 App；新版申请需要更新 App；旧版 App 仍可跟进已提交的旧申请。
+- 新注册（游客、Google）均为普通用户。个人主播审批开通或公会首次开通时，在原账号上启用真人主播身份，不另建账号；用户 ID、登录会话、资料、余额和业务记录不变。旧版初审申请仍可完成签约及开通，也使用原账号。未结束的实时通话结束后才可开通。
+- 新版 App 不提供身份切换，旧版调用 `POST /api/auth/switchIdentity` 返回 `410`。开通通知发给原用户 ID；App 收到系统消息、恢复前台或刷新资料时可读取新的角色与收益权限。
+- 历史已经拆分的账号不自动合并，原凭证仍可登录历史主播号查看收益，既有资料、钱包和账单各自保留。历史绑定字段继续用于查询和结算，但新开通不写入。
+- 依次部署 API、Admin、Flutter，无需为此功能新建数据库列。验收时使用同一账号走一遍注册、申请、审核开通和登录，确认应用仍使用原用户 ID。
 
 ### 在后台发布主播合作协议
 
@@ -290,6 +297,14 @@ deactivate
 
 Android 聊天 FCM 通知会自动附带可用的预览，无需额外配置。FCM 数据可包含发送者昵称和最多 120 字符的消息摘要；图片、视频、礼物的预览正文只显示类型，不包含媒体地址或礼物明细。旧版 App 或未携带预览的通知仍显示通用提示。先发布对应的隐私政策，再部署服务端和支持预览的 Android 包。
 
+### 主播通话价格
+
+「编辑资料 → 通话价格」仅主播身份可用。`POST /api/user/updateInfo` 的可选 `call_price` 字段仅接受 1000–100000 的整数（钻石/分钟），只更新当前主播账号的 `app_users.call_price`。未提交该字段的旧版资料更新不会修改价格。新通话以发起时报价为准，已有锁定报价的通话不重算；旧直播门票仍按通话单价的 3 倍报价，已保存的门票报价保持不变。
+
+### 个人资料兴趣标签
+
+Flutter 的「编辑资料 → 兴趣标签」使用 `POST /api/user/updateInfo`，每次提交 `add_tag` 或 `remove_tag` 之一，只修改当前账号。最多添加 20 个标签，每个不超过 32 个字符，不能含逗号，同一标签不区分大小写去重。标签仍以逗号分隔的字符串保存在 `app_users.tags`，个人资料和预览继续使用 `tags` 字段，无需数据库迁移。上线时先部署 API，再发布新版 App。
+
 ### 个人资料相册
 
 Flutter 的「编辑资料 → 相册」读写 `app_medias` 中的普通素材。`album_position` 由 API/后台在启动时自动补齐；尚未排序的历史素材按 ID 放在已排序内容之后。通话和直播素材不受相册排序影响。
@@ -297,3 +312,10 @@ Flutter 的「编辑资料 → 相册」读写 `app_medias` 中的普通素材�
 - 公开上传复用现有公共 R2 桶；新上传的 VIP 照片、视频存入 `PRIVATE_PLAYBACK_R2_BUCKET`，详情只向 VIP 签发限时读链接。本人可从编辑相册查看自己的内容；资料预览固定为非 VIP 访客视角。
 - 在 API 的部署环境中通过 secrets 设置 `PROFILE_ALBUM_R2_ACCESS_KEY` 和 `PROFILE_ALBUM_R2_SECRET_KEY`，使用仅授权给该私有桶的写入凭据。读签名仍使用现有只读的 `PRIVATE_PLAYBACK_R2_*` 配置。后台用于预览的 `PRIVATE_UPLOAD_R2_*` 应指向同一个桶。私有上传配置缺失时 VIP 上传失败，不会回退到公开桶。
 - API 接收 JPEG 照片（最多 10 MiB）和 MP4/MOV 视频（最多 50 MiB）；部署代理需要允许相应大小的 multipart 请求。新视频没有封面时显示视频占位卡。旧 VIP 素材若曾存在于公开桶，API 不再向非 VIP 返回链接或封面，但已公开的旧文件不会自动迁移或撤销访问。
+
+### 账号注销与媒体清理
+
+- App 和网页的注销接口共用事务：删除普通账号及绑定的主播资料、媒体行、关注/点赞/拉黑关系、日活明细和原有的聊天、通话、任务、举报及恢复凭据，更新仍在使用的社交计数。订单、账本、退款、主播收益结算和防重复奖励凭据等保留。
+- API 启动时创建 `user_uploads`。上传时登记 R2 对象归属，注销时把对应记录变为待删除任务；后台只在事务提交后删除对象。任务失败会退避重试，重启或多实例不会丢失任务。已经签发的 PUT 不能单独撤销，清理会等上传链接失效并留出传输缓冲。
+- 公开桶使用现有 `R2_*` 凭据，私有桶使用 `PROFILE_ALBUM_R2_*` 上传凭据；两套凭据都需要对相应桶有删除权限。上线后用测试账号确认两桶均可清除，并检查 `user_uploads` 中 `owner_account_id IS NULL` 的任务及 `attempts` 是否持续积压。更换桶前应处理旧桶的待删除任务。
+- 已有相册仅对仍有记录、且匹配服务端生成的 `profile-album/<用户ID>/<UUID>.<后缀>` 文件做归属补录。无法验证归属的老头像、先前已丢失记录的老相册、默认素材和第三方文件不自动删除。R2 对象删除不等同于清除 CDN 缓存、服务商副本或备份。隐私说明应在新 API 上线后同步发布。

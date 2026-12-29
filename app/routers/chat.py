@@ -8,27 +8,38 @@ import logging
 import re
 import uuid
 import random
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, BackgroundTasks
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, desc, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.host_identity import are_paired
+from app.host_settlement import HOST_EXIT_STATES, host_status, host_status_not_in
 from app.activity import track_user_activity
-from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
+from app.chat_access import (
+    CHAT_TYPES, UNAVAILABLE, can_send_chat_media, free_host_chat_enabled,
+    free_message_rejection, pair_is_blocked,
+)
+from app.chat_delivery import (
+    SYSTEM_USER_ID, deliver_pending_chat_messages, gift_message_content, gift_request_message_content, is_ai_anchor,
+    send_live_chat_text, store_chat_message,
+)
+from app.chat_history import ALL_PEERS, history_rules, update_history_rule, visible_chat_message
 from app.chat_redaction import redact_chat_text
 from app.logging_config import log_event
 from app.media_playback import public_asset_url
-from app.database import AsyncSessionLocal, get_db
-from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling
+from app.database import AsyncSessionLocal, get_db, get_db_readonly
+from app.models import Gift, User, UserBlock, ChatMessage, Call, SimulatedBilling, RealtimeBilling, HostSettlementConfig
 from app.models.transaction import ASSET_DIAMOND, ASSET_CHAT_CARD, TRANSACTION_CHAT
 from app.schemas import SendMessageRequest
-from app.security import current_user
+from app.security import current_user_readonly, current_user
 from app.security.jwt import LOGIN_REQUIRED_DETAIL, decode_login_token
+from app.task_online_time import OnlineTaskClock
 from app.tools import add_transaction, send_chat_message, send_new_user_reward_notification, userinfo_assets_payload
 from app.wallet import locked_wallet
-from app.welcome_rewards import grant_welcome_reward
+from app.welcome_rewards import take_welcome_reward_notice
 from app.ws_manager import WS_EVENT_USER_ASSETS_CHANGED, WS_SESSION_REPLACED, ws_manager
 from app.openai_client import ai_client
 
@@ -37,10 +48,10 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["chat"])
 
 
-async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
+async def _build_content(db: AsyncSession, data: SendMessageRequest, sender: User) -> str:
     """Build the stored content string for each message type."""
     if data.msg_type == "text":
-        if not data.content:
+        if not data.content or not data.content.strip():
             raise HTTPException(400, "content is required for text message")
         return redact_chat_text(data.content)
     if data.msg_type in ("image", "video"):
@@ -51,13 +62,30 @@ async def _build_content(db: AsyncSession, data: SendMessageRequest) -> str:
             "media_cover": data.media_cover,
         }
         return json.dumps({k: v for k, v in payload.items() if v is not None}, ensure_ascii=False)
-    if data.msg_type == "gift":
+    if data.msg_type in ("gift", "gift_request"):
         if not data.gift_id:
             raise HTTPException(400, "gift_id is required for gift message")
         gift = await db.get(Gift, data.gift_id)
         if not gift:
             raise HTTPException(404, "Gift not found")
-        return gift_message_content(gift, max(1, data.gift_count))
+        count = max(1, data.gift_count)
+        if data.msg_type == "gift":
+            return gift_message_content(gift, count)
+        if not sender.is_anchor:
+            raise HTTPException(403, "Only anchors can request gifts")
+        status = await host_status(db, sender)
+        income_price = gift.gift_price or 0
+        if status == "active":
+            config = (await db.execute(
+                select(HostSettlementConfig.gift_share_bps, HostSettlementConfig.net_revenue_bps)
+                .where(HostSettlementConfig.id == 1)
+            )).one_or_none()
+            if config:
+                share_bps, net_revenue_bps = config
+                income_price = max(1, int(round(
+                    income_price * share_bps * net_revenue_bps / 100_000_000
+                )))
+        return gift_request_message_content(gift, count, income_price)
     raise HTTPException(400, f"unsupported msg_type: {data.msg_type}")
 
 
@@ -82,7 +110,8 @@ async def get_chat_history(
     query = (
         select(ChatMessage, User.nickname, User.avatar)
         .outerjoin(User, User.user_id == peer_id)
-        .where(or_(ChatMessage.sender_id == user_id, ChatMessage.receiver_id == user_id), ~blocked)
+        .where(or_(ChatMessage.sender_id == user_id, ChatMessage.receiver_id == user_id), ~blocked,
+               visible_chat_message(peer_id, account_id=user.id))
         .order_by(ChatMessage.id.desc())
         .limit(limit + 1)
     )
@@ -102,6 +131,40 @@ async def get_chat_history(
     }}
 
 
+class ChatHistoryChange(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    peer_id: int = Field(strict=True, ge=ALL_PEERS, le=2**31 - 1)
+    action: Literal['clear', 'delete']
+
+
+@router.get('/chat/history/preferences')
+async def get_chat_history_preferences(
+    response: Response,
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope='function'),
+):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return {'code': 200, 'data': await history_rules(db, user, SYSTEM_USER_ID)}
+
+
+@router.post('/chat/history/preferences')
+async def change_chat_history_preferences(
+    data: ChatHistoryChange,
+    response: Response,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db, scope='function'),
+):
+    response.headers['Cache-Control'] = 'private, no-store'
+    if data.peer_id == user.user_id or (data.peer_id == ALL_PEERS and data.action != 'delete'):
+        raise HTTPException(422, 'Invalid chat scope')
+    if data.peer_id not in (ALL_PEERS, SYSTEM_USER_ID) and data.action == 'clear':
+        if await db.scalar(select(User.id).where(User.user_id == data.peer_id)) is None:
+            raise HTTPException(404, 'Conversation not found')
+    await update_history_rule(db, user, data.peer_id, keep=data.action == 'clear')
+    return {'code': 200, 'data': await history_rules(db, user, SYSTEM_USER_ID)}
+
+
 @router.get("/chat/incoming/{message_id}")
 async def get_incoming_message(
     message_id: str,
@@ -114,26 +177,55 @@ async def get_incoming_message(
     message = await db.scalar(select(ChatMessage).where(
         ChatMessage.msg_no == message_id,
         ChatMessage.receiver_id == user.user_id,
+        visible_chat_message(ChatMessage.sender_id, account_id=user.id),
     ))
     if message is None:
         raise HTTPException(404, "message not found")
     return {"code": 200, "data": message.to_dict() | {"user_id": message.sender_id}}
 
 
+@router.get("/chat/policy/{peer_id}")
+async def chat_policy(peer_id: int, response: Response,
+                      user: User = Depends(current_user_readonly),
+                      db: AsyncSession = Depends(get_db_readonly, scope="function")):
+    response.headers['Cache-Control'] = 'no-store'
+    peer = await db.scalar(select(User).where(User.user_id == peer_id))
+    free = bool(peer and peer_id not in (user.user_id, SYSTEM_USER_ID)
+                and await free_host_chat_enabled(db, user, peer))
+    media = free and not await pair_is_blocked(db, user.user_id, peer_id) and (
+        await can_send_chat_media(db, user.user_id, peer_id))
+    return {'code': 200, 'data': {'free_chat': free, 'media_allowed': media}}
+
+
+@router.post("/chat/send-free")
 @router.post("/chat/send")
 async def send_message(
     data: SendMessageRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
-    """Send a one-to-one chat message (text/image/video/gift)."""
+    """Send a one-to-one chat message (text/image/video/gift/gift_request)."""
+    require_free = request.url.path.endswith('/send-free')
+    if require_free and (data.call_id is not None or data.msg_type not in CHAT_TYPES):
+        return {'code': UNAVAILABLE}
     if data.receiver_id == user.user_id:
         raise HTTPException(400, "cannot send message to yourself")
+    if data.receiver_id == SYSTEM_USER_ID:
+        return {'code': UNAVAILABLE}
 
     if await are_paired(db, user.user_id, data.receiver_id):
         raise HTTPException(400, 'Cannot message your own identities')
-    content = await _build_content(db, data)
+    if await pair_is_blocked(db, user.user_id, data.receiver_id):
+        return {'code': UNAVAILABLE}
+    content = await _build_content(db, data, user)
+    if data.msg_type == "gift_request":
+        recipient = await db.scalar(select(User).where(User.user_id == data.receiver_id))
+        if recipient is None:
+            raise HTTPException(404, "Receiver not found")
+        if recipient.is_anchor:
+            raise HTTPException(400, "Gift requests can only be sent to users")
     call_active = False
     if data.call_id is not None:
         if isinstance(data.call_id, int):
@@ -169,8 +261,10 @@ async def send_message(
     receiver_id = data.receiver_id
     receiver = None
     anchor_income = 0
+    if require_free and user.is_review:
+        return {'code': UNAVAILABLE}
     if not call_active and not user.is_review:
-        # Lock both wallets in a stable order; only ordinary users pay to message.
+        # Stable row locking serializes legacy billing and the free-chat burst guard.
         wallets = {}
         for wallet_id in sorted((sender_id, receiver_id)):
             wallet = await locked_wallet(db, wallet_id)
@@ -179,7 +273,14 @@ async def send_message(
             wallets[wallet_id] = wallet
         user = wallets[sender_id]
         receiver = wallets[receiver_id]
-        if not user.is_anchor:
+        free_chat = data.msg_type in CHAT_TYPES and await free_host_chat_enabled(db, user, receiver)
+        if require_free and not free_chat:
+            return {'code': UNAVAILABLE}
+        if free_chat:
+            code = await free_message_rejection(db, user, receiver_id, data.msg_type)
+            if code is not None:
+                return {'code': code}
+        elif not user.is_anchor:
             if (user.chat_card_num or 0) > 0:
                 user.chat_card_num -= 1
                 await add_transaction(user, -1, asset_type=ASSET_CHAT_CARD, transaction_type=TRANSACTION_CHAT, db=db)
@@ -188,7 +289,7 @@ async def send_message(
                 await add_transaction(user, -CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_CHAT, db=db)
             else:
                 return {"code": 2001, "msg": "Insufficient balance"}
-            if receiver.is_anchor:
+            if is_ai_anchor(receiver):
                 receiver.balance = (receiver.balance or 0) + CHAT_MESSAGE_DIAMOND_COST
                 await add_transaction(receiver, CHAT_MESSAGE_DIAMOND_COST, asset_type=ASSET_DIAMOND,
                                       transaction_type=TRANSACTION_CHAT, db=db, notify=False)
@@ -376,22 +477,50 @@ async def _user_replied_today(db: AsyncSession, user_id: int) -> bool:
 
 
 async def _pick_random_anchor(db: AsyncSession, user_id: int, recent_anchor_ids: set) -> Optional[User]:
-    """随机选取一位主播（含真人主播），避开近期已发过的。"""
-    conds = [User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id]
+    """随机选取 AI 主播或当前在线的真人主播，避开近期已发过的。"""
+    query = select(User).where(
+        User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id,
+        host_status_not_in(User, HOST_EXIT_STATES),
+        or_(User.is_real.is_(False), User.user_id.in_(ws_manager.online_user_ids())),
+    ).order_by(func.random()).limit(1)
     if recent_anchor_ids:
-        conds.append(User.user_id.not_in(recent_anchor_ids))
-    result = await db.execute(select(User).where(*conds).order_by(func.random()).limit(1))
-    anchor = result.scalars().first()
-    if anchor or not recent_anchor_ids:
-        return anchor
-    # # 候选不足时放宽"近期已发"限制
-    # result = await db.execute(
-    #     select(User)
-    #     .where(User.is_anchor.is_(True), User.is_review.is_(False), User.user_id != user_id)
-    #     .order_by(func.random())
-    #     .limit(1)
-    # )
-    # return result.scalars().first()
+        query = query.where(User.user_id.not_in(recent_anchor_ids))
+    while True:
+        anchor = await db.scalar(query)
+        if anchor is None or not anchor.is_real:
+            return anchor
+        if ws_manager.is_session_online(anchor.user_id, anchor.login_session_id):
+            return anchor
+        # A stale or disconnected socket should not prevent picking another candidate.
+        query = query.where(User.user_id != anchor.user_id)
+
+
+async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) -> bool:
+    if anchor.is_real and not ws_manager.is_session_online(anchor.user_id, anchor.login_session_id):
+        return False
+    text = await ai_client.chat_endpoint(
+        content=random.choice(SOLICIT_OPENERS),
+        lang_code=anchor.language_code,
+        role_desc=_build_role_desc(anchor),
+        history_messages=[],
+    )
+    if not text:
+        return False
+
+    if anchor.is_real:
+        # Generation takes time: recheck both eligibility and the original login before sending.
+        eligible_session = await db.scalar(select(User.login_session_id).where(
+            User.id == anchor.id, User.user_id == anchor.user_id,
+            User.is_anchor.is_(True), User.is_real.is_(True), User.is_review.is_(False),
+            host_status_not_in(User, HOST_EXIT_STATES),
+        ))
+        if eligible_session != anchor.login_session_id or not ws_manager.is_session_online(anchor.user_id, eligible_session):
+            return False
+        return await send_live_chat_text(anchor.user_id, user_id, text, sender_nickname=anchor.nickname)
+
+    await send_chat_message(db=db, sender_id=anchor.user_id, receiver_id=user_id, msg_type='text', content=text)
+    await db.commit()
+    return True
 
 
 async def solicit_chat_task(user_id: int):
@@ -419,20 +548,9 @@ async def solicit_chat_task(user_id: int):
                     if not replied and sent_today < SOLICIT_MAX_PER_DAY:
                         anchor = await _pick_random_anchor(db, user_id, recent_anchor_ids)
                         if anchor:
-                            # 注意: commit 会使 ORM 对象过期(expire_on_commit), 之后不可再访问其属性,
-                            # 所以先取好所有需要的字段
+                            # 发送可能提交事务并使 ORM 对象过期，先取出主播 ID。
                             anchor_user_id = anchor.user_id
-                            anchor_lang = anchor.language_code
-                            text = await ai_client.chat_endpoint(
-                                content=random.choice(SOLICIT_OPENERS),
-                                # 主播资料是什么语言就一直用什么语言发消息
-                                lang_code=anchor_lang,
-                                role_desc=_build_role_desc(anchor),
-                                history_messages=[],
-                            )
-                            if text:
-                                await send_chat_message(db=db, sender_id=anchor_user_id, receiver_id=user_id, msg_type='text', content=text)
-                                await db.commit()
+                            if await _send_solicit_message(db, anchor, user_id):
                                 _incr_solicit_sent_today(user_id)
                                 recent_anchor_ids.add(anchor_user_id)
                                 if len(recent_anchor_ids) > SOLICIT_RECENT_ANCHOR_LIMIT:
@@ -501,7 +619,7 @@ async def solicit_chat_task(user_id: int):
 
 
 async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None = None,
-                            session_id: str = "") -> dict | None:
+                            session_id: str = "", online_clock: OnlineTaskClock | None = None) -> dict | None:
     """Handle client actions, including replacement of the visible presence set."""
     from app.presence_subscriptions import MAX_PRESENCE_IDS, presence_subscriptions
 
@@ -512,6 +630,12 @@ async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None 
     if not isinstance(frame, dict):
         return {"event": "error", "data": {"msg": "invalid action frame"}}
     action = frame.get("action")
+    if action == "task_online" and online_clock is not None:
+        data = frame.get("data")
+        phase = data.get("phase") if isinstance(data, dict) else None
+        if phase in ("start", "pulse", "stop"):
+            await online_clock.observe(user_id, session_id, phase)
+        return None
     if action == "subscribe_presence" and websocket is not None:
         data = frame.get("data")
         if not isinstance(data, dict):
@@ -595,25 +719,23 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         #             "data": {},
         #         }, ensure_ascii=False))
         
-        reward = None
+        
+        reward_notice = None
         async with AsyncSessionLocal() as db:
             result = await db.execute(select(User).where(User.user_id == user_id))
             user = result.scalar_one_or_none()
             activity_user = (user.user_id, user.is_anchor, user.is_real) if user is not None else None
             replay_offline = user is not None and not is_ai_anchor(user)
-            if user and not user.is_review and not user.is_reward_received:
-                reward = await grant_welcome_reward(db, user_id)
-                if reward is not None:
+            if user is not None:
+                reward_notice = await take_welcome_reward_notice(db, user, session_id)
+                if reward_notice is not None:
                     await db.commit()
-
-        if reward is not None:
-            welcome_message_id, assets = reward
-            await deliver_pending_chat_messages(user_id, message_id=welcome_message_id)
-            await ws_manager.send_to_user(user_id, WS_EVENT_USER_ASSETS_CHANGED, assets)
-            await send_new_user_reward_notification(user_id, assets)
 
         if replay_offline:
             await deliver_pending_chat_messages(user_id)
+
+        if reward_notice is not None:
+            await send_new_user_reward_notification(user_id, reward_notice)
 
         # Record only after the connection setup session has been released.
         if activity_user is not None:
@@ -622,6 +744,7 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
         # Uvicorn handles protocol Ping/Pong and detects dead connections.
         # Text frames are only application actions: an idle client must still
         # stay registered to receive pushes (e.g. an incoming video call).
+        online_clock = OnlineTaskClock()
         while True:
             raw = await websocket.receive_text()
             async with AsyncSessionLocal() as db:
@@ -629,7 +752,7 @@ async def ws_connect(websocket: WebSocket, token: str = Query(...)):
             if current_session != session_id:
                 await ws_manager.revoke_session(user_id, session_id)
                 return
-            ack = await _handle_ws_action(user_id, raw, websocket, session_id)
+            ack = await _handle_ws_action(user_id, raw, websocket, session_id, online_clock)
             if activity_user is not None:
                 await track_user_activity(*activity_user)
             if ack is not None:

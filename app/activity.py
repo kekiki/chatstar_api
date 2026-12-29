@@ -3,12 +3,13 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.database import AsyncSessionLocal
-from app.models import DailyUserActivity
+from app.models import DailyUserActivity, User
 
 logger = logging.getLogger(__name__)
 REPORT_TZ = ZoneInfo("Asia/Shanghai")
@@ -46,7 +47,15 @@ async def record_user_activity(stat_date: date, user_id: int) -> None:
         return
     try:
         async with AsyncSessionLocal.begin() as db:
-            insert = sqlite_insert if db.bind.dialect.name == "sqlite" else postgres_insert
+            is_sqlite = db.get_bind().dialect.name == "sqlite"
+            if is_sqlite:
+                await db.execute(text("BEGIN IMMEDIATE"))
+            # A delayed request must not recreate activity after account deletion.
+            owner_id = await db.scalar(select(User.id).where(User.user_id == user_id)
+                                       .with_for_update(read=True, key_share=True))
+            if owner_id is None:
+                return
+            insert = sqlite_insert if is_sqlite else postgres_insert
             await db.execute(
                 insert(DailyUserActivity).values(stat_date=stat_date, user_id=user_id)
                 .on_conflict_do_nothing(index_elements=["stat_date", "user_id"])
