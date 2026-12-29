@@ -163,7 +163,7 @@ def test_ownership_eligibility_reservations_and_disabled_rollout(schedule, monke
 def test_booking_management_persists_switch_and_only_lists_own_confirmed_bookings(schedule, monkeypatch):
     s = schedule
     path = '/api/host/bookings'
-    empty = {'accepting_bookings': False, 'booking_orders_available': False, 'bookings': []}
+    empty = {'accepting_bookings': False, 'booking_orders_available': True, 'bookings': []}
     assert data(s.client.get(path)) == empty
     data(s.client.post(s.own, json=slot(125, 3)))
     first, second = data(s.client.post(s.own, json=slot(145, 5)))['slots']
@@ -182,7 +182,7 @@ def test_booking_management_persists_switch_and_only_lists_own_confirmed_booking
     response = s.client.put(f'{path}/availability', json={'accepting_bookings': True})
     assert response.headers['cache-control'] == 'no-store'
     assert data(response) == {**empty, 'accepting_bookings': True, 'bookings': confirmed}
-    assert 'booking' not in banner(s)['cards']  # No stale manual slot or unimplemented checkout advertised.
+    assert 'booking' not in banner(s)['cards']  # Old clients cannot use checkout or see stale manual slots.
     assert data(s.client.get(path))['accepting_bookings'] is True
     assert data(s.client.get(path, headers=s.auth(2)))['accepting_bookings'] is False
 

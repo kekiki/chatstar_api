@@ -49,13 +49,13 @@ def test_account(user):
 
 
 def checkout_enabled(user):
-    return ((test_account(user) and os.getenv('BOOKING_CHECKOUT_SANDBOX_ENABLED') == '1') or
-            (not user.is_review and user.package_name == LIVE_PACKAGE and
-             os.getenv('BOOKING_CHECKOUT_ENABLED') == '1'))
+    if user.package_name == LIVE_PACKAGE:
+        return not user.is_review
+    return test_account(user) and os.getenv('BOOKING_CHECKOUT_SANDBOX_ENABLED') == '1'
 
 
 def can_manage(user):
-    # The switch stops new holds, never cancels access to existing orders.
+    # Access to existing orders is independent of whether new holds are allowed.
     return test_account(user) or (user.package_name == LIVE_PACKAGE and not user.is_review)
 
 

@@ -61,5 +61,5 @@
 ## 开放条件与真机验收
 
 - API 启动时迁移 `host_appointments`，历史预约默认保留为测试单，不会转正式或产生主播收益。正式包为 `com.chatstar.kekiki`；仅支持 `X-Booking-UI: settlement` 的新客户端可下正式单，审核用户不开放。主播须为本应用内已签约的真人主播并开启「预约管理」开关，且后台结算汇率有效。
-- 先升级 API 和管理后台，默认不设置 `BOOKING_CHECKOUT_ENABLED`。关闭后只阻止新订单，已预付订单仍可查看、取消或结算。测试开关 `BOOKING_CHECKOUT_SANDBOX_ENABLED=1` 仅用于 `ENV_MODE=develop`、`com.example.abtest` 的隔离开发环境；测试订单不接 RTC、不产出收益。
-- 在受控环境用两台真机验收：确认 `ListRooms` 探测可用；用奖励钻创建预约；两边签到、接听、提前挂断并核对结算；验证未接通全退，验证提前取消及双方不到场退款；最后核对用户钱包、主播收益账本和后台对账一致。再发布支持正式结算的新 Google Play 客户端，经确认后才开启正式扣钻。
+- 正式包默认可提交预约，无需配置 API 环境变量。主播关闭接单只阻止新订单，已预付订单仍可查看、取消或结算。测试开关 `BOOKING_CHECKOUT_SANDBOX_ENABLED=1` 仅用于 `ENV_MODE=develop`、`com.example.abtest` 的隔离开发环境；测试订单不接 RTC、不产出收益。
+- 在受控环境用两台真机验收：确认 `ListRooms` 探测可用；用奖励钻创建预约；两边签到、接听、提前挂断并核对结算；验证未接通全退，验证提前取消及双方不到场退款；最后核对用户钱包、主播收益账本和后台对账一致。验收后发布支持正式结算的新 Google Play 客户端。

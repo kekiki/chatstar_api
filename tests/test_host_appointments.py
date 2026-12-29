@@ -45,7 +45,7 @@ def bookings(monkeypatch, tmp_path):
                 (3, test_package, False, False, 30_000), (4, main_package, False, False, 30_000),
                 (5, test_package, True, False, 0), (6, test_package, False, True, 30_000),
                 (7, test_package, False, False, 100), (8, main_package, True, False, 99),
-                (9, main_package, False, False, 30_000),
+                (9, main_package, False, False, 30_000), (10, main_package, False, True, 30_000),
             ):
                 db.add(User(id=index, user_id=100 + index, package_name=package, login_session_id='bookings-sid',
                             is_anchor=host, is_real=True, is_review=review, balance=balance, call_price=2400,
@@ -160,12 +160,17 @@ def test_enforces_price_time_balance_and_concurrent_host_overlap(bookings):
     assert b.client.post('/api/bookings', headers=b.auth(5), json=request(b)).status_code == 403
 
 
-def test_closed_to_real_wallets_even_if_flag_is_set_and_punishment_never_inferred(bookings, monkeypatch):
+def test_sandbox_is_isolated_from_live_wallets_and_no_show_is_not_inferred(bookings, monkeypatch):
     b = bookings
     offer(b)
     catalogue = data(b.client.get('/api/bookings/hosts', headers=b.auth(4)))
     assert not catalogue['sandbox'] and catalogue['balance'] is None and catalogue['hosts'] == []
     assert b.client.post('/api/bookings', headers=b.auth(4), json=request(b)).status_code == 404
+    live_headers = {**b.auth(4), 'X-Booking-UI': 'settlement'}
+    assert data(b.client.get('/api/bookings/hosts', headers=live_headers))['hosts'] == []
+    response = b.client.post('/api/bookings', headers=live_headers, json=request(b))
+    assert response.status_code == 409 and response.json()['detail'] == 'booking_host_unavailable'
+    assert balance(b, 4) == 30_000
     assert b.client.post('/api/bookings', headers=b.auth(6), json=request(b)).status_code == 403
     monkeypatch.setattr(b.logic, 'ENV_MODE', 'production')
     assert b.client.post('/api/bookings', json=request(b)).status_code == 404
@@ -194,7 +199,7 @@ def test_closed_to_real_wallets_even_if_flag_is_set_and_punishment_never_inferre
 @pytest.fixture
 def live(bookings, monkeypatch):
     b = bookings
-    monkeypatch.setenv('BOOKING_CHECKOUT_ENABLED', '1')
+    monkeypatch.setattr(b.logic, 'ENV_MODE', 'production')
     b.clock = [b.at]
     b.online = {104: 'g', 108: 'h', 109: 'g2'}
     b.provider = [True]
@@ -229,12 +234,24 @@ def _earnings(b):
         return db.execute('SELECT source_key, diamonds, usd_micros FROM host_earnings ORDER BY id').fetchall()
 
 
-def test_live_booking_accepts_unclassified_balance_and_renders_only_for_capable_app(live):
+def test_live_booking_defaults_on_and_renders_only_for_eligible_clients(live):
     b = live
     assert b.client.post('/api/bookings', headers=b.auth(4), json=request(b, host=108)).status_code == 404
     assert data(b.client.get('/api/bookings/hosts', headers=b.auth(4)))['hosts'] == []
     assert not data(b.client.get('/api/discovery/operations', headers={**b.auth(4), 'X-Booking-UI': 'checkout'}))['banners']
-    assert data(b.client.get('/api/discovery/operations', headers=b.headers(4)))['booking_checkout']
+    discovery = '/api/discovery/operations'
+    operations = data(b.client.get(discovery, headers=b.headers(4)))
+    assert operations['booking_checkout'] and operations['banners'][0]['link_url'] == '/discovery/booking'
+    assert data(b.client.get(discovery, headers=b.headers(10)))['banners'] == []
+    assert b.client.post('/api/bookings', headers=b.headers(10), json=request(b, host=108)).status_code == 403
+    assert balance(b, 10) == 30_000
+
+    offer(b, index=8, enabled=False)
+    operations = data(b.client.get(discovery, headers=b.headers(4)))
+    assert not operations['booking_checkout'] and operations['banners'] == []
+    assert b.client.post('/api/bookings', headers=b.headers(4), json=request(b, host=108)).status_code == 409
+    assert balance(b, 4) == 30_000
+    offer(b, index=8)
     catalogue = data(b.client.get('/api/bookings/hosts', headers=b.headers(4)))
     assert not catalogue['sandbox'] and catalogue['can_book'] and catalogue['balance'] == 30_000
     row = _book(b)
@@ -256,10 +273,9 @@ def test_live_booking_accepts_unclassified_balance_and_renders_only_for_capable_
     ('host_gap', 'no_evidence', 0), ('host_reconnected', 'no_evidence', 0),
     ('host_provider_down', 'no_evidence', 0),
 ])
-def test_live_automatic_settlement_is_conservative_and_idempotent(live, monkeypatch, event, expected, net):
+def test_live_automatic_settlement_is_conservative_and_idempotent(live, event, expected, net):
     b = live
     row = _book(b)
-    monkeypatch.delenv('BOOKING_CHECKOUT_ENABLED')  # Existing holds still resolve.
     cancel = f"/api/bookings/{row['id']}/cancel"
     assert datetime.fromisoformat(row['free_cancel_until']) == b.start - timedelta(minutes=5)
     if event.startswith('free_'):
