@@ -49,7 +49,7 @@ class User(Base):
     follow_count = Column(Integer, default=0)
     fans_count = Column(Integer, default=0)
     like_count = Column(Integer, default=0)
-    call_price = Column(Integer, default=3600)
+    call_price = Column(Integer, default=2400)
     is_real = Column(Boolean, nullable=False, default=False, server_default=false())
     host_task_timezone = Column(String(64))
     host_task_timezone_set_at_ms = Column(BigInteger)

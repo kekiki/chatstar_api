@@ -113,7 +113,7 @@ def test_only_the_signed_in_anchor_can_set_their_price(profile_api):
 
     updated = client.post(_UPDATE, headers=anchor, json={'user_id': 10, 'call_price': 1800})
     assert updated.json()['data']['call_price'] == 1800
-    assert client.get('/api/user/info', headers=caller).json()['data']['call_price'] == 3600
+    assert client.get('/api/user/info', headers=caller).json()['data']['call_price'] == 2400
     detail = client.get('/api/user/getUserDetail?user_id=20', headers=caller)
     assert detail.json()['data']['call_price'] == 1800
 
