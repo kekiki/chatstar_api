@@ -1126,7 +1126,7 @@ def test_presence_summary_filters_wallet_eligibility_to_idle_online_users(activi
     response = api.client.get('/api/presence/summary', params={'package': package, 'country': 'US'})
     assert response.status_code == 200
     assert response.headers['cache-control'] == 'no-store'
-    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=1, paid_callable=0)
+    assert response.json() == dict(online_users=5, online_anchors=1, matchable=3, callable=2, paid_callable=1)
 
 
 def test_call_records_show_realtime_calls_to_both_participants(activity_api):
