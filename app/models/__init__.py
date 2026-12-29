@@ -1,5 +1,6 @@
 """Models package"""
 from .user import User
+from .host_booking_slot import HostBookingSlot
 from .acquisition import AndroidAcquisition
 from .order import Order
 from .product import Product
@@ -30,4 +31,4 @@ from .host_settlement import HostAgreement, HostAgreementAcceptance, HostApplica
 
 from .host_guild import GuildSettlementStatement, HostEarningAllocation, HostGuild, HostGuildMembership, HostPersonalReactivation
 
-__all__ = ["AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]
+__all__ = ["HostBookingSlot", "AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]

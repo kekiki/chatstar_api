@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
 from app.host_agreement import PUBLIC_URL, VERSION_PATTERN, acceptance_data, current_agreement, matching_acceptance
+from app.host_booking_schedule import enabled as schedule_enabled
 from app.host_guild import active_membership
 from app.host_identity import hosting_binding
 from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, utcnow
@@ -94,6 +95,8 @@ async def overview(response: Response, user: User = Depends(current_user_readonl
                         app.account_id == user.id and app.user_id == user.user_id else None)
     return ok({'recruiting': bool(config and config.recruiting and agreement), 'already_host': bool(user.is_anchor),
                'status': app.status if app else None,
+               'booking_schedule_enabled': bool(schedule_enabled() and user.is_anchor and user.is_real
+                                                and user.is_review is False and (not app or app.status == 'active')),
                'rejection_reason': rejection_reason,
                'has_host_income': bool(app and (not linked or on_host) and app.status in HOST_INCOME_STATES),
                'agreement': agreement_data(agreement) if agreement else None,
