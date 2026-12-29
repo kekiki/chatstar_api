@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta
 import sqlite3
+from time import time
 from types import SimpleNamespace
 
 from fastapi import Depends, FastAPI, Header
@@ -262,6 +263,36 @@ def test_simulated_matching_only_uses_ai_anchor_videos(playback_api, action):
                  VALUES (44, 1, 1, 'https://example.test/ai-call.mp4')""")
     result = api.post(action, call_type=2).json()
     assert result['code'] == 200 and result['data']['peer_id'] == 44
+
+
+@pytest.mark.parametrize('action', ['prepare', 'create'])
+def test_ai_matching_applies_vip_filters_together_and_never_charges_for_no_result(playback_api, action):
+    api = playback_api
+    filters = {'age_min': 25, 'age_max': 35, 'region': 'latino', 'style': 'chat'}
+    api.query("UPDATE app_users SET age=30, country='MX', tags='chatting lessons' WHERE user_id=43")
+    api.query("""INSERT INTO app_users (user_id, is_anchor, is_real, call_price, age, country, tags)
+                 VALUES (44, 1, 0, 600, 30, 'Brazil', 'Music， Chatting '),
+                        (45, 1, 0, 600, 24, 'Mexico', 'chat'),
+                        (46, 1, 0, 600, 30, 'US', 'chat')""")
+    api.query("""INSERT INTO app_medias (user_id, is_video, video_type, url)
+                 VALUES (44, 1, 1, 'https://example.test/44.mp4'),
+                        (45, 1, 1, 'https://example.test/45.mp4'),
+                        (46, 1, 1, 'https://example.test/46.mp4')""")
+    assert api.post(action, call_type=2, match_filters=filters).status_code == 403
+    api.query('UPDATE app_users SET vip_expire_time=? WHERE user_id=42', int(time()) - 1)
+    assert api.post(action, call_type=2, match_filters=filters).status_code == 403
+    api.query('UPDATE app_users SET vip_expire_time=? WHERE user_id=42', int(time()) + 3600)
+    assert api.post(action, call_type=2, match_filters=filters | {'region': 'bogus'}).status_code == 422
+    assert api.post(action, call_type=2, match_filters=filters | {'age_min': 36}).status_code == 422
+    assert api.post(action, call_type=2, match_filters=filters | {'style': 'show'}).json()['code'] == 2002
+    assert api.wallet() == (1500, 1, 1)
+    assert api.ledger() == [] and api.records() == []
+
+    result = api.post(action, call_type=2, match_filters=filters).json()
+    assert result['code'] == 200 and result['data']['peer_id'] == 44
+    if action == 'prepare':
+        assert result['data']['billing_pending'] is True
+        assert api.ledger() == []
 
 
 def test_ai_fallback_rotates_after_manual_hangup_without_charging_failed_search(playback_api):

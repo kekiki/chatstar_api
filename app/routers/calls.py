@@ -14,6 +14,7 @@ from app.call_fees import (
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
+from app.match_filters import NO_FILTERED_MATCH, apply_match_filters, authorized_match_filters
 from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import managed_object_key, protected_video_key
 from app.private_playback import sign_private_playback_url
@@ -219,6 +220,7 @@ async def prepare_call(
         raise HTTPException(status_code=400, detail="Simulated calls require a regular user and an anchor video")
 
     is_match = data.call_type == CALL_TYPE_MATCH
+    filters = authorized_match_filters(user, data.match_filters) if is_match else None
     if data.call_type == CALL_TYPE_AIB:
         # AIB is the legacy playback flow. A real/managed host must never be
         # admitted here: the client version in the field cannot turn a
@@ -244,8 +246,10 @@ async def prepare_call(
         query = query.where(Media.user_id == data.peer_id)
     if is_match:
         query = query.where(User.user_id.not_in(recent_skipped_match_peers(user.user_id, _call_now())))
-    candidates = (await db.execute(query)).all()
+    candidates = (await db.execute(apply_match_filters(query, filters))).all()
     if not candidates:
+        if filters is not None:
+            return {"code": NO_FILTERED_MATCH, "message": "No match for the selected filters"}
         raise HTTPException(status_code=400, detail="No call video available")
     media, quoted_price = random.choice(candidates)
     price = whole_price(quoted_price)
@@ -288,11 +292,15 @@ async def createCall(
     call_price = 0
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
-        media_result = await db.execute(select(Media).join(User, User.user_id == Media.user_id).where(
+        filters = authorized_match_filters(user, data.match_filters)
+        query = select(Media).join(User, User.user_id == Media.user_id).where(
             Media.video_type == 1, Media.is_video.is_(True), _video_available(),
-            User.is_anchor.is_(True), User.is_real.is_(False), User.call_price >= 0, not_managed_host(User)))
+            User.is_anchor.is_(True), User.is_real.is_(False), User.call_price >= 0, not_managed_host(User))
+        media_result = await db.execute(apply_match_filters(query, filters))
         medias = media_result.scalars().all()
-        if len(medias) <= 0:
+        if not medias:
+            if filters is not None:
+                return {"code": NO_FILTERED_MATCH, "message": "No match for the selected filters"}
             raise HTTPException(status_code=400, detail="Create match call failed")
     
         media = random.choice(medias)

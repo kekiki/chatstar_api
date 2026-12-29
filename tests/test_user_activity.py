@@ -1362,6 +1362,54 @@ def test_real_host_direct_invite_follows_current_websocket_without_charging_unti
     assert api.query('SELECT opened, billing_period FROM realtime_call_billing') == [(0, 0)]
 
 
+def test_vip_filtered_match_keeps_real_host_priority_and_uses_same_filters_for_ai_fallback(activity_api, monkeypatch):
+    from time import time
+
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    online = {44, 45, 46}
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: set(online))
+    monkeypatch.setattr(realtime_calls.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid in online and sid == 'fixture')
+    api.query("UPDATE app_users SET is_real=0, age=30, country='India', tags='才艺' WHERE user_id=43")
+    api.query("UPDATE app_users SET match_card_num=1 WHERE user_id=42")
+    api.query("""INSERT INTO app_users (user_id, is_anchor, is_real, call_price, age, country, tags, login_session_id)
+                 VALUES (44, 1, 1, 600, 30, 'IN', 'Show', 'fixture'),
+                        (45, 1, 1, 600, 31, 'ID', 'show', 'fixture'),
+                        (46, 1, 1, 600, 32, 'India', 'casual', 'fixture')""")
+    api.query("INSERT INTO app_medias (user_id, is_video, video_type, url) VALUES (43, 1, 1, 'https://example.test/ai.mp4')")
+
+    filters = {'age_min': 28, 'age_max': 33, 'region': 'indian', 'style': 'show'}
+    path = '/api/call/realtime'
+    headers = api.headers | {'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+
+    def match(**overrides):
+        body = {'mode': 'match', 'billing_version': 3, 'match_filters': filters} | overrides
+        return api.client.post(path, headers=headers, json=body)
+
+    assert match().status_code == 403
+    api.query('UPDATE app_users SET vip_expire_time=? WHERE user_id=42', (int(time()) + 3600,))
+    assert match(match_filters=filters | {'age_max': 29}).json()['data'] == {'state': 'no_match'}
+    call = match().json()['data']
+    assert call['state'] == 'ringing' and call['peer_id'] == 44
+    result = api.client.post(f"{path}/{call['call_id']}", headers=headers,
+                             json={'action': 'end', 'billing_version': 3, 'end_reason': 'manual'})
+    assert result.json()['data']['state'] == 'canceled'
+    # The skipped real host is not retried, and the other online hosts do not
+    # satisfy the criteria. The fallback still sees the exact same filters.
+    assert match().json()['data'] == {'state': 'no_match'}
+    fallback = api.client.post('/api/call/prepare', headers=headers,
+                               json={'call_type': 2, 'match_filters': filters})
+    assert fallback.json()['data']['peer_id'] == 43
+    assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(1,)]
+
+
 def test_rematch_rotates_real_hosts_even_before_end_audit_commits(activity_api, monkeypatch):
     from sqlalchemy import select
     from app.call_fees import CALL_TYPE_MATCH

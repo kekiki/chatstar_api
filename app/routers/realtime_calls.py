@@ -18,6 +18,7 @@ from app.host_settlement import is_paused, not_paused
 from app.database import get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
+from app.match_filters import MatchFilters, apply_match_filters, authorized_match_filters
 from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import public_asset_url
 from app.models import Call, User
@@ -61,6 +62,7 @@ class Invite(BaseModel):
     peer_id: int | None = Field(default=None, gt=0, le=2_147_483_647)
     billing_version: int | None = None
     mode: Literal['direct', 'match'] = 'direct'
+    match_filters: MatchFilters | None = None
     media_receipts: bool = False
     card_income_supported: bool = False
     expected_call_price: int | None = Field(default=None, ge=0)
@@ -118,6 +120,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     random_target = data.mode == 'match'
     if data.peer_id == user.user_id or random_target != (data.peer_id is None):
         return invite_unavailable('invalid_target')
+    filters = authorized_match_filters(user, data.match_filters) if random_target else None
     caller_is_anchor = bool(user.is_anchor)
     if caller_is_anchor and not user.is_real:
         return ok({'state': 'no_match'}) if random_target else invite_unavailable('host_unavailable')
@@ -180,7 +183,7 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
 
     if caller_price is None and initial_debit(user, 0, True) is None:
         return ok({'state': 'payer_balance_insufficient'})
-    query = query.where(User.do_not_disturb_until <= int(time()))
+    query = apply_match_filters(query, filters).where(User.do_not_disturb_until <= int(time()))
     if caller_price is None:
         query = query.where(User.call_price >= 0,
                             User.user_id.not_in(recent_skipped_match_peers(caller_id, utc_now())))
