@@ -136,3 +136,30 @@ def test_generic_banner_response_is_empty_for_review_and_requires_http_urls(oper
     ]})
     api.state.viewer.is_review = True
     assert api.get()['banners'] == []
+
+
+def test_native_banners_respect_destination_availability_and_keep_web_links(operations_api):
+    api = operations_api
+    routes = ['/discovery/booking', '/discovery/cooperation', '/storePage', '/vipPage',
+              'https://example.test/path?q=' + 'a' * 600, '/callGoing', '//example.test', 'https://[bad']
+    api.configure({'banners': [
+        {'id': str(index), 'background_url': 'https://cdn.example/banner.webp', 'title': 'Banner',
+         'link_url': route, 'enabled': True, 'host_visible': True, 'start_version': '1.0.3'}
+        for index, route in enumerate(routes)
+    ]})
+    assert api.get(app_version='1.0.2')['banners'] == []
+    data = api.get(app_version='1.0.3')
+    assert [b['link_url'] for b in data['banners']] == routes[1:5]
+    assert data['slots'] == []
+    assert data['cards'] == []
+    assert data['contacts'] == [{'kind': 'email', 'value': 'nilingqi623@gmail.com'}]
+    api.state.slots = (api.slot(),)
+    data = api.get(app_version='1.0.3')
+    assert [b['link_url'] for b in data['banners']] == routes[:5]
+    assert [slot['id'] for slot in data['slots']] == ['slot-1']
+    api.state.viewer.is_anchor = True
+    data = api.get(app_version='1.0.3')
+    assert [b['link_url'] for b in data['banners']] == [routes[1], routes[4]]
+    assert data['slots'] == []
+    api.state.viewer.is_review = True
+    assert api.get(app_version='1.0.3') == {'banners': [], 'cards': [], 'contacts': [], 'slots': []}

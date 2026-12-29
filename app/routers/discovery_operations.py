@@ -23,6 +23,11 @@ DEFAULT_EMAIL = 'nilingqi623@gmail.com'
 MAX_BANNERS = 20
 MAX_URL_LENGTH = 8192
 MAX_TITLE_LENGTH = 120
+# Keep in sync with admin and ChatstarBannerRoute.
+BOOKING_ROUTE = '/discovery/booking'
+COOPERATION_ROUTE = '/discovery/cooperation'
+CONSUMER_ROUTES = {BOOKING_ROUTE, '/storePage', '/vipPage'}
+BANNER_ROUTES = CONSUMER_ROUTES | {COOPERATION_ROUTE}
 DB = Annotated[AsyncSession, Depends(get_db_readonly, scope='function')]
 Viewer = Annotated[User, Depends(current_user_readonly)]
 CONTACT_PATTERNS = {
@@ -46,12 +51,13 @@ def _http_url(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     value = value.strip()
-    if len(value) > MAX_URL_LENGTH or any(ord(char) < 32 for char in value):
+    if len(value) > MAX_URL_LENGTH or any(char.isspace() or ord(char) < 32 for char in value):
         return None
-    parsed = urlsplit(value)
-    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+    try:
+        parsed = urlsplit(value)
+        return value if parsed.scheme in {'http', 'https'} and parsed.hostname else None
+    except ValueError:
         return None
-    return value
 
 
 def _version(value: object) -> tuple[int, ...] | None:
@@ -138,7 +144,12 @@ def public_banners(settings: dict, viewer: Viewer, app_version: str | None = Non
             continue
         title = banner.get('title')
         background_url = _http_url(banner.get('background_url'))
-        link_url = _http_url(banner.get('link_url'))
+        link_url = banner.get('link_url')
+        link_url = link_url.strip() if isinstance(link_url, str) else ''
+        if link_url in CONSUMER_ROUTES and viewer.is_anchor:
+            continue
+        if link_url not in BANNER_ROUTES:
+            link_url = _http_url(link_url)
         if (not isinstance(title, str) or not title.strip() or len(title.strip()) > MAX_TITLE_LENGTH
                 or background_url is None or link_url is None
                 or not _version_at_least(app_version or getattr(viewer, 'last_app_version', None),
@@ -157,6 +168,22 @@ def public_banners(settings: dict, viewer: Viewer, app_version: str | None = Non
     return result
 
 
+def public_slots(inventory: tuple[BookableSlot, ...]) -> list[dict]:
+    slots = []
+    cutoff = datetime.now(timezone.utc) + LEAD
+    for slot in sorted((item for item in inventory if item.starts_at.tzinfo is not None),
+                       key=lambda item: item.starts_at):
+        if (slot.starts_at < cutoff or slot.minutes not in (3, 5, 10) or slot.price_diamonds <= 0
+                or not slot.id or not slot.host_name.strip()):
+            continue
+        slots.append({'id': slot.id, 'host_name': slot.host_name,
+                      'starts_at': slot.starts_at.isoformat(), 'minutes': slot.minutes,
+                      'price_diamonds': slot.price_diamonds})
+        if len(slots) == 20:
+            break
+    return slots
+
+
 @router.get('/operations')
 async def discovery_operations(response: Response, db: DB, viewer: Viewer,
                                inventory: Annotated[tuple[BookableSlot, ...], Depends(bookable_slots)],
@@ -167,31 +194,23 @@ async def discovery_operations(response: Response, db: DB, viewer: Viewer,
     ).order_by(AppConfig.id.desc()).limit(1))
     settings = operations_settings(raw, viewer.package_name)
 
-    # A saved `banners` list is the new generic placement configuration. It
-    # intentionally disables the old hard-coded booking/recruitment cards.
+    # Generic banners replace legacy cards, but can reuse their destinations.
     if 'banners' in settings:
-        return {'code': 200, 'data': {'banners': public_banners(settings, viewer, app_version),
-                                      'cards': [], 'contacts': [], 'slots': []}}
+        banners = public_banners(settings, viewer, app_version)
+        targets = {banner['link_url'] for banner in banners}
+        contacts = []
+        if COOPERATION_ROUTE in targets:
+            contact_settings = settings if 'contacts' in settings else operations_settings(None, viewer.package_name)
+            contacts = public_contacts(contact_settings)
+        slots = public_slots(inventory) if BOOKING_ROUTE in targets else []
+        banners = [banner for banner in banners
+                   if (banner['link_url'] != BOOKING_ROUTE or slots)
+                   and (banner['link_url'] != COOPERATION_ROUTE or contacts)]
+        return {'code': 200, 'data': {'banners': banners,
+                                      'cards': [], 'contacts': contacts, 'slots': slots}}
 
-    # Legacy response retained for already-installed app versions until the
-    # generic Banner configuration is saved in the admin console.
     contacts = public_contacts(settings) if settings.get('recruitment_enabled') is True else []
-    cards = []
-    slots = []
-    if not getattr(viewer, 'is_review', False) and settings.get('booking_enabled') is True:
-        cutoff = datetime.now(timezone.utc) + LEAD
-        for slot in sorted((item for item in inventory if item.starts_at.tzinfo is not None),
-                           key=lambda item: item.starts_at):
-            if (slot.starts_at < cutoff or slot.minutes not in (3, 5, 10) or slot.price_diamonds <= 0
-                    or not slot.id or not slot.host_name.strip()):
-                continue
-            slots.append({'id': slot.id, 'host_name': slot.host_name,
-                          'starts_at': slot.starts_at.isoformat(), 'minutes': slot.minutes,
-                          'price_diamonds': slot.price_diamonds})
-            if len(slots) == 20:
-                break
-        if slots:
-            cards.append('booking')
-    if contacts:
-        cards.append('recruitment')
+    slots = (public_slots(inventory)
+             if not viewer.is_review and settings.get('booking_enabled') is True else [])
+    cards = (['booking'] if slots else []) + (['recruitment'] if contacts else [])
     return {'code': 200, 'data': {'cards': cards, 'contacts': contacts, 'slots': slots}}
