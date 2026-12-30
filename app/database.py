@@ -452,6 +452,46 @@ def _upgrade_host_guild_routing(sync_conn):
             sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} guild_membership_id INTEGER'))
 
 
+def _upgrade_independent_guild_commission(sync_conn):
+    from sqlalchemy import inspect, text
+    from app.models.host_guild import HostGuildMembership, MEMBERSHIP_TERMS_CHECK, MEMBERSHIP_TERMS_SQL
+
+    table = HostGuildMembership.__table__
+    inspector = inspect(sync_conn)
+    columns = {col['name'] for col in inspector.get_columns(table.name)}
+    if 'guild_commission_bps' in columns:
+        return
+    quote = sync_conn.dialect.identifier_preparer.quote
+    if sync_conn.dialect.name == 'postgresql':
+        # Serialize this upgrade when more than one API process starts.
+        sync_conn.execute(text('LOCK TABLE host_guild_memberships IN ACCESS EXCLUSIVE MODE'))
+        inspector = inspect(sync_conn)
+        if any(col['name'] == 'guild_commission_bps' for col in inspector.get_columns(table.name)):
+            return
+        for constraint in inspector.get_check_constraints(table.name):
+            rule = constraint.get('sqltext') or ''
+            if all(token in rule for token in ('guild_collect', 'platform_split', 'host_bps', 'host_paypal')):
+                sync_conn.execute(text(f"ALTER TABLE host_guild_memberships DROP CONSTRAINT {quote(constraint['name'])}"))
+        sync_conn.execute(text('ALTER TABLE host_guild_memberships ADD COLUMN guild_commission_bps INTEGER'))
+        sync_conn.execute(text(f'ALTER TABLE host_guild_memberships ADD CONSTRAINT {MEMBERSHIP_TERMS_CHECK} '
+                               f'CHECK ({MEMBERSHIP_TERMS_SQL})'))
+    elif sync_conn.dialect.name == 'sqlite':
+        # No inbound foreign keys: earning and RTC snapshots store plain IDs.
+        # Force a DML transaction before SQLite DDL so the replacement is atomic.
+        sync_conn.execute(text('UPDATE host_guild_memberships SET id = id WHERE 0'))
+        inspector = inspect(sync_conn)
+        if any(col['name'] == 'guild_commission_bps' for col in inspector.get_columns(table.name)):
+            return
+        for index in inspector.get_indexes(table.name):
+            sync_conn.execute(text(f"DROP INDEX {quote(index['name'])}"))
+        sync_conn.execute(text('ALTER TABLE host_guild_memberships RENAME TO host_guild_memberships_before_commission'))
+        table.create(sync_conn)
+        old_columns = ', '.join(quote(col.name) for col in table.columns if col.name in columns)
+        sync_conn.execute(text(f'INSERT INTO host_guild_memberships ({old_columns}) '
+                               f'SELECT {old_columns} FROM host_guild_memberships_before_commission'))
+        sync_conn.execute(text('DROP TABLE host_guild_memberships_before_commission'))
+
+
 def _upgrade_welcome_reward_notice(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -531,6 +571,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
         await conn.run_sync(_upgrade_host_guild_routing)
+        await conn.run_sync(_upgrade_independent_guild_commission)
         await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)

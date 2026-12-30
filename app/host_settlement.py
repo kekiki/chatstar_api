@@ -91,8 +91,7 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
     if status != 'active' and not (existing_call and kind == 'call' and status == 'exiting'):
         return
     if kind == 'task':
-        # Platform-funded rewards go directly to the host, independently of
-        # call/gift, net revenue and guild sharing. Snapshot the settlement rate.
+        # Platform funds the full host reward. Tasks do not generate guild commission.
         rate = await db.scalar(select(HostSettlementConfig.diamonds_per_usd)
                                .where(HostSettlementConfig.id == 1).with_for_update(read=True))
         if not rate or rate <= 0:
@@ -105,7 +104,10 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
         if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
             raise RuntimeError('An active host has no settlement conversion rate')
         rate, share_bps, net_revenue_bps = config
-    membership = await active_membership(db, anchor) if kind == 'gift' else None
+    membership = await active_membership(db, anchor) if kind in ('gift', 'task') else None
+    if kind == 'task' and membership and membership.guild_commission_bps is None:
+        # Legacy guild terms never receive or route task rewards.
+        membership = None
     earning = HostEarning(account_id=anchor.id, kind=kind, source_key=source_key, diamonds=diamonds,
                           guild_membership_id=membership.id if membership else guild_membership_id,
                           diamonds_per_usd=rate, share_bps=share_bps, net_revenue_bps=net_revenue_bps,

@@ -4,6 +4,18 @@ from sqlalchemy import BigInteger, CheckConstraint, Column, DateTime, ForeignKey
 from app.database import Base
 
 
+# Reuse the public platform_split mode so older clients still show the host
+# payout card. 10000 bps tells legacy readers the host keeps the entire amount.
+MEMBERSHIP_TERMS_CHECK = 'ck_host_guild_membership_terms'
+MEMBERSHIP_TERMS_SQL = """
+(mode = 'guild_collect' AND host_bps = 0 AND host_paypal IS NULL AND guild_commission_bps IS NULL)
+OR (mode = 'platform_split' AND host_paypal IS NOT NULL AND (
+    (host_bps BETWEEN 1 AND 9999 AND guild_commission_bps IS NULL)
+    OR (host_bps = 10000 AND guild_commission_bps IS NOT NULL AND guild_commission_bps BETWEEN 1 AND 10000)
+))
+"""
+
+
 class HostGuild(Base):
     __tablename__ = 'host_guilds'
 
@@ -19,8 +31,7 @@ class HostGuildMembership(Base):
     __table_args__ = (
         Index('uq_current_host_guild_membership', 'host_account_id', unique=True,
               postgresql_where=text('ended_at IS NULL'), sqlite_where=text('ended_at IS NULL')),
-        CheckConstraint("(mode = 'guild_collect' AND host_bps = 0 AND host_paypal IS NULL) OR "
-                        "(mode = 'platform_split' AND host_bps BETWEEN 1 AND 9999 AND host_paypal IS NOT NULL)"),
+        CheckConstraint(MEMBERSHIP_TERMS_SQL, name=MEMBERSHIP_TERMS_CHECK),
     )
 
     id = Column(Integer, primary_key=True)
@@ -29,6 +40,7 @@ class HostGuildMembership(Base):
     host_user_id = Column(Integer, nullable=False)
     mode = Column(String(16), nullable=False)
     host_bps = Column(Integer, nullable=False)
+    guild_commission_bps = Column(Integer)  # Null means a historical split or collection agreement.
     host_paypal = Column(String(254))
     guild_paypal = Column(String(254), nullable=False)
     # Reference to the signed agreement/consent verified by platform operations.

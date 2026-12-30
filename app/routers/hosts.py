@@ -7,7 +7,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, get_db_readonly
@@ -326,18 +326,20 @@ async def guild_income(db, user, activity_key, offset):
                                   .order_by(statement.month.desc(), statement.id.desc()).offset(offset).limit(26)))
     from sqlalchemy.orm import aliased
     guild_allocation = aliased(HostEarningAllocation)
-    finalized = func.max(guild_allocation.eligible_at)
+    finalized = func.max(func.coalesce(guild_allocation.eligible_at, host_allocation.eligible_at))
     ledger = (await db.execute(select(
         HostEarning.kind, HostGuild.name, HostGuildMembership.mode, activity_key, finalized.label('date'),
         func.sum(host_allocation.usd_micros).label('host_usd_micros'),
     ).join(HostGuildMembership, HostEarning.guild_membership_id == HostGuildMembership.id)
         .join(HostGuild, HostGuildMembership.guild_id == HostGuild.id)
-        .join(guild_allocation, and_(guild_allocation.earning_id == HostEarning.id, guild_allocation.recipient_kind == 'guild'))
+        .outerjoin(guild_allocation, and_(guild_allocation.earning_id == HostEarning.id, guild_allocation.recipient_kind == 'guild'))
         .outerjoin(host_allocation, and_(host_allocation.earning_id == HostEarning.id, host_allocation.recipient_kind == 'host'))
-        .where(HostEarning.account_id == user.id, HostGuildMembership.host_user_id == user.user_id)
+        .where(HostEarning.account_id == user.id, HostGuildMembership.host_user_id == user.user_id,
+               or_(guild_allocation.id.is_not(None), host_allocation.id.is_not(None)))
         .group_by(HostEarning.kind, HostGuild.name, HostGuildMembership.mode, 'activity_key')
         .order_by(finalized.desc(), func.max(HostEarning.id).desc()).offset(offset).limit(26))).all()
-    return {'current': {'name': (await db.get(HostGuild, current.guild_id)).name, 'mode': current.mode} if current else None,
+    return {'current': {'name': (await db.get(HostGuild, current.guild_id)).name, 'mode': current.mode,
+                        'commission_bps': current.guild_commission_bps} if current else None,
             'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed), 'awaiting_payment_cents': int(pending),
             'payouts': [{'month': b.month, 'gross_cents': b.gross_cents, 'fee_cents': b.fee_cents, 'due_on': b.due_on,
                          'status': b.status, 'net_cents': b.gross_cents - b.fee_cents if b.fee_cents is not None else None}

@@ -359,3 +359,55 @@ def test_online_tasks_are_hidden_from_clients_without_explicit_support(activity_
         payload = response.json()['data']
         assert [(item['id'], item['type']) for item in payload['signin']['items']] == [(10, None)]
         assert [item['id'] for item in payload['daily']] == ([20, 30] if capability == ONLINE_TASK_SUPPORT else [20])
+
+
+def test_online_task_and_checkin_rewards_do_not_earn_guild_commission(activity_api, monkeypatch):
+    from app.models import HostApplication, HostGuild, HostGuildMembership, HostSettlementConfig, Task
+    from app.models.task import DailyTaskOnlineTime
+
+    api = activity_api
+    api.clock.now = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr('app.routers.tasks.now', lambda: api.clock.now)
+    at = api.clock.now.replace(tzinfo=None)
+    epoch = int(api.clock.now.timestamp() * 1000)
+    host_headers = {'Authorization': f'Bearer {api.token(43)}'}
+    api.query('UPDATE app_users SET is_real=1, balance=0')
+    api.query("UPDATE app_users SET host_task_timezone='Asia/Shanghai', host_task_timezone_set_at_ms=? WHERE user_id=43", (epoch - 61_000,))
+    host_id = api.query('SELECT id FROM app_users WHERE user_id=43')[0][0]
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                HostSettlementConfig(id=1, diamonds_per_usd=1000),
+                HostApplication(account_id=host_id, user_id=43, status='active', country='VN', languages='Vietnamese', updated_at=at),
+                HostGuild(id=1, name='Team', paypal_email='team@example.org', verified_by='ops', verified_at=at),
+                Task(id=1, category=0, num=1, audience='user', reward_diamonds=200),
+                Task(id=2, category=0, num=1, audience='host', reward_diamonds=300),
+                Task(id=3, category=1, num=1, type='online_duration', audience='host', reward_diamonds=600),
+                DailyTaskOnlineTime(user_id=43, task_date=at.date(), audience='host', online_ms=60_000, last_end_ms=epoch),
+            ])
+            await db.flush()
+            db.add(HostGuildMembership(id=2, guild_id=1, host_account_id=host_id, host_user_id=43,
+                                       mode='platform_split', host_bps=10_000, guild_commission_bps=1000,
+                                       host_paypal='host@example.org', guild_paypal='team@example.org',
+                                       contract_reference='signed', started_at=at, started_by='ops'))
+
+    api.client.portal.call(seed)
+    for headers, diamonds in ((api.headers, 200), (host_headers, 300)):
+        result = api.client.post('/api/user/signin', headers=headers)
+        assert result.json()['data']['reward_diamonds'] == diamonds, result.text
+        assert api.client.post('/api/user/signin', headers=headers).json()['code'] == 400
+    def claim():
+        return api.client.post('/api/user/task/receive', headers={**host_headers, **ONLINE_TASK_SUPPORT}, json={'task_id': 3})
+
+    assert claim().json()['data']['reward_diamonds'] == 600
+    assert claim().json()['code'] == 400
+    assert api.query('SELECT balance FROM app_users ORDER BY user_id') == [(200,), (0,)]
+    assert api.query('''SELECT e.diamonds, a.recipient_kind, a.usd_micros FROM host_earning_allocations a
+                        JOIN host_earnings e ON e.id=a.earning_id ORDER BY e.diamonds, a.recipient_kind''') == [
+        (300, 'host', 300_000), (600, 'host', 600_000),
+    ]
+    data = api.client.get('/api/host/income', headers=host_headers).json()['data']['guild']
+    assert data['current']['commission_bps'] == 1000
+    assert data['unbilled_cents'] == 90
+    assert sorted(item['host_usd_micros'] for item in data['earnings']) == [300_000, 600_000]

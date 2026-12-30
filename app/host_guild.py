@@ -12,14 +12,25 @@ async def active_membership(db, host):
 
 
 def allocate(db, earning, membership, eligible_at):
-    """Round the host share once; the guild receives the exact remainder."""
+    """Record actual payables using the terms frozen on the membership."""
+    def payable(kind, recipient, email, amount):
+        db.add(Allocation(earning_id=earning.id, recipient_kind=kind, recipient_id=recipient,
+                          paypal_email=email, usd_micros=amount, eligible_at=eligible_at))
+
+    if membership.guild_commission_bps is not None:
+        payable('host', earning.account_id, membership.host_paypal, earning.usd_micros)
+        # Platform-funded task rewards are host-only, including daily online time.
+        if earning.kind in ('call', 'gift'):
+            commission = (earning.usd_micros * membership.guild_commission_bps + 5000) // 10_000
+            if commission:
+                payable('guild', membership.guild_id, membership.guild_paypal, commission)
+        return
+
+    # Historical contracts still use the original split and rounding.
     host_amount = (earning.usd_micros * membership.host_bps + 5000) // 10_000
     if membership.mode == 'platform_split':
-        db.add(Allocation(earning_id=earning.id, recipient_kind='host', recipient_id=earning.account_id,
-                          paypal_email=membership.host_paypal, usd_micros=host_amount, eligible_at=eligible_at))
-    db.add(Allocation(earning_id=earning.id, recipient_kind='guild', recipient_id=membership.guild_id,
-                      paypal_email=membership.guild_paypal, usd_micros=earning.usd_micros - host_amount,
-                      eligible_at=eligible_at))
+        payable('host', earning.account_id, membership.host_paypal, host_amount)
+    payable('guild', membership.guild_id, membership.guild_paypal, earning.usd_micros - host_amount)
 
 
 async def close_guild_statements(db, month, cutoff, due_on, *, minimum_cents, micros_per_cent):

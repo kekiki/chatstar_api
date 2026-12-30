@@ -499,3 +499,95 @@ def test_identity_migration_preserves_legacy_applications_and_is_repeatable():
         with pytest.raises(IntegrityError):
             db.execute(text('INSERT INTO host_applications VALUES (2, 43, 51, 500)'))
     engine.dispose()
+
+
+def test_independent_commission_keeps_full_host_and_frozen_legacy_memberships(monkeypatch):
+    from app.database import Base
+    from app.host_settlement import adjust_call_earnings, close_month, record_appointment_earning, record_earning
+    from app.models import (GuildSettlementStatement, HostApplication, HostEarning, HostEarningAllocation,
+                            HostGuild, HostGuildMembership, HostSettlementConfig)
+
+    at = dt.datetime(2026, 4, 1, 12)
+    monkeypatch.setattr('app.host_settlement.utcnow', lambda: at)
+    host = SimpleNamespace(id=1, user_id=43, is_real=True, is_anchor=True, is_review=False)
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine, autoflush=False)
+            async with factory.begin() as db:
+                db.add_all([
+                    HostGuild(id=9, name='Team', paypal_email='guild@example.org', verified_by='ops', verified_at=at),
+                    HostSettlementConfig(id=1, diamonds_per_usd=1000, gift_share_bps=5000, call_share_bps=5000),
+                    HostApplication(account_id=1, user_id=43, status='active', country='US', languages='English', updated_at=at),
+                    HostGuildMembership(id=1, host_account_id=1, host_user_id=43, guild_id=9, mode='platform_split',
+                                        host_bps=8000, host_paypal='host@example.org', guild_paypal='guild@example.org',
+                                        contract_reference='LEGACY', started_at=at, started_by='ops'),
+                ])
+                await db.flush()
+                await record_earning(db, host, kind='gift', source_key='gift:old', diamonds=20_000, recognized=True)
+                legacy = await db.get(HostGuildMembership, 1)
+                legacy.ended_at = at
+                await db.flush()
+                db.add(HostGuildMembership(id=2, host_account_id=1, host_user_id=43, guild_id=9, mode='platform_split',
+                                           host_bps=10_000, guild_commission_bps=1000, host_paypal='host@example.org',
+                                           guild_paypal='guild@example.org', contract_reference='NEW', started_at=at, started_by='ops'))
+                await db.flush()
+                await record_earning(db, host, kind='gift', source_key='gift:new', diamonds=40_000, recognized=True)
+                await record_appointment_earning(db, host, 'one', 40_000)
+                await record_earning(db, host, kind='call', source_key='call:rtc:1', diamonds=40_000,
+                                     recognized=True, guild_membership_id=2)
+                await db.flush()
+                await adjust_call_earnings(db, 'rtc', 60, 30)
+            async with factory.begin() as db:
+                amounts = dict(((source, recipient), amount) for source, recipient, amount in (await db.execute(
+                    select(HostEarning.source_key, HostEarningAllocation.recipient_kind, HostEarningAllocation.usd_micros)
+                    .join(HostEarningAllocation, HostEarning.id == HostEarningAllocation.earning_id))).all())
+                assert amounts == {
+                    ('gift:old', 'host'): 8_000_000, ('gift:old', 'guild'): 2_000_000,
+                    ('gift:new', 'host'): 20_000_000, ('gift:new', 'guild'): 2_000_000,
+                    ('booking:one', 'host'): 20_000_000, ('booking:one', 'guild'): 2_000_000,
+                    ('call:rtc:1', 'host'): 10_000_000, ('call:rtc:1', 'guild'): 1_000_000,
+                }
+                close_at = dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc)
+                assert await close_month(db, close_at) == 1  # Guild below the $10 threshold.
+                assert await close_month(db, close_at) == 0
+                statement = await db.scalar(select(GuildSettlementStatement))
+                assert (statement.recipient_kind, statement.gross_cents) == ('host', 5800)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_guild_commission_sqlite_upgrade_keeps_existing_row_and_enforces_terms():
+    from app.database import _upgrade_independent_guild_commission
+
+    engine = create_engine('sqlite://')
+    try:
+        with engine.begin() as conn:
+            conn.execute(text('CREATE TABLE host_guilds (id INTEGER PRIMARY KEY)'))
+            conn.execute(text('INSERT INTO host_guilds VALUES (9)'))
+            conn.execute(text('''CREATE TABLE host_guild_memberships (
+                id INTEGER PRIMARY KEY, guild_id INTEGER, host_account_id INTEGER, host_user_id INTEGER,
+                mode TEXT, host_bps INTEGER, host_paypal TEXT, guild_paypal TEXT, contract_reference TEXT,
+                started_at DATETIME, started_by TEXT, ended_at DATETIME, ended_by TEXT,
+                CHECK ((mode = 'guild_collect' AND host_bps = 0 AND host_paypal IS NULL) OR
+                       (mode = 'platform_split' AND host_bps BETWEEN 1 AND 9999 AND host_paypal IS NOT NULL)))'''))
+            conn.execute(text('''CREATE UNIQUE INDEX uq_current_host_guild_membership
+                ON host_guild_memberships(host_account_id) WHERE ended_at IS NULL'''))
+            conn.execute(text("""INSERT INTO host_guild_memberships VALUES
+                (7, 9, 1, 43, 'guild_collect', 0, NULL, 'guild@example.org', 'legacy',
+                 '2026-04-01', 'ops', '2026-05-01', 'ops')"""))
+            _upgrade_independent_guild_commission(conn)
+            _upgrade_independent_guild_commission(conn)
+            assert conn.execute(text('SELECT id, contract_reference, guild_commission_bps FROM host_guild_memberships')).one() == (7, 'legacy', None)
+            conn.execute(text("""INSERT INTO host_guild_memberships VALUES
+                (8, 9, 1, 43, 'platform_split', 10000, 1000, 'host@example.org', 'guild@example.org',
+                 'new', '2026-05-01', 'ops', NULL, NULL)"""))
+            with pytest.raises(IntegrityError):
+                conn.execute(text('UPDATE host_guild_memberships SET guild_commission_bps = NULL WHERE id = 8'))
+    finally:
+        engine.dispose()
