@@ -9,25 +9,25 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import android_push
 from app.host_identity import paired_user_filter
 from app.host_settlement import is_paused, not_paused
-from app.database import get_db_readonly
+from app.database import get_db, get_db_readonly
 from app.call_fees import call_price, initial_debit
 from app.logging_config import log_event
 from app.match_filters import MatchFilters, apply_match_filters, authorized_match_filters
 from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import public_asset_url
-from app.models import Call, User
+from app.models import Call, CallAudit, User
 from app.models.user_block import UserBlock
 from app.presence import active_simulated_viewers
 from app.realtime_billing import now as utc_now
 from app.realtime_calls import BILLING_VERSION, LiveKitConfig, MediaReceipt, RealtimeCalls
 from app.runtime_observability import RealtimeCallAction, count_realtime_call_action
-from app.security import current_user_readonly
+from app.security import current_user, current_user_readonly
 from app.ws_manager import ws_manager
 
 router = APIRouter(prefix='/api/call/realtime', tags=['realtime calls'])
@@ -77,6 +77,10 @@ class MediaReceiptBody(BaseModel):
     peer_sid: MediaSid
     video_sid: MediaSid
     audio_sid: MediaSid
+
+
+class ConnectionReport(BaseModel):
+    connection_ms: int = Field(strict=True, gt=0, le=300_000)
 
 
 class Update(BaseModel):
@@ -145,16 +149,22 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     caller_name = user.nickname or ''
     caller_avatar = public_asset_url(user.avatar) or ''
     caller_session = user.login_session_id
+    caller_age = getattr(user, 'age', None)
+    caller_country = getattr(user, 'country', None) or ''
 
     async def dial(peer: User, price: int, *, allow_push: bool) -> dict:
         peer_id, peer_session = peer.user_id, peer.login_session_id
         peer_name, peer_avatar = peer.nickname or '', public_asset_url(peer.avatar) or ''
+        android_call_alerts = ws_manager.has_android_call_alerts(peer_id, peer_session)
+        background_alert = android_call_alerts and not ws_manager.foreground_evidence(peer_id, peer_session)
         # Release the read connection before reserving the call in a write transaction.
         await db.close()
         snapshot = await sessions.create(
             caller_id, peer_id, caller_name, caller_avatar, device.hex, settings,
             price=price, is_match=match_billing, payer_id=peer_id if caller_is_anchor else caller_id,
             caller_media_receipt=data.media_receipts, allow_push=allow_push,
+            android_call_alerts=android_call_alerts, background_alert=background_alert,
+            caller_age=caller_age, caller_country=caller_country,
             expected_sessions=(caller_session, peer_session),
             card_income_supported=bool(data.card_income_supported and caller_is_anchor),
             **({'appointment_id': data.appointment_id.hex} if data.appointment_id is not None else {}),
@@ -237,6 +247,25 @@ async def invite(data: Invite, user: CurrentUser, device: Device, settings: Sett
     return ok({'state': 'busy' if caller_id in sessions.active else 'no_match'})
 
 
+@router.post('/{call_id}/connection', status_code=204)
+async def report_connection(
+    call_id: UUID, data: ConnectionReport, device: Device,
+    user: Annotated[User, Depends(current_user)],
+    db: AsyncSession = Depends(get_db, scope='function'),
+):
+    call = sessions.for_user(call_id.hex, user.user_id, device.hex)
+    if call is None or call.caller != user.user_id:
+        raise HTTPException(404, 'Call not found')
+    # A caller can only see video once media has opened. Keep accepting reports
+    # during the terminal retention window in case the user hangs up right away.
+    if call.payment is None:
+        raise HTTPException(409, 'Call media has not opened')
+    await db.execute(sql_update(CallAudit).where(
+        CallAudit.rtc_session_id == call.id, CallAudit.connection_ms.is_(None),
+    ).values(connection_ms=data.connection_ms))
+    return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
+
 @router.post('/{call_id}')
 async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
                  settings: Settings, response: Response,
@@ -253,6 +282,8 @@ async def update(call_id: UUID, data: Update, user: CurrentUser, device: Device,
         sessions.accept(call, user_id, device.hex, settings,
                          callee_media_receipt=data.media_receipts,
                          card_income_supported=data.card_income_supported)
+    elif data.action == 'decline':
+        sessions.decline(call, user_id, device.hex, settings)
     elif data.action == 'end':
         sessions.end(call, user_id, device.hex, settings, end_reason=data.end_reason)
     else:

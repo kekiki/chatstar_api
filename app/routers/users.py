@@ -147,6 +147,11 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
         user.call_price = data.call_price
     if data.do_not_disturb is not None:
         user.do_not_disturb_until = int(time()) + 86400 if data.do_not_disturb else 0
+        if data.do_not_disturb and user.is_anchor:
+            from app.host_appointments import clear_host_wait
+
+            await db.flush()  # Preserve the User → booking lock order.
+            await clear_host_wait(db, user.id)
     statuses = await get_user_online_statuses(db, [user])
     return {"code": 200, "data": user.to_dict() | {
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,

@@ -13,6 +13,7 @@ from app import android_push, database
 from app.chat_history import visible_chat_message
 from app.logging_config import log_event
 from app.models import ChatMessage, Gift, User
+from app.models.message import APPOINTMENT_MESSAGE
 from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE, WS_EVENT_USER_ASSETS_CHANGED, ws_manager
 
 logger = logging.getLogger(__name__)
@@ -120,7 +121,8 @@ async def deliver_pending_chat_messages(receiver_id: int, *, message_id: int | N
                         if message_id is not None and not message.refresh_assets_on_delivery:
                             await android_push.send_chat(
                                 receiver_id, message.sender_id, message.msg_no,
-                                preview=(message.msg_type, message.content or ''),
+                                preview=(('text', message.appointment_preview()) if message.msg_type == APPOINTMENT_MESSAGE
+                                         else (message.msg_type, message.content or '')),
                             )
                         # FCM carries a notification only. Keep the row available for WS replay.
                         break
@@ -149,7 +151,7 @@ async def _deliver_assets(receiver_id: int) -> int:
 
 
 async def deliver_online_system_messages() -> None:
-    """Bridge committed admin messages to the API worker that owns the socket."""
+    """Bridge queued admin messages and booking cards to the socket worker."""
     online_ids = list(ws_manager.online_user_ids())
     for start in range(0, len(online_ids), REPLAY_BATCH_SIZE):
         async with database.AsyncSessionLocal() as db:
@@ -157,7 +159,7 @@ async def deliver_online_system_messages() -> None:
                 select(ChatMessage.id, ChatMessage.receiver_id).where(
                     ChatMessage.receiver_id.in_(online_ids[start:start + REPLAY_BATCH_SIZE]),
                     ChatMessage.is_delivered.is_(False),
-                    ChatMessage.sender_id == SYSTEM_USER_ID,
+                    or_(ChatMessage.sender_id == SYSTEM_USER_ID, ChatMessage.msg_type == APPOINTMENT_MESSAGE),
                     ChatMessage.replay_on_reconnect.is_(True),
                     visible_chat_message(ChatMessage.sender_id),
                 ).order_by(ChatMessage.id).limit(REPLAY_BATCH_SIZE)

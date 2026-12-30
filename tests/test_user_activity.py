@@ -602,10 +602,11 @@ def test_guest_can_recover_same_account_after_setting_password(activity_api):
     assert changed.status_code == 200
 
     replacement = _device_login_headers("same-device", _REPLACEMENT_CREDENTIAL)
-    denied = api.client.post("/api/auth/loginGuest", headers=replacement)
-    assert denied.status_code == 409
+    recovered_with_replacement = api.client.post("/api/auth/loginGuest", headers=replacement)
+    assert recovered_with_replacement.status_code == 200, recovered_with_replacement.text
+    assert recovered_with_replacement.json()["data"]["user"]["user_id"] == user_id
     assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=?", (user_id,)) == [
-        (sha256(_DEVICE_CREDENTIAL.encode()).hexdigest(),),
+        (sha256(_REPLACEMENT_CREDENTIAL.encode()).hexdigest(),),
     ]
 
     recovered = api.client.post("/api/auth/loginGuest", headers=headers)
@@ -624,13 +625,16 @@ def test_guest_can_recover_same_account_after_setting_password(activity_api):
 
 
 @pytest.mark.parametrize("google_binding", ["google_id", "google_login_subject"])
-def test_legacy_google_default_requires_google_sign_in_instead_of_creating_a_guest(activity_api, google_binding):
+def test_legacy_google_default_allows_quick_login_instead_of_creating_a_guest(activity_api, google_binding):
     api = activity_api
     api.query(f"UPDATE app_users SET {google_binding}='google-sub', device_id='same-device' WHERE user_id = 42")
 
     response = api.client.post("/api/auth/loginGuest", headers=_device_login_headers("same-device"))
-    assert response.status_code == 409
-    assert api.query("SELECT login_session_id FROM app_users WHERE user_id = 42") == [("fixture",)]
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user"]["user_id"] == 42
+    assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id = 42") == [
+        (sha256(_DEVICE_CREDENTIAL.encode()).hexdigest(),),
+    ]
     assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
 
 
@@ -789,9 +793,13 @@ def test_new_google_requires_local_proof_and_upgrades_existing_guest_in_place(ac
         ("google-42", "google-42"),
     ]
     assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
-    for untrusted_headers in (_login_headers("same-device"), wrong_headers):
-        denied = api.client.post("/api/auth/loginGuest", headers=untrusted_headers)
-        assert denied.status_code == 409
+    # Legacy clients without a local credential still need Google/password
+    # recovery, while current clients may re-enroll a rotated credential.
+    denied = api.client.post("/api/auth/loginGuest", headers=_login_headers("same-device"))
+    assert denied.status_code == 409
+    replacement_login = api.client.post("/api/auth/loginGuest", headers=wrong_headers)
+    assert replacement_login.status_code == 200, replacement_login.text
+    assert replacement_login.json()["data"]["user"]["user_id"] == 42
     assert api.client.post("/api/auth/loginGuest", headers=headers).json()["data"]["user"]["user_id"] == 42
 
 
@@ -843,19 +851,24 @@ def test_verified_credentials_recover_default_after_installation_credential_is_l
     api.query("UPDATE app_users SET device_id='same-device', google_id=?, password=? WHERE user_id=42",
               ("google-42", get_hash("correct-password")))
     headers = _device_login_headers("same-device")
-    assert api.client.post("/api/auth/loginGuest", headers=headers).status_code == 409
+    legacy_client = _login_headers("same-device")
+    assert api.client.post("/api/auth/loginGuest", headers=legacy_client).status_code == 409
     body = {"user_id": 42, "password": "correct-password"} if method == "Password" else {"access_token": "fixture"}
     assert api.client.post(f"/api/auth/login{method}", headers=headers, json=body).status_code == 200
     replacement = _device_login_headers("same-device", _REPLACEMENT_CREDENTIAL)
     malformed = _device_login_headers("same-device", "bad-value")
     assert api.client.post("/api/auth/loginGuest", headers=malformed).status_code == 400
-    assert api.client.post("/api/auth/loginGuest", headers=replacement).status_code == 409
-    assert api.client.post(f"/api/auth/login{method}", headers=replacement, json=body).status_code == 200
-    assert api.client.post("/api/auth/loginGuest", headers=headers).status_code == 409
     response = api.client.post("/api/auth/loginGuest", headers=replacement)
+    assert response.status_code == 200, response.text
     assert response.json()["data"]["user"]["user_id"] == 42
     assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=42") == [
         (sha256(_REPLACEMENT_CREDENTIAL.encode()).hexdigest(),),
+    ]
+    # A valid current-client credential on the same installation can also
+    # re-enroll after a rotation, so the original installation remains usable.
+    assert api.client.post("/api/auth/loginGuest", headers=headers).status_code == 200
+    assert api.query("SELECT login_device_credential_digest FROM app_users WHERE user_id=42") == [
+        (sha256(_DEVICE_CREDENTIAL.encode()).hexdigest(),),
     ]
     assert api.query("SELECT COUNT(*) FROM app_users") == [(2,)]
 
@@ -1217,6 +1230,58 @@ def test_websocket_connect_and_cross_midnight_message_record_activity(activity_a
         ws.receive_json()
 
     assert api.rows() == [("2026-01-01", 42), ("2026-01-02", 42)]
+
+
+def test_android_call_push_includes_profile_and_only_managed_avatar(activity_api, monkeypatch):
+    from time import time
+
+    import httpx
+    from sqlalchemy import select
+
+    from app import android_push, config
+    from app.models import User
+
+    api = activity_api
+    cdn = 'https://cdn.example.test'
+    monkeypatch.setattr(config, 'R2_PUBLIC_DOMAIN', cdn)
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+    monkeypatch.setattr(android_push, '_access_token', lambda: 'Bearer fixture')
+    alerts = []
+
+    class PushClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, headers, json):
+            alerts.append(json['message']['data'])
+            return httpx.Response(200)
+
+    monkeypatch.setattr(android_push.httpx, 'AsyncClient', PushClient)
+
+    async def exercise():
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.nickname, caller.age, caller.country = 'Caller', 24, 'PH'
+            caller.avatar = f'{cdn}/avatar/caller.jpg'
+            db.add(User(user_id=44, firebase_token='push', login_session_id='receiver'))
+        assert await android_push.send_call(44, 42, '0' * 32, int(time()) + 30)
+        async with api.sessions.begin() as db:
+            caller = await db.scalar(select(User).where(User.user_id == 42))
+            caller.avatar = 'https://external.example.test/portrait.jpg'
+        assert await android_push.send_call(44, 42, '1' * 32, int(time()) + 30)
+
+    api.client.portal.call(exercise)
+    assert alerts[0]['caller_name'] == 'Caller'
+    assert alerts[0]['caller_age'] == '24'
+    assert alerts[0]['caller_country'] == 'PH'
+    assert alerts[0]['caller_avatar'] == f'{cdn}/avatar/caller.jpg'
+    assert 'caller_avatar' not in alerts[1]
 
 
 def test_websocket_can_receive_server_push_without_sending_text(activity_api, monkeypatch):
@@ -2456,12 +2521,13 @@ def linked_login(activity_api):
     return api, host_uid, password
 
 
-@pytest.mark.parametrize('method', ['Guest', 'Password', 'Google', 'LegacyGoogle'])
+@pytest.mark.parametrize('method', ['Guest', 'Password', 'HostPassword', 'Google', 'LegacyGoogle'])
 def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_google_identity, method):
     api, host_uid, password = linked_login
     payload = None
-    if method == 'Password':
-        payload = {'user_id': 42, 'password': password}
+    if method in ('Password', 'HostPassword'):
+        payload = {'user_id': host_uid if method == 'HostPassword' else 42, 'password': password}
+        method = 'Password'
     elif method in ('Google', 'LegacyGoogle'):
         column = 'google_login_subject' if method == 'Google' else 'google_id'
         api.query(f"UPDATE app_users SET {column}='google-42' WHERE user_id=42")
@@ -2488,6 +2554,85 @@ def test_linked_account_logs_in_directly_as_host(linked_login, verify_test_googl
     switched = api.client.post('/api/auth/switchIdentity', headers=active, json={'identity': 'user'})
     assert switched.status_code == 410, switched.text
     assert api.client.get('/api/user/info', headers=active).json()['data']['user_id'] == host_uid
+
+
+def test_host_number_password_binds_only_original_account_even_after_exit(linked_login):
+    api, host_uid, password = linked_login
+    api.query('UPDATE app_users SET device_id=NULL, login_device_id=NULL, login_device_credential_digest=NULL WHERE user_id=42')
+    api.query("UPDATE host_applications SET status='exited'")
+    original_password = api.query('SELECT password FROM app_users WHERE user_id=42')[0][0]
+    headers = _device_login_headers('fresh-device')
+    result = api.client.post('/api/auth/loginPassword', headers=headers,
+                             json={'user_id': host_uid, 'password': password})
+    assert result.status_code == 200, result.text
+    assert result.json()['data']['user']['user_id'] == host_uid
+    assert api.query('SELECT user_id, login_device_id, login_device_credential_digest, password '
+                     'FROM app_users WHERE user_id IN (42, ?) ORDER BY user_id', (host_uid,)) == [
+        (42, 'fresh-device', sha256(_DEVICE_CREDENTIAL.encode()).hexdigest(), original_password),
+        (host_uid, None, None, None),
+    ]
+    guest = api.client.post('/api/auth/loginGuest', headers=headers)
+    assert guest.status_code == 200, guest.text
+    assert guest.json()['data']['user']['user_id'] == host_uid
+
+
+@pytest.mark.parametrize('rejection, status_code', [
+    ('wrong_password', 401), ('blocked_owner', 403), ('blocked_host', 403),
+    ('pending', 401), ('review_host', 401), ('review_device', 401),
+    ('mismatched_owner', 401), ('mismatched_host', 401), ('not_anchor', 401),
+])
+def test_host_number_password_rejection_does_not_change_either_account(linked_login, rejection, status_code):
+    api, host_uid, password = linked_login
+    if rejection == 'wrong_password':
+        password = 'wrong'
+    elif rejection in ('blocked_owner', 'blocked_host'):
+        api.query('INSERT INTO app_black_white_user (user_id, status) VALUES (?, 1)',
+                  (42 if rejection == 'blocked_owner' else host_uid,))
+    elif rejection == 'pending':
+        api.query("UPDATE host_applications SET status='pending'")
+    elif rejection == 'review_host':
+        api.query('UPDATE app_users SET is_review=1 WHERE user_id=?', (host_uid,))
+    elif rejection == 'review_device':
+        api.query("INSERT INTO app_black_white_device (device_id, status) VALUES ('bound-device', 0)")
+    elif rejection == 'mismatched_owner':
+        api.query('UPDATE host_applications SET user_id=43')
+    elif rejection == 'mismatched_host':
+        api.query('UPDATE host_applications SET host_user_id=43')
+    elif rejection == 'not_anchor':
+        api.query('UPDATE app_users SET is_anchor=0 WHERE user_id=?', (host_uid,))
+    snapshot = 'SELECT * FROM app_users WHERE user_id IN (42, ?) ORDER BY user_id'
+    before = api.query(snapshot, (host_uid,))
+
+    result = api.client.post('/api/auth/loginPassword',
+                             headers=_device_login_headers('bound-device', _REPLACEMENT_CREDENTIAL),
+                             json={'user_id': host_uid, 'password': password})
+
+    assert result.status_code == status_code, result.text
+    assert api.query(snapshot, (host_uid,)) == before
+
+
+def test_host_number_password_rechecks_binding_after_discovery(linked_login, monkeypatch):
+    from sqlalchemy import text
+
+    from app.routers import auth
+
+    api, host_uid, password = linked_login
+    original_lookup = auth.hosting_binding
+
+    async def change_status_after_lookup(db, user):
+        binding = await original_lookup(db, user)
+        if user.user_id == host_uid:
+            assert binding.status == 'active'
+            # Simulate a change after discovery without refreshing the ORM's cached row.
+            await db.execute(text("UPDATE host_applications SET status='pending' WHERE host_user_id=:uid"),
+                             {'uid': host_uid})
+        return binding
+
+    monkeypatch.setattr(auth, 'hosting_binding', change_status_after_lookup)
+    result = api.client.post('/api/auth/loginPassword', headers=_device_login_headers('bound-device'),
+                             json={'user_id': host_uid, 'password': password})
+    assert result.status_code == 401, result.text
+    assert api.query('SELECT login_session_id FROM app_users WHERE user_id=?', (host_uid,)) == [('fixture',)]
 
 
 @pytest.mark.parametrize('unavailable', ['pending', 'closed', 'host_review', 'device_review', 'missing_host'])
@@ -2825,3 +2970,29 @@ def test_aib_candidate_legacy_capability_excludes_realtime_hosts(activity_api):
     assert response.status_code == 200, response.text
     assert response.json()["data"]["user_id"] == 45
     assert response.json()["data"]["mode"] == "aib"
+
+
+def test_booking_chat_card_reaches_online_host_after_commit(activity_api):
+    import json
+
+    from app.chat_delivery import deliver_online_system_messages
+    from app.ws_manager import WS_EVENT_SEND_CHAT_MESSAGE
+
+    api = activity_api
+    payload = {'id': 'b9634f442c9a4fd6aea4f143058f8753', 'starts_at': '2026-08-05T14:00:00+00:00', 'minutes': 3}
+    with api.client.websocket_connect(f'/api/ws/connect?token={api.token(43)}') as ws:
+        ws.send_json({'action': 'ping'})
+        ws.receive_json()
+        api.query("INSERT INTO chat_messages (msg_no, sender_id, receiver_id, msg_type, content, created_time, "
+                  "is_delivered, is_read, replay_on_reconnect) VALUES ('booking-card', 42, 43, 'appointment', "
+                  "?, 1700000000, FALSE, FALSE, TRUE)", (json.dumps(payload),))
+        api.client.portal.call(deliver_online_system_messages)
+        event = ws.receive_json()
+        assert event['event'] == WS_EVENT_SEND_CHAT_MESSAGE
+        assert event['data']['user_id'] == 42
+        assert event['data']['type'] == 'text'
+        assert event['data']['appointment'] == payload
+        api.client.portal.call(deliver_online_system_messages)
+        ws.send_json({'action': 'ping'})
+        assert ws.receive_json()['event'] != WS_EVENT_SEND_CHAT_MESSAGE
+    assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='booking-card'") == [(1,)]

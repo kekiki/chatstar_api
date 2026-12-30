@@ -46,6 +46,7 @@ def bookings(monkeypatch, tmp_path):
                 (5, test_package, True, False, 0), (6, test_package, False, True, 30_000),
                 (7, test_package, False, False, 100), (8, main_package, True, False, 99),
                 (9, main_package, False, False, 30_000), (10, main_package, False, True, 30_000),
+                (11, main_package, True, False, 0),
             ):
                 db.add(User(id=index, user_id=100 + index, package_name=package, login_session_id='bookings-sid',
                             is_anchor=host, is_real=True, is_review=review, balance=balance, call_price=2400,
@@ -56,8 +57,9 @@ def bookings(monkeypatch, tmp_path):
                                  'background_url': 'https://example.test/banner.png'}],
                 })))
             db.add(HostSettlementConfig(id=1, call_share_bps=7000, diamonds_per_usd=7000))
-            db.add(HostApplication(account_id=8, user_id=108, country='PH', languages='en',
-                                   status='active', updated_at=at.replace(tzinfo=None)))
+            for index in (8, 11):
+                db.add(HostApplication(account_id=index, user_id=100 + index, country='PH', languages='en',
+                                       status='active', updated_at=at.replace(tzinfo=None)))
         yield
         await engine.dispose()
 
@@ -120,7 +122,7 @@ def test_opt_in_banner_and_separate_guest_management(bookings):
     assert row['status'] == 'reserved' and row['total'] == 7_200
     assert balance(b) == 22_800
     assert data(b.client.post('/api/bookings', json=payload)) == row
-    assert data(b.client.get('/api/bookings'))['bookings'] == [row | {'peer_user_id': 101}]
+    assert data(b.client.get('/api/bookings'))['bookings'] == [row | {'peer_user_id': 101, 'peer_avatar': None, 'server_now': b.at.isoformat()}]
     assert data(b.client.get('/api/bookings', headers=b.auth(3)))['bookings'] == []
     assert b.client.post(f"/api/bookings/{row['id']}/cancel", headers=b.auth(3)).status_code == 404
     assert offer(b, enabled=False)['bookings'][0]['name'] == 'User 2'
@@ -156,7 +158,8 @@ def test_enforces_price_time_balance_and_concurrent_host_overlap(bookings):
     assert loser.json()['detail'] == 'booking_time_taken'
     winner_index = 2 if responses[0].status_code == 200 else 3
     assert balance(b, winner_index) == 18_000
-    assert b.client.post('/api/bookings', headers=b.auth(winner_index), json=request(b, hour=4)).json()['detail'] == 'booking_existing_appointment'
+    later = data(b.client.post('/api/bookings', headers=b.auth(winner_index), json=request(b, hour=4)))
+    assert later['status'] == 'reserved' and balance(b, winner_index) == 10_800
     assert b.client.post('/api/bookings', headers=b.auth(5), json=request(b)).status_code == 403
 
 
@@ -216,6 +219,96 @@ def live(bookings, monkeypatch):
     return b
 
 
+def test_live_guest_can_hold_multiple_nonoverlapping_bookings_with_independent_wallet_entries(live):
+    b = live
+    offer(b, index=11)
+    headers = b.headers(4)
+    first_payload = request(b, host=108)
+    first = data(b.client.post('/api/bookings', headers=headers, json=first_payload))
+
+    # Check both sides of the interval and the live-only grace period, even
+    # when the same guest chooses a different host or another guest picks ours.
+    for guest_index, host, offset in ((4, 111, 7), (4, 111, -7), (9, 108, 7)):
+        response = b.client.post('/api/bookings', headers=b.headers(guest_index),
+                                 json=request(b, host=host, offset=offset))
+        assert response.status_code == 409 and response.json()['detail'] == 'booking_time_taken'
+    assert balance(b, 4) == 22_800 and balance(b, 9) == 30_000
+
+    # A 3-minute reservation and 5-minute grace block exactly 8 minutes.
+    second_payload = request(b, host=111, offset=8)
+    second = data(b.client.post('/api/bookings', headers=headers, json=second_payload))
+    third = data(b.client.post('/api/bookings', headers=headers, json=request(b, host=108, offset=16)))
+    assert data(b.client.post('/api/bookings', headers=headers, json=second_payload)) == second
+    rejected = b.client.post('/api/bookings', headers=headers, json=request(b, host=108, hour=4, minutes=5))
+    assert rejected.status_code == 409 and rejected.json()['detail'] == 'booking_insufficient_balance'
+    assert balance(b, 4) == 8_400
+    assert _wallet_ledger(b) == [(-7200,)] * 3
+
+    cancelled = data(b.client.post(f"/api/bookings/{second['id']}/cancel", headers=headers))
+    assert cancelled['refunded_diamonds'] == 7_200 and balance(b, 4) == 15_600
+    replacement = data(b.client.post('/api/bookings', headers=headers, json=request(b, host=111, offset=8)))
+    rows = data(b.client.get('/api/bookings', headers=headers))['bookings']
+    assert [(row['id'], row['status']) for row in rows] == [
+        (first['id'], 'reserved'), (replacement['id'], 'reserved'), (third['id'], 'reserved'),
+        (second['id'], 'cancelled'),
+    ]
+    assert _wallet_ledger(b) == [(-7200,), (-7200,), (-7200,), (7200,), (-7200,)]
+
+
+def test_concurrent_guest_overlap_across_different_live_hosts_only_reserves_one(live):
+    b = live
+    offer(b, index=11)
+
+    def reserve(host):
+        return b.client.post('/api/bookings', headers=b.headers(4), json=request(b, host=host))
+
+    with ThreadPoolExecutor(2) as workers:
+        responses = list(workers.map(reserve, (108, 111)))
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    assert next(r for r in responses if r.status_code == 409).json()['detail'] == 'booking_time_taken'
+    rows = data(b.client.get('/api/bookings', headers=b.headers(4)))['bookings']
+    assert len(rows) == 1 and balance(b, 4) == 22_800
+    assert _wallet_ledger(b) == [(-7200,)]
+
+
+def test_host_profile_books_only_eligible_hosts_and_shows_own_upcoming_orders(live):
+    b = live
+    offer(b, index=11)
+    with sqlite3.connect(b.path) as db:
+        db.execute("UPDATE app_users SET avatar='https://example.test/host.jpg' WHERE id=8")
+    headers = b.headers(4)
+    path = '/api/bookings/hosts/108'
+    upcoming = f'{path}/upcoming'
+
+    def host_data():
+        return data(b.client.get(path, headers=headers))
+
+    profile = host_data()
+    assert profile['can_book'] and not profile['has_upcoming'] and profile['balance'] == 30_000
+    assert profile['hosts'] == [{'user_id': 108, 'name': 'User 8', 'avatar': 'https://example.test/host.jpg',
+                                 'minute_price': 2400}]
+    assert data(b.client.get(path, headers=b.auth(4)))['hosts'] == []
+    assert data(b.client.get('/api/bookings/hosts/101', headers=headers))['hosts'] == []
+    first = data(b.client.post('/api/bookings', headers=headers, json=request(b, host=108)))
+    cancelled = data(b.client.post('/api/bookings', headers=headers, json=request(b, host=108, hour=4)))
+    data(b.client.post(f"/api/bookings/{cancelled['id']}/cancel", headers=headers))
+    data(b.client.post('/api/bookings', headers=headers, json=request(b, host=111, hour=5)))
+
+    assert host_data()['has_upcoming']
+    rows = data(b.client.get(upcoming, headers=headers))['bookings']
+    assert [row['id'] for row in rows] == [first['id']]
+    assert rows[0]['peer_user_id'] == 108 and rows[0]['peer_avatar'] == 'https://example.test/host.jpg'
+    assert data(b.client.get(upcoming, headers=b.headers(9)))['bookings'] == []
+    assert not data(b.client.get(path, headers=b.headers(9)))['has_upcoming']
+
+    offer(b, index=8, enabled=False)
+    profile = host_data()
+    assert not profile['can_book'] and not profile['hosts'] and profile['has_upcoming']
+    b.clock[0] = b.start + timedelta(seconds=1)
+    assert not host_data()['has_upcoming']
+    assert data(b.client.get(upcoming, headers=headers))['bookings'] == []
+
+
 def _book(b):
     return data(b.client.post('/api/bookings', headers=b.headers(4), json=request(b, host=108)))
 
@@ -232,6 +325,52 @@ def _wallet_ledger(b):
 def _earnings(b):
     with sqlite3.connect(b.path) as db:
         return db.execute('SELECT source_key, diamonds, usd_micros FROM host_earnings ORDER BY id').fetchall()
+
+
+@pytest.mark.parametrize('terminal_status', ['cancelled', 'forfeited', 'released'])
+def test_guest_can_delete_only_own_settled_history(live, terminal_status):
+    b = live
+    headers = b.headers(4)
+    avatar = 'https://example.test/host.jpg?size=96'
+    with sqlite3.connect(b.path) as db:
+        db.execute('UPDATE app_users SET avatar=? WHERE id=8', (avatar,))
+
+    order = _book(b)
+    order_path = f"/api/bookings/{order['id']}"
+    history_path = f'{order_path}/history'
+    active = data(b.client.get('/api/bookings', headers=headers))['bookings'][0]
+    assert (active['peer_user_id'], active['peer_avatar']) == (108, avatar)
+    pending_delete = b.client.delete(history_path, headers=headers)
+    assert pending_delete.status_code == 409 and pending_delete.json()['detail'] == 'booking_not_ended'
+
+    if terminal_status == 'released':
+        b.clock[0] = b.start + timedelta(minutes=6)
+        b.client.portal.call(b.logic.release_expired_appointments)
+    else:
+        if terminal_status == 'forfeited':
+            b.clock[0] = b.start - timedelta(minutes=1)
+        cancelled = data(b.client.post(f'{order_path}/cancel', headers=headers))
+        assert (cancelled['peer_user_id'], cancelled['peer_avatar']) == (108, avatar)
+
+    past = data(b.client.get('/api/bookings', headers=headers))['bookings'][0]
+    assert (past['status'], past['peer_avatar']) == (terminal_status, avatar)
+    assert b.client.delete(history_path, headers=b.headers(9)).status_code == 404
+    assert b.client.delete(history_path, headers=b.headers(8)).status_code == 403
+    other = data(b.client.post('/api/bookings', headers=headers, json=request(b, host=108, hour=6)))
+
+    def host_list():
+        return data(b.client.get('/api/host/bookings', headers=b.auth(8)))['bookings']
+
+    host_before = host_list()
+    detail_before = data(b.client.get(order_path, headers=headers))
+    wallet_before = (balance(b, 4), _wallet_ledger(b), _earnings(b))
+
+    assert data(b.client.delete(history_path, headers=headers)) is True
+    assert data(b.client.delete(history_path, headers=headers)) is True
+    assert [row['id'] for row in data(b.client.get('/api/bookings', headers=headers))['bookings']] == [other['id']]
+    assert host_list() == host_before
+    assert data(b.client.get(order_path, headers=headers)) == detail_before
+    assert (balance(b, 4), _wallet_ledger(b), _earnings(b)) == wallet_before
 
 
 def test_live_booking_defaults_on_and_renders_only_for_eligible_clients(live):
@@ -260,6 +399,69 @@ def test_live_booking_defaults_on_and_renders_only_for_eligible_clients(live):
     assert _wallet_ledger(b) == [(-7200,)] and _earnings(b) == [] and balance(b, 8) == 99
     assert b.client.post('/api/bookings', headers=b.headers(9), json=request(b, host=108, offset=4)).status_code == 409
     assert data(b.client.get('/api/host/bookings', headers=b.auth(8)))['bookings'][0]['peer_user_id'] == 104
+
+
+def test_appointment_reminder_is_one_session_bound_push_before_start(live, monkeypatch):
+    import asyncio
+    import httpx
+    from app import android_push, appointment_reminders
+
+    b = live
+    offer(b, index=11)
+    with sqlite3.connect(b.path) as db:
+        for index in (4, 8, 9, 11):
+            db.execute('UPDATE app_users SET firebase_token=? WHERE id=?', (f'token-{index}', index))
+        db.execute('UPDATE app_users SET nickname=? WHERE id=4', (' Guest\nName ',))
+    order = _book(b)
+    cancelled = data(b.client.post('/api/bookings', headers=b.headers(9), json=request(b, host=111)))
+    data(b.client.post(f"/api/bookings/{cancelled['id']}/cancel", headers=b.headers(9)))
+    busy = data(b.client.post('/api/bookings', headers=b.headers(9), json=request(b, host=111, offset=1)))
+    sandbox = data(b.client.post('/api/bookings', headers=b.headers(9), json=request(b, host=111, offset=10)))
+    with sqlite3.connect(b.path) as db:
+        db.execute("UPDATE host_appointments SET rtc_session_id='test-call' WHERE id=?", (busy['id'],))
+        db.execute('UPDATE host_appointments SET sandbox=true WHERE id=?', (sandbox['id'],))
+    messages = []
+
+    class PushClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, *, headers, json):
+            messages.append(json['message'])
+            return httpx.Response(200)
+
+    monkeypatch.setattr(appointment_reminders, 'now', lambda: b.clock[0])
+    monkeypatch.setattr(android_push, 'time', lambda: b.clock[0].timestamp())
+    monkeypatch.setattr(android_push, 'project_id', lambda: 'fixture')
+    monkeypatch.setattr(android_push, '_access_token', lambda: 'Bearer fixture')
+    monkeypatch.setattr(android_push.httpx, 'AsyncClient', PushClient)
+
+    async def scan_twice():
+        await asyncio.gather(*(appointment_reminders.remind_upcoming_appointments() for _ in range(2)))
+
+    b.clock[0] = b.start - timedelta(minutes=5, seconds=1)
+    b.client.portal.call(scan_twice)
+    assert not messages
+    b.clock[0] = b.start - timedelta(minutes=5)
+    b.client.portal.call(scan_twice)
+    b.clock[0] += timedelta(minutes=2)
+    b.client.portal.call(scan_twice)
+    b.clock[0] = b.start + timedelta(minutes=6)
+    b.client.portal.call(scan_twice)
+    assert messages == [{
+        'token': 'token-8',
+        'android': {'ttl': '300s', 'priority': 'high'},
+        'data': {'kind': 'booking_reminder', 'booking': order['id'], 'guest_name': 'Guest Name',
+                 'account': '108', 'session': 'bookings-sid', 'expires_at': str(int(b.start.timestamp()))},
+    }]
+    assert _detail(b, order, 8)['status'] == 'reserved'
+    assert _wallet_ledger(b) == [(-7200,)] and _earnings(b) == []
 
 
 @pytest.mark.parametrize('event,expected,net', [
@@ -395,10 +597,196 @@ def test_legacy_appointment_migration_keeps_existing_holds_sandboxed(bookings):
             db.execute(text("INSERT INTO host_appointments VALUES ('legacy', 42)"))
             _upgrade_host_appointments(db)
             _upgrade_host_appointments(db)
-            row = db.execute(text('SELECT sandbox, hold_transaction_id, charged_diamonds, rtc_session_id '
+            row = db.execute(text('SELECT sandbox, hold_transaction_id, charged_diamonds, rtc_session_id, '
+                                  'guest_history_hidden, host_reminder_claimed_at '
                                   'FROM host_appointments')).one()
-            assert row == (True, 42, None, None)
+            assert row == (True, 42, None, None, False, None)
             assert any(index['name'] == 'ix_host_appointments_rtc_session' and index['unique']
                        for index in inspect(db).get_indexes('host_appointments'))
     finally:
         engine.dispose()
+
+
+def _book_automatically(b, *, payload=None):
+    return data(b.client.post('/api/bookings', headers={**b.headers(4), 'X-Booking-Attendance': 'automatic'},
+                              json=payload or request(b, host=108)))
+
+
+def _detail(b, row, index):
+    return data(b.client.get(f"/api/bookings/{row['id']}", headers=b.headers(index)))
+
+
+def test_confirmed_appointment_creates_one_chat_card_as_the_guest(live, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.models import ChatMessage
+    from app.models.message import MSG_TYPES
+    from sqlalchemy import select
+
+    b = live
+    deliver = AsyncMock()
+    monkeypatch.setattr(b.logic, 'deliver_pending_chat_messages', deliver)
+    payload = request(b, host=108)
+    row = _book_automatically(b, payload=payload)
+    assert _book_automatically(b, payload=payload)['id'] == row['id']
+    assert b.client.post('/api/bookings', headers=b.headers(4), json=request(b, host=108, offset=1)).status_code == 409
+
+    async def stored():
+        async with b.sessions() as db:
+            return (await db.scalars(select(ChatMessage))).one()
+
+    message = b.client.portal.call(stored)
+    assert (message.sender_id, message.receiver_id, message.msg_type, message.replay_on_reconnect) == (104, 108, 'appointment', True)
+    assert message.msg_type not in MSG_TYPES
+    assert message.to_dict()['type'] == 'text'  # An older client still receives a readable notification.
+    assert message.to_dict()['appointment'] == {'id': row['id'], 'starts_at': row['starts_at'], 'minutes': 3}
+    deliver.assert_awaited_once_with(108, message_id=message.id)
+    assert _detail(b, row, 8)['for_host'] is True
+    assert _detail(b, row, 4)['for_host'] is False
+    assert b.client.get(f"/api/bookings/{row['id']}", headers=b.headers(9)).status_code == 404
+    data(b.client.post(f"/api/bookings/{row['id']}/cancel", headers=b.headers(8)))
+    assert _detail(b, row, 4)['status'] == 'cancelled'
+
+
+@pytest.mark.parametrize('event', ['full', 'late', 'reconnect', 'stale_final', 'rtc_outage', 'other_call'])
+def test_automatic_attendance_charges_only_with_continuous_current_evidence(live, monkeypatch, event):
+    from app.models.call_audit import CallAudit
+
+    b = live
+    row = _book_automatically(b)
+    monkeypatch.setattr(b.logic.ws_manager, 'online_user_ids', lambda: set(b.online))
+    presence = {'key': 'foreground-1', 'at': None}
+    monkeypatch.setattr(b.logic.ws_manager, 'foreground_evidence',
+                        lambda uid, _: (presence['key'], presence['at']) if uid == 108 and presence['at'] is not None else None)
+
+    async def healthy():
+        return b.provider[0]
+
+    if event == 'other_call':
+        async def add_call():
+            async with b.sessions.begin() as db:
+                t = b.start.replace(tzinfo=None) + timedelta(seconds=103)
+                db.add(CallAudit(user_id=109, anchor_id=108, call_type='real', dialed_by='user',
+                                 dialed_at=t, ended_at=t + timedelta(seconds=1)))
+        b.client.portal.call(add_call)
+
+    for sec in range(-10, 301, 10):
+        b.clock[0] = b.start + timedelta(seconds=sec)
+        if event == 'late' and sec <= 0:
+            continue
+        if event == 'rtc_outage':
+            b.provider[0] = sec != 120
+        if event == 'reconnect' and sec == 120:
+            presence['key'] = 'foreground-2'
+        if event != 'stale_final' or sec < 300:
+            presence['at'] = b.clock[0].timestamp()
+        b.client.portal.call(b.logic.observe_automatic_appointments, healthy)
+
+    if event == 'stale_final':
+        assert _detail(b, row, 4)['attendance'] == 'settling'
+    b.clock[0] += timedelta(seconds=b.logic.AUTO_FINAL_GRACE)
+    b.client.portal.call(b.logic.release_expired_appointments)
+    b.client.portal.call(b.logic.release_expired_appointments)
+    result = _detail(b, row, 4)
+    charge = 7200 if event == 'full' else 0
+    assert result['resolution'] == ('guest_no_show' if charge else 'no_evidence')
+    assert (result['charged_diamonds'], result['refunded_diamonds']) == (charge, 7200 - charge)
+    assert balance(b, 4) == 30_000 - charge
+    assert _wallet_ledger(b) == ([(-7200,)] if charge else [(-7200,), (7200,)])
+
+
+def test_guest_calls_without_ready_and_unanswered_call_refunds(live, monkeypatch):
+    from app.realtime_billing import RealtimeMeter
+
+    b = live
+    monkeypatch.setattr(b.logic.ws_manager, 'foreground_evidence',
+                        lambda uid, _: ('foreground', b.clock[0].timestamp()) if uid in b.online else None)
+    row = _book_automatically(b)
+    b.clock[0] = b.start - timedelta(minutes=4)
+    assert _detail(b, row, 8)['attendance'] == 'waiting_guest'
+    assert _detail(b, row, 4)['attendance'] == 'scheduled'
+    b.clock[0] = b.start
+    b.online.pop(108)
+    assert _detail(b, row, 4)['attendance'] == 'host_offline'
+    b.online[108] = 'late-host'
+    with sqlite3.connect(b.path) as db:
+        db.execute('UPDATE app_users SET do_not_disturb_until=? WHERE id=8', (int(b.start.timestamp()) + 120,))
+    assert _detail(b, row, 4)['attendance'] == 'host_busy'
+    b.clock[0] += timedelta(seconds=120)
+    assert _detail(b, row, 4)['attendance'] == 'call'
+
+    async def rtc():
+        call = SimpleNamespace(id=uuid4().hex, appointment_id=row['id'], payer_id=104,
+                               caller=104, callee=108, is_match=False, price=0,
+                               expected_sessions=('bookings-sid', 'bookings-sid'))
+        meter = RealtimeMeter(b.sessions)
+        assert await meter.reserve(call) is not False
+        assert call.price == 2400
+        await meter.finish(call.id, b.clock[0].replace(tzinfo=None), reason='no_answer', booking_media_seconds=0)
+
+    b.client.portal.call(rtc)
+    assert _detail(b, row, 4)['refunded_diamonds'] == 7200
+    assert _earnings(b) == []
+
+
+def test_background_android_booked_host_is_callable_but_not_wait_proof(live, monkeypatch):
+    from app.realtime_billing import RealtimeMeter
+
+    b = live
+    row = _book_automatically(b)
+    b.clock[0] = b.start
+    b.online[108] = 'android-host'
+    monkeypatch.setattr(b.logic.ws_manager, 'foreground_evidence', lambda *_: None)
+    assert _detail(b, row, 4)['attendance'] == 'host_offline'  # iOS / old build: unchanged
+    monkeypatch.setattr(b.logic.ws_manager, 'has_android_call_alerts', lambda user, _: user == 108)
+    assert _detail(b, row, 4)['attendance'] == 'call'
+    assert _detail(b, row, 8)['attendance'] == 'waiting_guest'  # not the earnings countdown
+
+    async def rtc():
+        call = SimpleNamespace(id=uuid4().hex, appointment_id=row['id'], payer_id=104,
+                               caller=104, callee=108, is_match=False, price=0,
+                               expected_sessions=('bookings-sid', 'bookings-sid'))
+        meter = RealtimeMeter(b.sessions)
+        assert await meter.reserve(call) is not False
+        await meter.finish(call.id, b.clock[0].replace(tzinfo=None), reason='no_answer', booking_media_seconds=0)
+
+    b.client.portal.call(rtc)
+    assert _detail(b, row, 4)['refunded_diamonds'] == 7200
+    assert _earnings(b) == []
+
+
+def test_foreground_wait_proof_is_distinct_from_socket_presence(bookings, monkeypatch):
+    from app import ws_manager as socket_module
+
+    clock = [1000]
+    monkeypatch.setattr(socket_module, 'time', lambda: clock[0])
+
+    async def exercise():
+        manager = socket_module.WSManager()
+        ws = object()
+        await manager.connect(108, ws, 'active')
+        assert manager.foreground_evidence(108, 'active') is None
+        manager.observe_foreground(108, 'stale', ws, 'start')
+        assert manager.foreground_evidence(108, 'active') is None
+        manager.enable_android_call_alerts(108, 'stale', ws)
+        assert not manager.has_android_call_alerts(108, 'active')
+        manager.enable_android_call_alerts(108, 'active', ws)
+        manager.observe_foreground(108, 'active', ws, 'start')
+        original_key, timestamp = manager.foreground_evidence(108, 'active')
+        assert timestamp == 1000
+        clock[0] += 30
+        manager.observe_foreground(108, 'active', ws, 'pulse')
+        assert manager.foreground_evidence(108, 'active') == (original_key, clock[0])
+        clock[0] += 36
+        assert manager.is_session_online(108, 'active')
+        assert manager.foreground_evidence(108, 'active') is None
+        manager.observe_foreground(108, 'active', ws, 'pulse')
+        assert manager.foreground_evidence(108, 'active')[0] != original_key
+        manager.observe_foreground(108, 'active', ws, 'stop')
+        assert manager.has_android_call_alerts(108, 'active')
+        assert manager.foreground_evidence(108, 'active') is None
+        manager.observe_foreground(108, 'active', ws, 'start')
+        await manager.disconnect(108, ws)
+        assert not manager.has_android_call_alerts(108, 'active')
+        assert manager.foreground_evidence(108, 'active') is None
+
+    bookings.client.portal.call(exercise)

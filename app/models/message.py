@@ -9,6 +9,7 @@ from sqlalchemy import Boolean, Column, Integer, String, Text, false
 from app.database import Base
 from app.media_playback import public_asset_url
 
+APPOINTMENT_MESSAGE = "appointment"  # Server-generated only.
 MSG_TYPES = ("text", "image", "video", "gift", "gift_request")
 
 
@@ -36,6 +37,13 @@ class ChatMessage(Base):
         except (TypeError, ValueError):
             return self.content
 
+    def appointment_preview(self):
+        content = self.content_data()
+        if not isinstance(content, dict) or not isinstance(content.get('starts_at'), str):
+            return 'Video call booked'
+        start = content['starts_at'][:16].replace('T', ' ')
+        return f"Video call booked · {start} UTC · {content.get('minutes', 0)} min"
+
     def to_dict(self):
         content = self.content_data()
         if isinstance(content, dict):
@@ -45,10 +53,14 @@ class ChatMessage(Base):
             for field in fields:
                 if isinstance(content.get(field), str):
                     content[field] = public_asset_url(content[field])
+        # Old apps render a text fallback. Updated apps recognize the
+        # server-only typed payload, including in replay and chat history.
+        appointment = self.msg_type == APPOINTMENT_MESSAGE
         return {
+            **({'appointment': content} if appointment and isinstance(content, dict) else {}),
             "id": self.msg_no,
             "sequence": self.id,
-            "type": self.msg_type,
-            "content": content,
+            "type": "text" if appointment else self.msg_type,
+            "content": self.appointment_preview() if appointment else content,
             "timestamp": self.created_time,
         }

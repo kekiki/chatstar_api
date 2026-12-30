@@ -634,6 +634,12 @@ async def _handle_ws_action(user_id: int, raw: str, websocket: WebSocket | None 
         data = frame.get("data")
         phase = data.get("phase") if isinstance(data, dict) else None
         if phase in ("start", "pulse", "stop"):
+            if websocket is not None:
+                # Foreground connection evidence is also used for booked calls;
+                # task reward eligibility is checked independently below.
+                if data.get('android_call_alerts') is True:
+                    ws_manager.enable_android_call_alerts(user_id, session_id, websocket)
+                ws_manager.observe_foreground(user_id, session_id, websocket, phase)
             await online_clock.observe(user_id, session_id, phase)
         return None
     if action == "subscribe_presence" and websocket is not None:

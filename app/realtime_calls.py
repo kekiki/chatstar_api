@@ -281,7 +281,9 @@ class RealtimeCalls:
                      device: str, config: LiveKitConfig, *, payer_id: int, price: int = 0,
                      is_match: bool = False, caller_media_receipt: bool = False, allow_push: bool = False,
                      expected_sessions: tuple[str | None, str | None] | None = None,
-                     card_income_supported: bool = False, appointment_id: str | None = None) -> dict:
+                     card_income_supported: bool = False, appointment_id: str | None = None,
+                     caller_age: int | None = None, caller_country: str = '',
+                     android_call_alerts: bool = False, background_alert: bool = False) -> dict:
         if caller in self.active or callee in self.active:
             return {'state': 'busy'}
         call = RealtimeCall(uuid4().hex, caller, callee, caller_name, caller_avatar,
@@ -301,15 +303,22 @@ class RealtimeCalls:
             raise
         if call.state != 'ringing':
             return self.snapshot(call, caller, device)
+        expires_at = int(time.time() + max(0, call.expires - asyncio.get_running_loop().time()))
         invitation = {
             'call_id': call.id, 'state': 'ringing', 'caller_id': caller,
             'caller_name': caller_name, 'caller_avatar': caller_avatar, 'billing_version': BILLING_VERSION,
         }
+        if android_call_alerts:
+            invitation.update(caller_age=caller_age, caller_country=caller_country, expires_at=expires_at)
         if callee == call.payer:
             invitation['offer'] = {'call_price': call.price, 'is_match': call.is_match}
         delivered = await self._emit(callee, invitation)
-        if not delivered and allow_push and self.push_invite and call.state == 'ringing':
-            expires_at = int(time.time() + max(0, call.expires - asyncio.get_running_loop().time()))
+        if delivered and background_alert and self.push_invite and call.state == 'ringing':
+            # Android may suspend Dart while the WebSocket is still registered.
+            # Send a redundant alert without making the dial wait on FCM.
+            call.pushed_until = expires_at
+            self._spawn(self.push_invite(callee, caller, call.id, expires_at))
+        if not delivered and (allow_push or background_alert) and self.push_invite and call.state == 'ringing':
             try:
                 delivered = await asyncio.wait_for(self.push_invite(callee, caller, call.id, expires_at), timeout=4)
             except TimeoutError:
@@ -449,6 +458,11 @@ class RealtimeCalls:
         self._schedule(call, config)
         self._publish(call)
         call.billing_task = self._spawn(self._bill(call, config))
+
+    def decline(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig) -> None:
+        # A stale system button cannot end a call already answered on any device.
+        if user == call.callee and self.snapshot(call, user, device)['state'] == 'ringing':
+            self.end(call, user, device, config, end_reason='manual')
 
     def end(self, call: RealtimeCall, user: int, device: str, config: LiveKitConfig,
             *, end_reason: str | None = None) -> None:

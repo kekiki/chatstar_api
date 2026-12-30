@@ -181,7 +181,8 @@ def _upgrade_call_billing(sync_conn):
                                   'card_income_supported': 'BOOLEAN NOT NULL DEFAULT FALSE',
                                   'card_income_enabled': 'BOOLEAN NOT NULL DEFAULT FALSE'},
         'simulated_call_billing': {'first_income_credited': 'BOOLEAN NOT NULL DEFAULT FALSE'},
-        'call_audits': {'is_match': 'BOOLEAN', 'tracks_assets': 'BOOLEAN NOT NULL DEFAULT FALSE'},
+        'call_audits': {'is_match': 'BOOLEAN', 'tracks_assets': 'BOOLEAN NOT NULL DEFAULT FALSE',
+                        'connection_ms': 'INTEGER'},
         'app_calls': {'legacy_first_diamond_charge': 'INTEGER', 'legacy_call_price': 'INTEGER',
                       'legacy_paid_until': 'TIMESTAMP', 'legacy_income_credited': 'INTEGER NOT NULL DEFAULT 0',
                       'host_wallet_income_disabled': 'BOOLEAN NOT NULL DEFAULT FALSE'},
@@ -529,6 +530,9 @@ def _upgrade_host_appointments(sync_conn):
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
     for name, definition in {
         'sandbox': 'BOOLEAN NOT NULL DEFAULT TRUE',
+        'automatic_attendance': 'BOOLEAN NOT NULL DEFAULT FALSE',
+        'guest_history_hidden': 'BOOLEAN NOT NULL DEFAULT FALSE',
+        'host_reminder_claimed_at': 'BIGINT',
         'guest_wait_since': 'BIGINT', 'guest_seen_at': 'BIGINT',
         'host_wait_since': 'BIGINT', 'host_seen_at': 'BIGINT',
         'guest_presence_key': 'VARCHAR(128)', 'host_presence_key': 'VARCHAR(128)',

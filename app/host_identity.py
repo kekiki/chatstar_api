@@ -28,9 +28,10 @@ async def hosting_binding(db, user):
 
 
 async def login_binding(db, user):
+    # Login may have already read this row while resolving a historical host number.
     return await db.scalar(select(HostApplication).where(
         HostApplication.account_id == user.id, HostApplication.user_id == user.user_id,
-        HostApplication.host_account_id.is_not(None)))
+        HostApplication.host_account_id.is_not(None)).execution_options(populate_existing=True))
 
 
 async def identity_flags(db, user):

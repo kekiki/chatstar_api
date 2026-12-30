@@ -29,7 +29,7 @@ from app.profile_languages import PROFILE_LANGUAGES
 from app.routers.acquisition import enroll as enroll_acquisition
 from app.schemas import GoogleUserInfo, UserAgent, PasswordLoginRequest
 from app.security import create_token, verify_password
-from app.security.android_restore import invalid_proof, revoke_restore_key
+from app.security.android_restore import invalid_proof, locked_user, revoke_restore_key
 from app.security.identity_session import clear_identity_sessions, lock_identity_session, lock_login_pair
 from app.security.client_ip import ip_list_keys, login_client_ip
 from app.security.device_login import (
@@ -280,7 +280,8 @@ async def _update_login_review(request: Request, db: AsyncSession, source: Login
 
 async def _login_response(request: Request, db: AsyncSession, source: LoginSource, owner: User,
                           background_tasks: BackgroundTasks, method: str, *, registered: bool = False,
-                          restored: bool = False):
+                          restored: bool = False, requested_host: tuple[int, int] | None = None,
+                          device_digest: str | None = None):
     host = None
     target = owner
     if not registered:
@@ -294,8 +295,6 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
             # session can live on either side of the pair.
             if not owner.login_session_id and not (host and host.login_session_id):
                 raise invalid_proof()
-        else:
-            await revoke_restore_key(db, owner.id)
 
         await _update_login_review(request, db, source, owner)
         target = owner
@@ -303,6 +302,12 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
                 and not (owner.is_anchor or owner.is_review or host.is_review)):
             await _check_login_user(db, host.user_id)
             target = host
+        if requested_host is not None and (target is owner or (target.id, target.user_id) != requested_host):
+            raise HTTPException(401, "Host sign-in is unavailable")
+        if method == "password":
+            await bind_verified_account(db, owner, source.device_id, device_digest)
+        if not restored:
+            await revoke_restore_key(db, owner.id)
 
     # Store with the login account even if the session opens as the linked host.
     record_client_app_version(owner, request.headers.get("user-agent", ""))
@@ -411,20 +416,27 @@ async def login_guest(
     else:
         await _check_login_user(db, user.user_id)
         if not matches_local_credential(user, digest):
-            if user.password or has_google_identity(user):
-                # A reported device ID cannot recover an account with a password or Google identity.
-                raise HTTPException(409, RECOVERY_REQUIRED)
-            if user.login_device_credential_digest:
-                if digest is None:
+            if digest is None:
+                if user.password or has_google_identity(user):
+                    # Legacy clients do not have a device credential. Keep the
+                    # password/Google recovery path for them instead of making
+                    # the device-id alone a silent account sign-in.
+                    raise HTTPException(409, RECOVERY_REQUIRED)
+                if user.login_device_credential_digest:
                     raise HTTPException(409, GUEST_UPDATE_REQUIRED)
-                # Pure guests use the reported device ID as a recovery fallback.
-                # The new credential is enrolled in the same transaction as the session.
-                recovered_user_id = user.user_id
+            # A current client supplied an installation credential. Re-enroll
+            # it even when the account also has a password or Google identity;
+            # those accounts must not lose the one-click path after an app-data
+            # restore or credential rotation.
+            # The new credential is enrolled in the same transaction as the
+            # session, and default_account already restricted this to the
+            # account selected for this device.
+            recovered_user_id = user.user_id
     bind_default(user, source.device_id, digest)
     await db.flush()
     result = await _login_response(request, db, source, user, background_tasks, "guest", registered=registered)
     if recovered_user_id is not None:
-        log_event(logger, logging.INFO, "auth.guest_credential_reenrolled", user_id=recovered_user_id)
+        log_event(logger, logging.INFO, "auth.device_credential_reenrolled", user_id=recovered_user_id)
     return result
 
 
@@ -434,15 +446,25 @@ async def login_password(request: Request, data: PasswordLoginRequest, backgroun
     await lock_device_login(db, _device_id(request))
     source = await _login_source(request, db)
     digest = credential_digest(request.headers)
-    user = await db.scalar(select(User).where(User.user_id == data.user_id).with_for_update())
-    if user is None:
+    requested = await db.scalar(select(User).where(User.user_id == data.user_id))
+    if requested is None:
         raise HTTPException(401, "User not found")
-    if not user.password or not verify_password(data.password, user.password):
+    binding = await hosting_binding(db, requested)
+    requested_host = None
+    if binding is not None:
+        # A historical host number is an alias for the original account's
+        # password. Lock the credential owner before locking the host row.
+        requested_host = (requested.id, data.user_id)
+        owner = await db.get(User, binding.account_id, with_for_update=True, populate_existing=True)
+        if owner is None or owner.user_id != binding.user_id:
+            raise HTTPException(401, "Invalid password")
+    else:
+        owner = await locked_user(db, data.user_id)
+    if owner is None or not owner.password or not verify_password(data.password, owner.password):
         raise HTTPException(401, "Invalid password")
 
-    await bind_verified_account(db, user, source.device_id, digest)
-    await db.flush()
-    return await _login_response(request, db, source, user, background_tasks, "password")
+    return await _login_response(request, db, source, owner, background_tasks, "password",
+                                 requested_host=requested_host, device_digest=digest)
 
 
 @router.post('/auth/switchIdentity', include_in_schema=False)

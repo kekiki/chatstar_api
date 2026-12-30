@@ -1003,7 +1003,8 @@ def test_billing_schema_migration_preserves_existing_calls(environment):
             assert db.execute(text('SELECT call_id, first_income_credited FROM simulated_call_billing')).one() == (1, False)
             assert db.execute(text('SELECT id, legacy_first_diamond_charge, host_wallet_income_disabled '
                                    'FROM app_calls')).one() == (1, None, False)
-            assert db.execute(text('SELECT id, is_match, tracks_assets FROM call_audits')).one() == (1, None, False)
+            assert db.execute(text('SELECT id, is_match, tracks_assets, connection_ms '
+                                   'FROM call_audits')).one() == (1, None, False, None)
     finally:
         engine.dispose()
 

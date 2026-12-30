@@ -22,6 +22,7 @@ class CallAudit(Base):
     end_reason = Column(String(64), index=True)
     ended_at = Column(DateTime)
     duration_seconds = Column(Integer)
+    connection_ms = Column(Integer)  # Caller request to first visible remote video frame.
 
     def finish(self, *, reason, ended_at, duration_seconds, ended_by=None):
         self.end_reason = reason

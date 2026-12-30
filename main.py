@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import models
+from app.appointment_reminders import monitor_appointment_reminders
 from app.chat_delivery import monitor_online_system_messages
 from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
@@ -55,8 +56,9 @@ async def lifespan(app: FastAPI):
         app.state.livekit_http = client
         tasks = [asyncio.create_task(monitor()) for monitor in (
             ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime, monitor_host_settlements,
-            monitor_online_system_messages, monitor_upload_deletions, monitor_appointments,
+            monitor_online_system_messages, monitor_upload_deletions, monitor_appointment_reminders,
         )]
+        tasks.append(asyncio.create_task(monitor_appointments(lambda: host_appointments.rtc_healthy(client))))
         try:
             try:
                 settings = realtime_calls.load_config(client)

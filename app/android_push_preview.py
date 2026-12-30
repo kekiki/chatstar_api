@@ -13,10 +13,14 @@ def _short_preview(value: str, limit: int) -> str:
     return value if len(value) <= limit else value[:limit - 1].rstrip() + '…'
 
 
+def safe_notification_name(nickname: str) -> str:
+    return _short_preview(nickname, 60)
+
+
 def preview_fields(nickname: str, kind: str, content: str) -> dict[str, str]:
     if kind not in ('text', 'image', 'video', 'gift'):
         return {}
-    title = _short_preview(nickname, 60)
+    title = safe_notification_name(nickname)
     summary = _short_preview(content, 120) if kind == 'text' else ''
     return {
         'preview_type': kind,

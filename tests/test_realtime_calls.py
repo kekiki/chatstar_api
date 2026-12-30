@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -157,6 +158,62 @@ def test_update_counts_validated_actions_without_changing_responses(signaling, m
     assert counts == {'status': 1, 'join': 1}
 
 
+def test_connection_report_is_caller_device_only_and_preserves_first_measurement(signaling):
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models import CallAudit
+    from app.routers import realtime_calls as routes
+
+    app, store, *_ = signaling
+    caller_device = uuid4()
+    call_id = uuid4().hex
+    url = f'/api/call/realtime/{call_id}/connection'
+    call = SimpleNamespace(id=call_id, caller=1, callee=2, devices={1: caller_device.hex},
+                           payment=None, state='ringing')
+    store.calls[call_id] = call
+
+    async def scenario():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        db_sessions = async_sessionmaker(engine)
+
+        async def db_override():
+            async with db_sessions.begin() as db:
+                yield db
+
+        app.dependency_overrides[routes.get_db] = db_override
+        app.dependency_overrides[routes.current_user] = app.dependency_overrides[routes.current_user_readonly]
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(CallAudit.__table__.create)
+            async with db_sessions.begin() as db:
+                db.add(CallAudit(rtc_session_id=call_id, user_id=1, anchor_id=2, call_type='real',
+                                 dialed_by='user', dialed_at=datetime(2026, 12, 1), duration_seconds=7))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+                async def report(value, auth):
+                    return (await client.post(url, json={'connection_ms': value}, headers=auth)).status_code
+
+                caller = headers(1, caller_device)
+                assert await report(1523, {'X-ChatStar-Call-Client': caller_device.hex}) == 401
+                assert await report(1523, caller) == 409
+                call.payment = object()
+                call.state = 'ended'  # report may race a quick hangup
+                for invalid in (-1, 0, 300001, 1.5, '1523', True):
+                    assert await report(invalid, caller) == 422
+                for unauthorized in (headers(1), headers(2), headers(3)):
+                    assert await report(999, unauthorized) == 404
+                assert await report(1523, caller) == 204
+                assert await report(8245, caller) == 204
+            async with db_sessions() as db:
+                audit = await db.scalar(select(CallAudit))
+                assert audit.connection_ms == 1523
+                assert audit.duration_seconds == 7
+        finally:
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
 def test_direct_invite_does_not_ring_peer_in_do_not_disturb(signaling):
     from time import time
 
@@ -278,6 +335,7 @@ def test_accept_join_and_hangup_are_limited_to_the_two_selected_clients(signalin
             assert (await update(other_callee_device, 'accept')).json()['data']['state'] == 'handled_elsewhere'
             assert 'token' not in (await update(other_callee_device, 'join')).json()['data']
             assert (await update(other_callee_device, 'end')).json()['data']['state'] == 'handled_elsewhere'
+            assert (await update(callee, 'decline')).json()['data']['state'] == 'accepted'
 
             for uid, device in ((1, caller), (2, callee)):
                 joined = await update(device, 'join')
@@ -489,6 +547,44 @@ def test_direct_receipt_reply_does_not_depend_on_ws_or_status(signaling, monkeyp
     assert len(replies) == (2 if outcome in ('open', 'invalid_tracks') else 1)
     assert all(record.event_fields['outcome'] == ('terminal' if outcome in ('hangup', 'invalid_tracks') else outcome)
                for record in replies)
+
+
+def test_background_android_can_receive_and_decline_a_live_socket_call(signaling, monkeypatch):
+    from app.routers import realtime_calls as routes
+
+    app, store, delivered, _, _ = signaling
+    monkeypatch.setattr(routes.ws_manager, 'has_android_call_alerts', lambda uid, sid: (uid, sid) == (2, 'callee'))
+    monkeypatch.setattr(routes.ws_manager, 'foreground_evidence', lambda *_: None)
+    store.push_invite = AsyncMock(return_value=True)
+    store.push_cancel = AsyncMock(return_value=True)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            caller, host = headers(1), headers(2)
+            path = '/api/call/realtime'
+            invitation = (await client.post(path, headers=caller,
+                                            json={'peer_id': 2, 'billing_version': 3})).json()['data']
+            assert invitation['state'] == 'ringing'
+            call_id = invitation['call_id']
+            packet = delivered.await_args.args[-1]
+            assert packet['call_id'] == call_id and packet['caller_name'] == 'Caller'
+            assert 'caller_age' in packet and 'caller_country' in packet
+            assert 'token' not in packet
+            await asyncio.gather(*list(store.tasks))
+            store.push_invite.assert_awaited_once_with(2, 1, call_id, packet['expires_at'])
+
+            async def decline(client_headers):
+                return await client.post(f'{path}/{call_id}', headers=client_headers,
+                                         json={'action': 'decline', 'billing_version': 3})
+
+            assert (await decline(headers(3))).status_code == 404
+            assert (await decline(caller)).json()['data']['state'] == 'ringing'
+            assert (await decline(host)).json()['data']['state'] == 'rejected'
+            await asyncio.gather(*list(store.tasks))
+            store.push_cancel.assert_awaited_once_with(2, call_id, packet['expires_at'])
+            store.meter.open.assert_not_awaited()
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize('socket_online', [False, True], ids=['push-only', 'disconnect-race'])

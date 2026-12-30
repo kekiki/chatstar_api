@@ -4,6 +4,7 @@ WebSocket connection manager for chat messages and notifications.
 import asyncio
 import json
 import logging
+from time import time
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ WS_EVENT_USER_BE_FOLLOWED = 'ws_event_user_be_followed' #用户被关注
 WS_EVENT_USER_BE_LIKED = 'ws_event_user_be_liked' #用户被点赞
 WS_EVENT_USER_SOCIAL_COUNTS_CHANGED = 'ws_event_user_social_counts_changed'
 WS_SESSION_REPLACED = 4409
+FOREGROUND_TTL = 35  # Clients pulse every 30 seconds while resumed.
 
 
 class WSManager:
@@ -32,6 +34,8 @@ class WSManager:
     def __init__(self):
         self._connections: dict[int, dict[WebSocket, str]] = {}
         self._presence_keys: dict[tuple[int, str], str] = {}
+        self._foreground: dict[WebSocket, tuple[str, float]] = {}
+        self._android_call_alerts: set[WebSocket] = set()
         self._lock = asyncio.Lock()
 
     async def connect(self, user_id: int, websocket: WebSocket, session_id: str) -> None:
@@ -43,6 +47,8 @@ class WSManager:
         from app.presence_subscriptions import presence_subscriptions
         presence_subscriptions.discard(websocket)
         async with self._lock:
+            self._foreground.pop(websocket, None)
+            self._android_call_alerts.discard(websocket)
             sockets = self._connections.get(user_id)
             if sockets:
                 sid = sockets.pop(websocket, None)
@@ -63,6 +69,32 @@ class WSManager:
     def session_presence_key(self, user_id: int, session_id: str | None) -> str | None:
         return self._presence_keys.get((user_id, session_id)) if session_id else None
 
+    def enable_android_call_alerts(self, user_id: int, session_id: str, websocket: WebSocket) -> None:
+        if self.is_connected(user_id, websocket, session_id):
+            self._android_call_alerts.add(websocket)
+
+    def has_android_call_alerts(self, user_id: int, session_id: str | None) -> bool:
+        return bool(session_id and any(sid == session_id and ws in self._android_call_alerts
+                                       for ws, sid in self._connections.get(user_id, {}).items()))
+
+    def observe_foreground(self, user_id: int, session_id: str, websocket: WebSocket, phase: str) -> None:
+        if not self.is_connected(user_id, websocket, session_id):
+            return
+        if phase == 'stop':
+            self._foreground.pop(websocket, None)
+            return
+        at = time()
+        previous = self._foreground.get(websocket)
+        uninterrupted = previous and 0 <= at - previous[1] <= FOREGROUND_TTL and phase == 'pulse'
+        self._foreground[websocket] = (previous[0] if uninterrupted else uuid4().hex, at)
+
+    def foreground_evidence(self, user_id: int, session_id: str | None) -> tuple[str, float] | None:
+        at = time()
+        samples = (self._foreground[ws] for ws, sid in self._connections.get(user_id, {}).items()
+                   if sid == session_id and ws in self._foreground)
+        return max((point for point in samples if 0 <= at - point[1] <= FOREGROUND_TTL),
+                   key=lambda point: point[1], default=None)
+
     def online_user_ids(self) -> set[int]:
         return set(self._connections)
 
@@ -74,6 +106,8 @@ class WSManager:
                 return
             revoked = [ws for ws, sid in sockets.items() if sid == session_id]
             for ws in revoked:
+                self._foreground.pop(ws, None)
+                self._android_call_alerts.discard(ws)
                 sockets.pop(ws)
             if not sockets:
                 self._connections.pop(user_id)

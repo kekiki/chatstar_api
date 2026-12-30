@@ -1,5 +1,5 @@
 """Confirmed booking records, separate from the old open-slot preview."""
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Index, Integer, String, UniqueConstraint, true
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Column, ForeignKey, Index, Integer, String, UniqueConstraint, false, true
 
 from app.database import Base
 
@@ -33,6 +33,9 @@ class HostAppointment(Base):
     refund_transaction_id = Column(Integer, ForeignKey('app_transactions.id'), unique=True)
     # Existing appointments were all sandbox orders. Never upgrade them to real earnings.
     sandbox = Column(Boolean, nullable=False, server_default=true())
+    automatic_attendance = Column(Boolean, nullable=False, server_default=false())
+    guest_history_hidden = Column(Boolean, nullable=False, server_default=false())
+    host_reminder_claimed_at = Column(BigInteger)
     guest_wait_since = Column(BigInteger)
     guest_seen_at = Column(BigInteger)
     guest_presence_key = Column(String(128))

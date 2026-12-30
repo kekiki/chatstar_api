@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 
 from app import android_push_preview, database
 from app.logging_config import log_event
+from app.media_playback import managed_object_key, r2_public_url
 from app.models import User
 from app.models.user_block import UserBlock
 
@@ -74,6 +75,22 @@ async def _send(user_id: int, kind: str, payload: dict[str, str], *, ttl: int,
         if row is None:
             return False
         token, sid = row
+        if kind == 'call' and sender_id is not None:
+            try:
+                async with database.AsyncSessionLocal() as db:
+                    caller = (await db.execute(select(User.nickname, User.age, User.country, User.avatar).where(
+                        User.user_id == sender_id))).one_or_none()
+                if caller:
+                    nickname, age, country, avatar = caller
+                    avatar_key = managed_object_key(avatar)
+                    payload = {**payload, 'caller_name': (nickname or '')[:120],
+                               'caller_age': str(age or ''), 'caller_country': (country or '')[:64]}
+                    if avatar_key:
+                        avatar_url = r2_public_url(avatar_key)
+                        if len(avatar_url) <= 1024:
+                            payload['caller_avatar'] = avatar_url
+            except Exception as error:
+                log_event(logger, logging.WARNING, 'fcm.preview_failed', kind=kind, error_type=type(error).__name__)
         if kind == 'chat' and sender_id is not None and chat_preview:
             try:
                 async with database.AsyncSessionLocal() as db:
@@ -124,3 +141,10 @@ async def send_call(user_id: int, caller_id: int, call_id: str, expires_at: int)
 async def cancel_call(user_id: int, call_id: str, expires_at: int) -> bool:
     return await _send(user_id, 'call_end', {'call': call_id, 'expires_at': str(expires_at)},
                        ttl=expires_at - int(time()))
+
+
+async def send_appointment_reminder(host_id: int, booking_id: str, guest_name: str, starts_at: int) -> bool:
+    return await _send(host_id, 'booking_reminder', {
+        'booking': booking_id, 'guest_name': android_push_preview.safe_notification_name(guest_name),
+        'expires_at': str(starts_at),
+    }, ttl=starts_at - int(time()))
