@@ -6,6 +6,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import android_push
+from app.ai_settings import get_ai_settings
 from app.call_fees import SIMULATED_CALL_TYPES
 from app.chat_delivery import is_ai_anchor
 from app.host_settlement import HOST_EXIT_STATES, host_status_in
@@ -30,6 +31,7 @@ async def get_user_online_statuses(
     from app.routers.realtime_calls import sessions  # The RTC router imports user models and other routers.
 
     ai_ids = {user.user_id for user in users if is_ai_anchor(user)}
+    ai_online = bool(ai_ids) and (await get_ai_settings(db)).anchors_online
     connected_ids = {user.user_id for user in users
                      if user.user_id not in ai_ids and (
                          ws_manager.is_session_online(user.user_id, user.login_session_id)
@@ -37,7 +39,7 @@ async def get_user_online_statuses(
                      )}
     if live_media_user_ids is None:
         live_media_user_ids = set()
-        if ai_ids:
+        if ai_online:
             live_media_user_ids = set(await db.scalars(select(Media.user_id).where(
                 Media.user_id.in_(ai_ids), Media.is_video.is_(True), Media.video_type != 0,
             ).distinct()))
@@ -55,7 +57,7 @@ async def get_user_online_statuses(
     for user in users:
         uid = user.user_id
         if uid in ai_ids:
-            statuses[uid] = get_online_status(uid in live_media_user_ids, user.fans_count)
+            statuses[uid] = get_online_status(ai_online and uid in live_media_user_ids, user.fans_count)
         elif uid not in connected_ids:
             # Publish push reachability only for regular users. Old clients also
             # read these statuses and would otherwise offer a dead host dial.

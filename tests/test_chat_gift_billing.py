@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager, closing, nullcontext
 from datetime import date, datetime, timedelta, timezone
 import sqlite3
@@ -30,6 +31,10 @@ def billing_api(tmp_path, monkeypatch):
     sessions = async_sessionmaker(engine, autoflush=False)
     monkeypatch.setattr(database, "AsyncSessionLocal", sessions)
     monkeypatch.setattr(chat, "AsyncSessionLocal", sessions)
+    monkeypatch.setattr(gifts, "AsyncSessionLocal", sessions)
+    real_chat_reply, real_gift_reply = chat.background_chat_task, gifts.background_chat_task
+    real_solicit = chat.solicit_chat_task
+    monkeypatch.setattr(chat, '_solicit_daily_sent', {})
     chat_reply, gift_reply = AsyncMock(), AsyncMock()
     monkeypatch.setattr(chat, "background_chat_task", chat_reply)
     monkeypatch.setattr(gifts, "background_chat_task", gift_reply)
@@ -77,7 +82,8 @@ def billing_api(tmp_path, monkeypatch):
             return client.websocket_connect(f"/api/ws/connect?token={token}")
 
         yield SimpleNamespace(client=client, query=query, connect=connect, chat_reply=chat_reply,
-                              gift_reply=gift_reply, sessions=sessions)
+                              gift_reply=gift_reply, sessions=sessions, real_chat_reply=real_chat_reply,
+                              real_gift_reply=real_gift_reply, real_solicit=real_solicit)
 
 
 def test_transactions_are_paginated_newest_first(billing_api):
@@ -1005,3 +1011,150 @@ def test_clear_all_has_its_own_cutoff_and_rejects_invalid_scope(billing_api):
     data = api.client.post(path, json={'peer_id': 30, 'action': 'clear'}).json()['data']
     assert [(r['peer_id'], r['through_id'], r['revision']) for r in data['rules']] == [(0, 12, 2), (30, 15, 3)]
     assert [m['id'] for m in api.client.get('/api/chat/history').json()['data']['messages']] == ['system-after']
+
+
+def _save_ai_settings(api, **changes):
+    from app.models.ai_settings import AISettings, default_ai_settings
+
+    async def save():
+        async with api.sessions.begin() as db:
+            settings = await db.get(AISettings, 1)
+            if settings is None:
+                settings = default_ai_settings()
+                db.add(settings)
+            for name, value in changes.items():
+                setattr(settings, name, value)
+
+    api.client.portal.call(save)
+
+
+def test_disabling_ai_replies_preserves_chat_and_gift_billing(billing_api):
+    api = billing_api
+    _save_ai_settings(api, auto_reply_enabled=False)
+    assert api.client.post('/api/chat/send', json={'receiver_id': 20, 'content': 'hello'}).json()['code'] == 200
+    assert api.client.post('/api/user/sendGift', json={'user_id': 20, 'gift_id': 1}).json()['code'] == 200
+    api.chat_reply.assert_not_awaited()
+    api.gift_reply.assert_not_awaited()
+    assert api.query('SELECT sender_id, receiver_id, msg_type FROM chat_messages ORDER BY id') == [
+        (10, 20, 'text'), (10, 20, 'gift'),
+    ]
+    assert api.query('SELECT balance, chat_card_num FROM app_users WHERE user_id = 10') == [(5, 0)]
+
+
+def test_disabling_ai_replies_during_delay_blocks_queued_chat_and_gift_replies(billing_api, monkeypatch):
+    from app.routers import chat, gifts
+
+    api = billing_api
+    ai = AsyncMock(return_value='An automated reply')
+    monkeypatch.setattr(chat.ai_client, 'chat_endpoint', ai)
+
+    async def disable(_delay):
+        api.query('UPDATE ai_settings SET auto_reply_enabled = 0')
+
+    for module, reply, args in ((chat, api.real_chat_reply, (10, 20, 'hi', 1)),
+                                 (gifts, api.real_gift_reply, (20, 10))):
+        _save_ai_settings(api, auto_reply_enabled=True)
+        monkeypatch.setattr(module, 'asyncio', SimpleNamespace(sleep=disable))
+        api.client.portal.call(reply, *args)
+    ai.assert_not_awaited()
+    assert api.query('SELECT id FROM chat_messages') == []
+
+
+def test_disabling_ai_replies_during_generation_discards_the_reply(billing_api, monkeypatch):
+    from app.routers import chat
+
+    api = billing_api
+    _save_ai_settings(api, auto_reply_enabled=True)
+
+    async def generate(**kwargs):
+        api.query('UPDATE ai_settings SET auto_reply_enabled = 0')
+        return 'An automated reply'
+
+    ai = AsyncMock(side_effect=generate)
+    monkeypatch.setattr(chat.ai_client, 'chat_endpoint', ai)
+    monkeypatch.setattr(chat, 'asyncio', SimpleNamespace(sleep=AsyncMock()))
+    api.client.portal.call(api.real_chat_reply, 10, 20, 'hi', 1)
+    ai.assert_awaited_once()
+    assert api.query('SELECT id FROM chat_messages') == []
+
+
+@pytest.mark.parametrize('anchor_id', [20, 30])
+def test_disabling_greetings_during_generation_discards_the_message(billing_api, monkeypatch, anchor_id):
+    from app.models import User
+    from app.routers import chat
+
+    api = billing_api
+    _save_ai_settings(api, greetings_enabled=True, auto_reply_enabled=False)
+
+    async def generate(**kwargs):
+        api.query('UPDATE ai_settings SET greetings_enabled = 0')
+        return 'An automated greeting'
+
+    ai = AsyncMock(side_effect=generate)
+    live_send = AsyncMock()
+    monkeypatch.setattr(chat.ai_client, 'chat_endpoint', ai)
+    monkeypatch.setattr(chat, 'send_live_chat_text', live_send)
+    monkeypatch.setattr(chat.ws_manager, 'is_session_online', lambda *args: True)
+
+    async def send_greeting():
+        async with api.sessions() as db:
+            anchor = await db.scalar(select(User).where(User.user_id == anchor_id))
+            return await chat._send_solicit_message(db, anchor, 10)
+
+    assert api.client.portal.call(send_greeting) is False
+    ai.assert_awaited_once()
+    live_send.assert_not_awaited()
+    assert api.query('SELECT id FROM chat_messages') == []
+
+
+def test_greeting_scheduler_uses_saved_delays_and_daily_cap(billing_api, monkeypatch):
+    from app.routers import chat
+
+    api = billing_api
+    _save_ai_settings(api, greeting_first_min_seconds=3, greeting_first_max_seconds=5,
+                      greeting_initial_min_seconds=4, greeting_initial_max_seconds=8,
+                      greeting_growth=3, greeting_max_interval_seconds=20, greeting_daily_limit=1)
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(chat, '_send_solicit_message', send)
+    sleeps, ranges = [], []
+
+    def uniform(low, high):
+        ranges.append((low, high))
+        return low
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(chat, 'asyncio', SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError))
+    monkeypatch.setattr(chat.random, 'uniform', uniform)
+    api.client.portal.call(api.real_solicit, 10)
+    assert sleeps == pytest.approx([3, 9.6, 16])
+    assert ranges[0:2] == [(4, 8), (3, 5)]
+    assert ranges[2] == pytest.approx((9.6, 14.4))
+    assert ranges[3] == (16, 24)
+    send.assert_awaited_once()
+
+
+def test_greeting_scheduler_rechecks_switch_before_sending_to_an_already_online_user(billing_api, monkeypatch):
+    from app.routers import chat
+
+    api = billing_api
+    _save_ai_settings(api, greetings_enabled=True)
+    pick = AsyncMock()
+    monkeypatch.setattr(chat, '_pick_random_anchor', pick)
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            api.query('UPDATE ai_settings SET greetings_enabled = 0')
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(chat, 'asyncio', SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError))
+    api.client.portal.call(api.real_solicit, 10)
+    assert 8 <= sleeps[0] <= 15
+    assert sleeps[1:] == [chat.SOLICIT_SETTINGS_RECHECK_SECONDS]
+    pick.assert_not_awaited()

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.host_identity import are_paired
 from app.host_settlement import HOST_EXIT_STATES, host_status, host_status_not_in
 from app.activity import track_user_activity
+from app.ai_settings import get_ai_settings
 from app.chat_access import (
     CHAT_TYPES, UNAVAILABLE, can_send_chat_media, free_host_chat_enabled,
     free_message_rejection, pair_is_blocked,
@@ -307,7 +308,8 @@ async def send_message(
     before_id = message.id
     receiver_assets = userinfo_assets_payload(receiver) if anchor_income else None
     receiver_is_ai = is_ai_anchor(receiver)
-    should_auto_reply = receiver_is_ai and not (user.is_review or receiver.is_review)
+    should_auto_reply = (receiver_is_ai and not (user.is_review or receiver.is_review)
+                         and (await get_ai_settings(db)).auto_reply_enabled)
 
     await db.commit()
 
@@ -380,6 +382,8 @@ async def background_chat_task(sender_id: int, receiver_id: int, content: str, b
         await asyncio.sleep(delay_sec)
 
         async with AsyncSessionLocal() as db:
+            if not (await get_ai_settings(db)).auto_reply_enabled:
+                return
             result = await db.execute(select(User).where(User.user_id == receiver_id))
             anchor = result.scalar_one_or_none()
             if not is_ai_anchor(anchor) or anchor.is_review:
@@ -409,10 +413,14 @@ async def background_chat_task(sender_id: int, receiver_id: int, content: str, b
                     role = 'assistant' if r.sender_id != sender_id else 'user'
                     history_msgs.append({"role": role, "content": r.content})
 
-            ai_input = _build_ai_input(msg_type, content)
-            reply_text = await ai_client.chat_endpoint(content=ai_input, lang_code=lang_code, role_desc=role_desc, history_messages=history_msgs)
+        ai_input = _build_ai_input(msg_type, content)
+        reply_text = await ai_client.chat_endpoint(content=ai_input, lang_code=lang_code, role_desc=role_desc,
+                                                   history_messages=history_msgs)
+        if not reply_text:
+            return
 
-            if not reply_text:
+        async with AsyncSessionLocal() as db:
+            if not (await get_ai_settings(db)).auto_reply_enabled:
                 return
             message = store_chat_message(db, receiver_id, sender_id, 'text', reply_text, replay_on_reconnect=True)
             await db.flush()
@@ -425,12 +433,8 @@ async def background_chat_task(sender_id: int, receiver_id: int, content: str, b
 
 # ---------- 话术任务: 用户 WS 在线时由随机主播主动发消息引导聊天 ----------
 
-SOLICIT_FIRST_DELAY_RANGE = (8, 15)        # 连接后首条消息延迟(秒)
-SOLICIT_INITIAL_INTERVAL_RANGE = (60, 120) # 初始发送间隔(秒)
-SOLICIT_INTERVAL_GROWTH = 2.0              # 间隔增长系数: 连接越久频率越低
-SOLICIT_MAX_INTERVAL = 600                 # 最大间隔(秒)
 SOLICIT_RECENT_ANCHOR_LIMIT = 5            # 短期内不重复选取的主播数
-SOLICIT_MAX_PER_DAY = 20                   # 每个用户每天最多收到的话术条数
+SOLICIT_SETTINGS_RECHECK_SECONDS = 30     # 关闭时定期检查是否重新开启
 
 SOLICIT_OPENERS = [
     "You just noticed a fan you like is online. Send him a short sweet hello and invite him to chat with you now.",
@@ -506,6 +510,10 @@ async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) ->
     )
     if not text:
         return False
+    # Generation can finish after an administrator disables greetings or lowers the daily cap.
+    settings = await get_ai_settings(db)
+    if not settings.greetings_enabled or _get_solicit_sent_today(user_id) >= settings.greeting_daily_limit:
+        return False
 
     if anchor.is_real:
         # Generation takes time: recheck both eligibility and the original login before sending.
@@ -524,42 +532,49 @@ async def _send_solicit_message(db: AsyncSession, anchor: User, user_id: int) ->
 
 
 async def solicit_chat_task(user_id: int):
-    """周期性给在线用户发送主播引导消息。
-
-    发送条件: 用户当天没有回复过 + 当天话术未超过 SOLICIT_MAX_PER_DAY 条;
-    条件不满足或本轮没有产生消息时跳过本轮(仍按递增间隔休眠), 从而降低发送频率。
-    """
+    """周期性给在线且当天未回复、未达到每日上限的用户发送话术。"""
     recent_anchor_ids: set = set()
-    interval = random.uniform(*SOLICIT_INITIAL_INTERVAL_RANGE)
+    interval = 0.0
+    cadence = None
     try:
-        await asyncio.sleep(random.uniform(*SOLICIT_FIRST_DELAY_RANGE))
         while True:
+            delay = SOLICIT_SETTINGS_RECHECK_SECONDS
             try:
                 async with AsyncSessionLocal() as db:
-                    result = await db.execute(select(User).where(User.user_id == user_id))
-                    user = result.scalar_one_or_none()
+                    user = await db.scalar(select(User).where(User.user_id == user_id))
                     # 用户不存在/审核模式/用户本身是主播时终止任务
                     if not user or user.is_review or user.is_anchor:
                         return
-                    # 用户当天已回复过, 跳过本轮
-                    replied = await _user_replied_today(db, user_id)
-                    # 当天话术已达上限, 跳过本轮
-                    sent_today = _get_solicit_sent_today(user_id)
-                    if not replied and sent_today < SOLICIT_MAX_PER_DAY:
-                        anchor = await _pick_random_anchor(db, user_id, recent_anchor_ids)
-                        if anchor:
-                            # 发送可能提交事务并使 ORM 对象过期，先取出主播 ID。
-                            anchor_user_id = anchor.user_id
-                            if await _send_solicit_message(db, anchor, user_id):
-                                _incr_solicit_sent_today(user_id)
-                                recent_anchor_ids.add(anchor_user_id)
-                                if len(recent_anchor_ids) > SOLICIT_RECENT_ANCHOR_LIMIT:
-                                    recent_anchor_ids.pop()
+                    settings = await get_ai_settings(db)
+                    if not settings.greetings_enabled:
+                        cadence = None
+                    else:
+                        new_cadence = (settings.greeting_initial_min_seconds, settings.greeting_initial_max_seconds,
+                                       settings.greeting_growth, settings.greeting_max_interval_seconds)
+                        if cadence != new_cadence:
+                            interval = random.uniform(*new_cadence[:2])
+                        if cadence is None:
+                            delay = random.uniform(settings.greeting_first_min_seconds,
+                                                   settings.greeting_first_max_seconds)
+                        else:
+                            interval = min(interval * settings.greeting_growth, settings.greeting_max_interval_seconds)
+                            delay = random.uniform(interval * 0.8, interval * 1.2)
+                            if (_get_solicit_sent_today(user_id) < settings.greeting_daily_limit
+                                    and not await _user_replied_today(db, user_id)):
+                                anchor = await _pick_random_anchor(db, user_id, recent_anchor_ids)
+                                if anchor:
+                                    # 发送可能提交事务并使 ORM 对象过期，先取出主播 ID。
+                                    anchor_user_id = anchor.user_id
+                                    if await _send_solicit_message(db, anchor, user_id):
+                                        _incr_solicit_sent_today(user_id)
+                                        recent_anchor_ids.add(anchor_user_id)
+                                        if len(recent_anchor_ids) > SOLICIT_RECENT_ANCHOR_LIMIT:
+                                            recent_anchor_ids.pop()
+                        cadence = new_cadence
             except Exception:
                 # 单轮失败不终止任务, 等下一轮重试
                 log_event(logger, logging.ERROR, "chat.solicit.failed", user_id=user_id, exc_info=True)
-            interval = min(interval * SOLICIT_INTERVAL_GROWTH, SOLICIT_MAX_INTERVAL)
-            await asyncio.sleep(random.uniform(interval * 0.8, interval * 1.2))
+            await asyncio.sleep(delay)
     except asyncio.CancelledError:
         pass
 

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai_settings import get_ai_settings
 from app.host_identity import are_paired
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
 from app.logging_config import log_event
@@ -138,7 +139,7 @@ async def send_gift(
         receiver_id=receiver.user_id,
     )
     db.add(record)
-    should_auto_reply = receiver_is_ai and not user.is_review
+    should_auto_reply = receiver_is_ai and not user.is_review and (await get_ai_settings(db)).auto_reply_enabled
     message = store_chat_message(db, user.user_id, receiver.user_id, "gift", gift_message_content(gift, data.num))
     await db.flush()
     db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.display_name(),
@@ -185,6 +186,8 @@ async def background_chat_task(sender_id: int, receiver_id: int):
         await asyncio.sleep(delay_sec)
 
         async with AsyncSessionLocal() as db:
+            if not (await get_ai_settings(db)).auto_reply_enabled:
+                return
             participants = await db.scalars(select(User).where(User.user_id.in_((sender_id, receiver_id))))
             users = {user.user_id: user for user in participants}
             anchor, recipient = users.get(sender_id), users.get(receiver_id)

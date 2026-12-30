@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from app.account_deletion import remove_account
 from app.activity import schedule_user_activity
+from app.ai_settings import get_ai_settings
 from app.call_fees import call_price, initial_debit
 from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
@@ -612,7 +613,9 @@ async def get_aib_candidate(
     )
     if data.peer_id is not None:
         normal_query = normal_query.where(User.user_id == data.peer_id)
-    candidates = [(candidate, "aib") for candidate in await db.scalars(normal_query)]
+    candidates = []
+    if (await get_ai_settings(db)).anchors_online:
+        candidates.extend((candidate, "aib") for candidate in await db.scalars(normal_query))
     if data.supports_realtime and data.call_protocol >= 2:
         realtime = await _realtime_aib_candidates(request, db, user, data.peer_id)
         candidates.extend((candidate, "realtime") for candidate in realtime)
@@ -631,6 +634,8 @@ async def get_aib_user(db: AsyncSession = Depends(get_db_readonly, scope="functi
     # AIB is the legacy playback fallback. Never choose a managed/real host
     # here: real hosts must be reached through /api/call/realtime, otherwise the
     # incoming screen can accept a real host and then fall into /api/call/prepare.
+    if not (await get_ai_settings(db)).anchors_online:
+        raise HTTPException(status_code=400, detail="Create call failed")
     media_result = await db.execute(
         select(Media)
         .join(User, User.user_id == Media.user_id)

@@ -768,3 +768,26 @@ def test_new_private_clip_uses_database_marker_without_legacy_allowlist(private_
     newer = api.post('create', call_type=3, peer_id=43).json()['data']
     assert newer['call_id'] != live['call_id']
     assert urlsplit(newer['url']).path == '/private-videos/uploads/replacement.mp4'
+
+
+def test_ai_anchors_offline_blocks_new_calls_without_charging_or_ending_paid_calls(playback_api):
+    from app.call_fees import CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_MATCH
+
+    api = playback_api
+    active = api.prepare()
+    assert api.post('start', call_id=active).json()['code'] == 200
+    pending = api.prepare()
+    api.query('''INSERT INTO ai_settings (
+        id, anchors_online, auto_reply_enabled, greetings_enabled, greeting_first_min_seconds,
+        greeting_first_max_seconds, greeting_initial_min_seconds, greeting_initial_max_seconds,
+        greeting_growth, greeting_max_interval_seconds, greeting_daily_limit
+    ) VALUES (1, 0, 1, 1, 8, 15, 60, 120, 2, 600, 20)''')
+
+    wallet = api.wallet()
+    for call_type in (CALL_TYPE_CALL, CALL_TYPE_AIB, CALL_TYPE_MATCH):
+        for action in ('prepare', 'create'):
+            assert api.post(action, call_type=call_type, peer_id=43).status_code in (400, 409)
+    assert api.post('start', call_id=pending).status_code == 409
+    assert api.wallet() == wallet
+    assert api.post('start', call_id=active).json()['code'] == 200
+    assert api.post('end', call_id=active, user_hangup=False).json()['code'] == 200

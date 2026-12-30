@@ -4,6 +4,7 @@ from sqlalchemy import Integer, case, func, literal, or_, select, update
 from typing import Optional
 
 from app import config
+from app.ai_settings import get_ai_settings
 from app.host_identity import are_paired
 from app.host_settlement import HOST_INCOME_STATES, host_status, not_managed_host
 from app.call_fees import (
@@ -246,6 +247,8 @@ async def prepare_call(
         query = query.where(Media.user_id == data.peer_id)
     if is_match:
         query = query.where(User.user_id.not_in(recent_skipped_match_peers(user.user_id, _call_now())))
+    if not (await get_ai_settings(db)).anchors_online:
+        query = query.where(User.is_real.is_(True))
     candidates = (await db.execute(apply_match_filters(query, filters))).all()
     if not candidates:
         if filters is not None:
@@ -293,6 +296,10 @@ async def createCall(
     free_seconds = 0
     if data.call_type == CALL_TYPE_MATCH:
         filters = authorized_match_filters(user, data.match_filters)
+        if not (await get_ai_settings(db)).anchors_online:
+            if filters is not None:
+                return {"code": NO_FILTERED_MATCH, "message": "No match for the selected filters"}
+            raise HTTPException(status_code=400, detail="Create match call failed")
         query = select(Media).join(User, User.user_id == Media.user_id).where(
             Media.video_type == 1, Media.is_video.is_(True), _video_available(),
             User.is_anchor.is_(True), User.is_real.is_(False), User.call_price >= 0, not_managed_host(User))
@@ -382,6 +389,8 @@ async def createCall(
 
         if not sales_enabled:
             raise _legacy_live_retired()
+        if is_ai_anchor(anchor) and not (await get_ai_settings(db)).anchors_online:
+            raise HTTPException(status_code=409, detail="Anchor is offline")
 
         free_seconds = 30
         media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
@@ -422,6 +431,8 @@ async def createCall(
         user, anchor = await call_wallets(db, user.user_id, data.peer_id)
         if user is None:
             raise HTTPException(status_code=409, detail="Invalid call participants")
+        if is_ai_anchor(anchor) and not (await get_ai_settings(db)).anchors_online:
+            raise HTTPException(status_code=409, detail="Anchor is offline")
         try:
             call_price = whole_price(anchor.call_price)
         except ValueError as exc:
@@ -606,6 +617,8 @@ async def startCall(
         wallet, anchor = await call_wallets(db, call.user_id, call.anchor_id)
         if wallet is None:
             raise HTTPException(status_code=409, detail="Invalid call participants")
+        if is_ai_anchor(anchor) and not (await get_ai_settings(db)).anchors_online:
+            raise HTTPException(status_code=409, detail="Anchor is offline")
         now = _call_now()
         if now >= billing.start_expires_at:
             raise HTTPException(status_code=409, detail="Call preparation expired")
