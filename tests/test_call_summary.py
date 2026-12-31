@@ -1,5 +1,6 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
 
 from test_user_activity import activity_api  # noqa: F401
@@ -63,6 +64,8 @@ def test_committed_net_debits_cards_and_host_income(activity_api):
     assert host_data['call_diamonds'] == 40
     assert host_data['host'] and not host_data['can_rate']
     assert 'call_cards' not in host_data
+    assert 'host_earnings' not in host_data  # A wallet credit is not a USD payout.
+    assert 'host_earnings' not in data
 
 
 def test_pending_unanswered_and_unauthorized_never_invent_figures(activity_api):
@@ -73,6 +76,7 @@ def test_pending_unanswered_and_unauthorized_never_invent_figures(activity_api):
     host = {'Authorization': f'Bearer {api.token(43)}'}
     data = get_summary(api, open_call.call_id).json()['data']
     assert data['status'] == 'settling' and 'call_diamonds' not in data
+    assert 'host_earnings' not in get_summary(api, open_call.call_id, host).json()['data']
     assert get_summary(api, 2147483649).status_code == 404
     assert get_summary(api, simulated.call_id, host).status_code == 404
     assert get_summary(api, simulated.call_id).json()['data']['status'] == 'unavailable'
@@ -164,3 +168,67 @@ def test_managed_income_uses_recognized_segments_and_linked_gift_earnings(activi
               (host_id, f'call:{call.rtc}:1', host_id, f'call:{call.rtc}:2'))
     result = get_summary(api, call.call_id, host).json()['data']
     assert (result['call_diamonds'], result['gift_diamonds'], result['earnings_recorded']) == (60, 30, True)
+    monkeypatch.setenv('HOST_INCOME_FX_JSON', json.dumps({
+        'as_of': datetime.now(timezone.utc).isoformat(), 'usd_to_local': {'VND': 25000},
+    }))
+    earnings = get_summary(api, call.call_id, host).json()['data']['host_earnings']
+    assert {kind: (value['usd_micros'], value['local_minor']) for kind, value in earnings.items()} == {
+        'call': (30_000, 750), 'gift': (18_000, 450), 'total': (48_000, 1200),
+    }
+    assert earnings['total']['fx']['currency'] == 'VND'
+    assert 'host_earnings' not in get_summary(api, call.call_id).json()['data']
+
+
+def test_managed_summary_uses_personal_allocations_and_their_exact_reversals(activity_api):
+    api = activity_api
+    call = seed_call(api)
+    host_id = api.query('SELECT id FROM app_users WHERE user_id=43')[0][0]
+    host = {'Authorization': f'Bearer {api.token(43)}'}
+    api.query('UPDATE realtime_call_billing SET host_usd_managed=1 WHERE call_id=?', (call.call_id,))
+    api.query("""INSERT INTO host_earnings
+              (id, account_id, source_key, kind, diamonds, diamonds_per_usd, usd_micros,
+               guild_membership_id, recognized_at, reversal_of)
+              VALUES (1, ?, ?, 'call', 100, 1000, 60000, 7, '2026-01-01', NULL),
+                     (2, ?, ?, 'call', 100, 1000, 60000, 7, '2026-01-01', NULL),
+                     (3, ?, 'test:refund', 'refund', -100, 1000, -60000, 7, '2026-01-02', 2),
+                     (4, ?, ?, 'call', 100, 1000, 60000, NULL, '2026-01-01', NULL)""",
+              (host_id, f'call:{call.rtc}:1', host_id, f'call:{call.rtc}:2', host_id,
+               host_id, f'call:{999:032x}:1'))
+    for earning_id, personal, guild in ((1, 20_000, 40_000), (2, 20_000, 40_000), (3, -20_000, -40_000)):
+        api.query("""INSERT INTO host_earning_allocations
+                  (earning_id, recipient_kind, recipient_id, paypal_email, usd_micros, eligible_at)
+                  VALUES (?, 'host', ?, 'host@example.test', ?, '2026-01-02'),
+                         (?, 'guild', 8, 'guild@example.test', ?, '2026-01-02')""",
+                  (earning_id, host_id, personal, earning_id, guild))
+    data = get_summary(api, call.call_id, host).json()['data']
+    assert data['host_earnings'] == {'call': {'usd_micros': 20_000}, 'gift': {'usd_micros': 0},
+                                     'total': {'usd_micros': 20_000}}
+    api.query("DELETE FROM host_earning_allocations WHERE recipient_kind = 'host'")
+    data = get_summary(api, call.call_id, host).json()['data']
+    assert data['earnings_recorded']
+    assert data['host_earnings'] == {'gift': {'usd_micros': 0}}
+
+
+def test_booking_summary_waits_for_settlement_and_separates_earnings_from_charges(activity_api):
+    api = activity_api
+    call = seed_call(api, tracked=False)
+    host_id = api.query('SELECT id FROM app_users WHERE user_id=43')[0][0]
+    host = {'Authorization': f'Bearer {api.token(43)}'}
+    api.query('INSERT INTO app_transactions (id, user_id, amount, asset_type, transaction_type) '
+              'VALUES (1, 42, -300, 0, 4)')
+    api.query("""INSERT INTO host_appointments
+              (id, host_id, guest_id, request_key, starts_at, minutes, minute_price, host_name, guest_name,
+               status, hold_transaction_id, rtc_session_id, sandbox)
+              VALUES ('booking1', 43, 42, 'test', 1767268800, 3, 100, 'Host', 'Caller', 'released', 1, ?, 0)""",
+              (call.rtc,))
+    data = get_summary(api, call.call_id, host).json()['data']
+    assert data['status'] == 'settling' and 'host_earnings' not in data
+
+    api.query("UPDATE host_appointments SET charged_diamonds=200, settled_at=1767268850 WHERE id='booking1'")
+    api.query("""INSERT INTO host_earnings
+              (account_id, source_key, kind, diamonds, diamonds_per_usd, usd_micros, recognized_at)
+              VALUES (?, 'booking:booking1', 'call', 200, 1000, 120000, '2026-01-01')""", (host_id,))
+    host_data = get_summary(api, call.call_id, host).json()['data']
+    caller_data = get_summary(api, call.call_id).json()['data']
+    assert host_data['host_earnings']['total'] == {'usd_micros': 120_000}
+    assert caller_data['call_diamonds'] == 200 and 'host_earnings' not in caller_data

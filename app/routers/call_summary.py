@@ -29,7 +29,7 @@ class FeedbackInput(BaseModel):
 async def summary(ref: str, response: Response, user: ReadUser, db: ReadDb):
     response.headers['Cache-Control'] = 'private, no-store'
     audit = await participant_audit(db, ref, user.user_id)
-    return {'code': 200, 'data': await build_summary(db, audit, user.user_id)}
+    return {'code': 200, 'data': await build_summary(db, audit, user)}
 
 
 @router.post('/summary/{ref}/feedback')

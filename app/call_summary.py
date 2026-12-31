@@ -1,13 +1,17 @@
 """Participant-scoped read model for the same committed records used by billing."""
+from dataclasses import dataclass
 from uuid import UUID
 
 from fastapi import HTTPException
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 
 from app.call_fees import CallDebit, MATCH_FREE_SECONDS, period_wallet_income
+from app.host_identity import host_party
+from app.host_income_fx import host_income_amount, stored_host_income_quote
 from app.models import (Call, CallAudit, CallAuditTransaction, CallFeedback, CallGift,
-                        GiftCharge, GiftRefund, HostAppointment, HostEarning,
-                        RealtimeBilling, SimulatedBilling, Transaction, User)
+                        GiftCharge, GiftRefund, HostApplication, HostAppointment,
+                        HostEarning, HostEarningAllocation, RealtimeBilling,
+                        SimulatedBilling, Transaction, User)
 from app.models.transaction import ASSET_CALL_CARD, ASSET_DIAMOND, ASSET_MATCH_CARD
 
 
@@ -64,19 +68,51 @@ async def billing_state(db, audit):
     return meter, call, booking, ended, connected
 
 
-async def earning_amount(db, filter_, kind):
+@dataclass(frozen=True)
+class CallEarning:
+    diamonds: int = 0
+    usd_micros: int | None = 0
+    recorded: bool = False
+
+
+async def earning_amount(db, account_id, filter_, kind):
     # Include reversals by their exact source earning IDs, not coincident amounts.
     source = filter_ & (HostEarning.kind == kind)
-    originals = select(HostEarning.id).where(source)
-    amount = await db.scalar(select(func.sum(HostEarning.diamonds)).where(
-        HostEarning.recognized_at.is_not(None),
+    originals = select(HostEarning.id).where(HostEarning.account_id == account_id, source)
+    allocation = HostEarningAllocation
+    personal = case((HostEarning.guild_membership_id.is_(None), HostEarning.usd_micros),
+                    else_=allocation.usd_micros)
+    count, diamonds, micros, unknown = (await db.execute(select(
+        func.count(HostEarning.id), func.sum(HostEarning.diamonds), func.sum(personal),
+        func.count(case((personal.is_(None), 1))),
+    ).select_from(HostEarning).outerjoin(allocation, (
+        (allocation.earning_id == HostEarning.id) & (allocation.recipient_kind == 'host')
+        & (allocation.recipient_id == account_id)
+    )).where(
+        HostEarning.account_id == account_id, HostEarning.recognized_at.is_not(None),
         or_(source, HostEarning.reversal_of.in_(originals)),
-    ))
-    return max(0, amount or 0)
+    ))).one()
+    # A managed earning paid through a guild without a personal allocation has
+    # no known personal USD amount. Neither gross revenue nor zero represents it.
+    return CallEarning(max(0, diamonds or 0), None if unknown else int(micros or 0), bool(count))
 
 
-async def build_summary(db, audit, viewer_id):
-    host = viewer_id == audit.anchor_id
+async def host_earnings_amounts(db, viewer, call, gift, call_wallet, gift_wallet):
+    country = await db.scalar(select(HostApplication.country).where(host_party(viewer)).limit(1))
+    quote = await stored_host_income_quote(db, country)
+    data = {}
+    for kind, earning, wallet in (('call', call, call_wallet), ('gift', gift, gift_wallet)):
+        if earning.usd_micros is not None and (earning.recorded or not wallet):
+            data[kind] = host_income_amount(earning.usd_micros, quote)
+        if wallet:
+            data[f'{kind}_wallet_diamonds'] = wallet
+    if not (call_wallet or gift_wallet) and call.usd_micros is not None and gift.usd_micros is not None:
+        data['total'] = host_income_amount(call.usd_micros + gift.usd_micros, quote)
+    return data
+
+
+async def build_summary(db, audit, viewer):
+    host = viewer.user_id == audit.anchor_id
     meter, call, booking, ended, connected = await billing_state(db, audit)
     duration = audit.duration_seconds if ended else None
     if ended and duration is None and call and call.updated_time and meter:
@@ -99,25 +135,33 @@ async def build_summary(db, audit, viewer_id):
     gift_ids = [link.gift_record_id for link, _, _ in gifts]
     if host:
         gift_keys = [f'gift:{gift_id}' for gift_id in gift_ids]
-        managed_gifts = await earning_amount(db, HostEarning.source_key.in_(gift_keys), 'gift') if gift_keys else 0
-        result['gift_diamonds'] = sum(link.wallet_income for link, _, _ in gifts) + managed_gifts
+        gift = (await earning_amount(db, viewer.id, HostEarning.source_key.in_(gift_keys), 'gift')
+                if gift_keys else CallEarning())
+        gift_wallet = sum(link.wallet_income for link, _, _ in gifts)
+        result['gift_diamonds'] = gift_wallet + gift.diamonds
+        call_earning, call_wallet = CallEarning(), 0
+        managed_call = bool(booking or (meter and meter.host_usd_managed))
         if booking:
-            income = await earning_amount(db, HostEarning.source_key == f'booking:{booking.id}', 'call')
-        elif meter and meter.host_usd_managed:
-            income = await earning_amount(db, HostEarning.source_key.startswith(f'call:{meter.session_id}:'), 'call')
-        elif not connected or (meter and not meter.credits_host_wallet):
-            income = 0
-        elif meter and meter.billing_period is not None:
-            _, income = period_wallet_income(
+            call_earning = await earning_amount(
+                db, viewer.id, HostEarning.source_key == f'booking:{booking.id}', 'call')
+        elif managed_call:
+            call_earning = await earning_amount(
+                db, viewer.id, HostEarning.source_key.startswith(f'call:{meter.session_id}:'), 'call')
+        elif connected and (meter is None or meter.credits_host_wallet):
+            if meter is None or meter.billing_period is None:
+                return {**result, 'status': 'unavailable'}
+            _, call_wallet = period_wallet_income(
                 CallDebit(meter.first_asset, meter.first_amount, meter.first_seconds), meter.price,
                 is_match=meter.is_match, periods=meter.applied_period or 0,
                 first_seconds=meter.first_seconds or (MATCH_FREE_SECONDS if meter.is_match else 60),
                 duration=duration or 0,
             )
-        else:
-            return {**result, 'status': 'unavailable'}
-        return {**result, 'status': 'settled', 'call_diamonds': income,
-                'earnings_recorded': bool(booking or managed_gifts or (meter and meter.host_usd_managed))}
+        recorded = managed_call or gift.recorded
+        if recorded:
+            result['host_earnings'] = await host_earnings_amounts(
+                db, viewer, call_earning, gift, call_wallet, gift_wallet)
+        return {**result, 'status': 'settled', 'call_diamonds': call_wallet + call_earning.diamonds,
+                'earnings_recorded': recorded}
     refunded = (await db.scalar(select(func.sum(Transaction.amount))
         .join(GiftRefund, GiftRefund.transaction_id == Transaction.id)
         .where(GiftRefund.gift_record_id.in_(gift_ids)))) if gift_ids else 0
@@ -129,7 +173,7 @@ async def build_summary(db, audit, viewer_id):
         return {**result, 'status': 'unavailable'}
     txns = (await db.execute(select(Transaction.asset_type, func.sum(Transaction.amount))
         .join(CallAuditTransaction, CallAuditTransaction.transaction_id == Transaction.id)
-        .where(CallAuditTransaction.call_audit_id == audit.id, Transaction.user_id == viewer_id)
+        .where(CallAuditTransaction.call_audit_id == audit.id, Transaction.user_id == viewer.user_id)
         .group_by(Transaction.asset_type))).all()
     net = {asset: max(0, -(amount or 0)) for asset, amount in txns}
     # Some older captures were never linked to the wallet entries. Do not claim they were free.
