@@ -20,6 +20,7 @@ from .message import ChatMessage
 from .chat_history_rule import ChatHistoryRule
 from .user_block import UserBlock
 from .user_report import UserReport
+from .user_feedback import UserFeedback
 from .transaction import Transaction
 from .call import Call
 from .call_audit import CallAudit, CallAuditTransaction
@@ -29,12 +30,13 @@ from .activity import DailyUserActivity
 from .device_welcome_reward import DeviceWelcomeReward
 from .restore_credential import AndroidRestoreChallengeUse, AndroidRestoreCredential
 
+from .host_income_fx import HostIncomeFxSnapshot
 from .host_signing import GuildSigningAgreement, HostSigningInvitation
 from .host_settlement import HostAgreement, HostAgreementAcceptance, HostApplication, HostEarning, HostPayout, HostSettlementConfig
 
 from .host_guild import GuildSettlementStatement, HostEarningAllocation, HostGuild, HostGuildMembership, HostPersonalReactivation
 
-__all__ = ["AISettings", "HostAppointment", "HostBookingSlot", "AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "GuildSigningAgreement", "HostSigningInvitation", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]
+__all__ = ["AISettings", "HostAppointment", "HostBookingSlot", "AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "UserFeedback", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "GuildSigningAgreement", "HostSigningInvitation", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]
 
 from .call_summary import CallFeedback, CallGift, CallReport, CallReviewInvitation
 

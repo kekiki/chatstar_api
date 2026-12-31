@@ -8,7 +8,7 @@ from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_st
 from app.models import (
     AndroidAcquisition, Call, CallAudit, CallFeedback, CallReviewInvitation, ChatHistoryRule, ChatMessage,
     DailyUserActivity, HostApplication, Media, TaskRecord,
-    User, UserBlock, UserFollow, UserLike, UserReport,
+    User, UserBlock, UserFeedback, UserFollow, UserLike, UserReport,
 )
 from app.models.task import DailyTaskOnlineTime
 from app.profile_album import album_filter, remember_existing_album_item
@@ -82,6 +82,8 @@ async def remove_account(db, user, host):
     )))
     await db.execute(delete(CallReviewInvitation).where(CallReviewInvitation.user_id.in_(actor_ids)))
     await db.execute(delete(UserReport).where(UserReport.user_id.in_(actor_ids) | UserReport.report_user_id.in_(actor_ids)))
+
+    await db.execute(delete(UserFeedback).where(UserFeedback.account_id.in_(account_ids.values())))
 
     revoked = clear_identity_sessions(*identities)
     for identity in reversed(identities):

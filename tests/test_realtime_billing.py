@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -171,10 +171,10 @@ def test_first_and_later_debits(environment, tmp_path, monkeypatch, is_match, wi
 
 
 @pytest.mark.parametrize('managed,match,caller,with_card,card_notice,match_notice', [
-    (True, False, 2, True, True, False),
+    (True, False, 2, True, False, False),
     (False, False, 2, True, False, False),
     (True, False, 1, False, False, False),
-    (True, True, 1, True, False, True),
+    (True, True, 1, True, False, False),
     (True, True, 1, False, False, True),
     (False, True, 1, True, False, True),
     (False, True, 1, False, False, True),
@@ -247,24 +247,29 @@ def test_first_segment_notices_use_committed_billing_and_are_host_only(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('match,with_card,supported,switch_on,earns', [
-    (True, True, True, True, True),
-    (True, True, False, True, False),
-    (True, True, True, False, False),
-    (True, False, True, True, False),
-    (False, True, True, True, True),
-    (False, True, False, True, False),
+@pytest.mark.parametrize('match,with_card,supported,acknowledged,elapsed,earned_diamonds', [
+    (True, True, True, True, 10, 600),
+    (True, True, False, True, 20, 1200),
+    (True, False, False, True, 10, None),
+    (False, True, True, True, 10, 600),
+    (False, True, False, True, 60, 3600),
+    (False, True, False, True, 9, None),
+    (False, True, False, False, 10, None),
 ])
-def test_user_initiated_card_income_uses_the_answering_host_capability(
-    environment, monkeypatch, match, with_card, supported, switch_on, earns,
+def test_user_initiated_card_income_is_independent_of_client_capability(
+    environment, monkeypatch, match, with_card, supported, acknowledged, elapsed, earned_diamonds,
 ):
     from app import realtime_billing as billing, realtime_calls as service
     from app.database import Base
-    from app.models import HostApplication, HostEarning, HostSettlementConfig, RealtimeBilling, User
+    from app.models import HostApplication, HostEarning, HostIncomeFxSnapshot, HostSettlementConfig, RealtimeBilling, User
 
     clock = SimpleNamespace(now=datetime(2026, 11, 25, 12))
     monkeypatch.setattr(billing, 'now', lambda: clock.now)
     monkeypatch.setattr(service, 'now', lambda: clock.now)
+
+    quote_time = datetime.now(timezone.utc)
+    quoted_at = quote_time.isoformat()
+    monkeypatch.delenv('HOST_INCOME_FX_JSON', raising=False)
 
     async def run():
         engine = create_async_engine('sqlite+aiosqlite://')
@@ -284,9 +289,11 @@ def test_user_initiated_card_income_uses_the_answering_host_capability(
                 db.add_all([User(id=1, user_id=1, balance=5000, call_card_num=int(with_card and not match),
                                  match_card_num=int(with_card and match)),
                             User(id=2, user_id=2, is_anchor=True, is_real=True),
-                            HostApplication(account_id=2, user_id=2, status='active', country='US',
+                            HostApplication(account_id=2, user_id=2, status='active', country='PH',
                                             languages='English', updated_at=clock.now),
-                            HostSettlementConfig(id=1, diamonds_per_usd=1200, card_income_enabled=switch_on)])
+                            HostSettlementConfig(id=1, diamonds_per_usd=5000, net_revenue_bps=8500),
+                            HostIncomeFxSnapshot(id=1, refreshed_at=quote_time.replace(tzinfo=None),
+                                                 quotes={'PHP': {'as_of': quoted_at, 'rate': '50'}})])
             invitation = await calls.create(1, 2, '', '', 'payer', config, payer_id=1, price=3600,
                                             is_match=match, caller_media_receipt=True)
             call = calls.calls[invitation['call_id']]
@@ -301,22 +308,41 @@ def test_user_initiated_card_income_uses_the_answering_host_capability(
                 assert (payer['used_card'], payer['free_seconds']) == (with_card, 20 if match else 60)
                 host = calls.snapshot(call, 2, 'host')
                 notice = 'host_free_match_seconds' if match else 'host_free_call_card'
-                assert (notice in host) == (not earns)
-                assert await calls.acknowledge_payment(call, 1, 'payer', 1)
-                clock.now += timedelta(seconds=10)
-                assert calls.snapshot(call, 2, 'host')['host_current_income'] == (600 if earns else 0)
+                assert (notice in host) == (match and not with_card)
+                assert host['host_current_income'] == 0
+                assert host['host_current_income_money']['usd_micros'] == 0
+                assert 'host_current_income_money' not in calls.snapshot(call, 1, 'payer')
+                async with factory.begin() as db:
+                    fx = await db.get(HostIncomeFxSnapshot, 1)
+                    fx.quotes = {'PHP': {'as_of': quoted_at, 'rate': '60'}}
+                # An open call keeps its first quote after the snapshot changes.
+                if acknowledged:
+                    assert await calls.acknowledge_payment(call, 1, 'payer', 1)
+                clock.now += timedelta(seconds=elapsed)
+                host = calls.snapshot(call, 2, 'host')
+                assert host['host_current_income'] == (earned_diamonds or 0)
+                micros = (earned_diamonds or 0) * 102
+                assert host['host_current_income_money'] == {
+                    'usd_micros': micros, 'local_minor': (micros + 100) // 200,
+                    'fx': {'currency': 'PHP', 'fraction_digits': 2, 'updated_at': quoted_at},
+                }
             finally:
                 calls.end(call, 1, 'payer', config)
                 await asyncio.gather(*tuple(calls.tasks), return_exceptions=True)
 
             async with factory() as db:
                 row = await db.get(RealtimeBilling, call.id)
-                assert row.card_income_supported is supported
+                assert row.card_income_enabled is with_card
                 payer = await db.get(User, 1)
                 assert payer.balance == (5000 if with_card else 4600)
-                assert payer.call_card_num == payer.match_card_num == 0
+                assert payer.call_card_num == int(with_card and not match and not acknowledged)
+                assert payer.match_card_num == int(with_card and match and not acknowledged)
                 earning = await db.scalar(select(HostEarning))
-                assert (earning.diamonds if earning else None) == (600 if earns else None)
+                assert (earning.diamonds if earning else None) == earned_diamonds
+                if earning:
+                    assert earning.recognized_at is not None
+                    assert (earning.diamonds_per_usd, earning.net_revenue_bps, earning.share_bps) == (5000, 8500, 6000)
+                    assert earning.usd_micros == earned_diamonds * 102
         finally:
             await engine.dispose()
 

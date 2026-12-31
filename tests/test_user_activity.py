@@ -26,7 +26,7 @@ def activity_api(tmp_path, monkeypatch, request):
 
     from app import activity, database
     from app.models import AppList, User
-    from app.routers import admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, users
+    from app.routers import admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, user_feedback, users
     from app.security import create_token
 
     path = tmp_path / "activity.sqlite"
@@ -70,7 +70,7 @@ def activity_api(tmp_path, monkeypatch, request):
         return create_token({"sub": str(user_id), "sid": "fixture"})
 
     app = FastAPI(lifespan=lifespan)
-    for router in (admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, users):
+    for router in (admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, user_feedback, users):
         app.include_router(router.router)
     with TestClient(app, client=("2001:db8::42", 12345)) as client:
         yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
@@ -2777,7 +2777,7 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
                              is_real=True, balance=0, is_reward_received=True),
                         UserFollow(user_id=42, follow_user_id=43),
                         User(user_id=44, balance=4000, login_session_id='fixture', is_real=True),
-                        HostSettlementConfig(id=1, diamonds_per_usd=1000),
+                        HostSettlementConfig(id=1, diamonds_per_usd=5000, net_revenue_bps=8500),
                         Gift(id=9, gift_name='Gift', gift_price=1000),
                         HostApplication(account_id=owner.id, user_id=42, status='approved',
                                         country='Indonesia', languages='Indonesian', updated_at=datetime(2026, 4, 1))])
@@ -2830,9 +2830,9 @@ def test_linked_host_sessions_and_business_data_remain_separate(activity_api, mo
     result = client.post('/api/user/sendGift', headers={'Authorization': api.token(44)},
                          json={'user_id': host_uid, 'gift_id': 9})
     assert result.json()['code'] == 200
-    assert api.query('SELECT account_id, usd_micros FROM host_earnings') == [(500, 500000)]
+    assert api.query('SELECT account_id, usd_micros FROM host_earnings') == [(500, 102_000)]
     assert api.query('SELECT balance FROM app_users WHERE user_id=?', (host_uid,)) == [(0,)]
-    assert client.get('/api/host/income', headers=host).json()['data']['unbilled_cents'] == 50
+    assert client.get('/api/host/income', headers=host).json()['data']['unbilled_cents'] == 10
 
     async def seed_bill():
         async with api.sessions.begin() as db:

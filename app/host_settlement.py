@@ -98,6 +98,8 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
             return
         share_bps = net_revenue_bps = 10_000
     else:
+        # Calls and gifts use platform-wide USD settlement terms, not the
+        # payer's purchase channel, order history, or provenance of the diamonds.
         share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
         config = (await db.execute(select(
             HostSettlementConfig.diamonds_per_usd,

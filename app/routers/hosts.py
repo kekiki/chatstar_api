@@ -15,9 +15,9 @@ from app.database import get_db, get_db_readonly
 from app.host_agreement import PUBLIC_URL, VERSION_PATTERN, acceptance_data, current_agreement, matching_acceptance
 from app.host_booking_schedule import enabled as schedule_enabled
 from app.host_guild import active_membership
-from app.host_identity import hosting_binding
-from app.host_income_fx import host_income_quote
-from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, utcnow
+from app.host_identity import host_party, hosting_binding
+from app.host_income_fx import host_income_amount, stored_host_income_quote
+from app.host_settlement import HOST_INCOME_STATES, MIN_PAYOUT_CENTS, MICROS_PER_CENT, TZ, lock_host_close, share_micros, utcnow
 from app.models import (GuildSettlementStatement, HostAgreementAcceptance, HostApplication, HostEarning,
                         HostEarningAllocation, HostGuild, HostGuildMembership, HostPayout, HostSettlementConfig, User)
 from app.security import current_user, current_user_readonly
@@ -267,7 +267,7 @@ def _recognized_date(value):
     return value.replace(tzinfo=dt.timezone.utc).astimezone(TZ)
 
 
-async def _direct_income_summary(db, user, recognized, country):
+async def _direct_income_summary(db, user, recognized, quote):
     billed, awaiting, last_month, final_count = (await db.execute(select(
         func.coalesce(func.sum(HostPayout.gross_cents), 0),
         func.coalesce(func.sum(case((HostPayout.status != 'paid', HostPayout.gross_cents), else_=0)), 0),
@@ -284,8 +284,6 @@ async def _direct_income_summary(db, user, recognized, country):
         HostEarning.kind, func.sum(HostEarning.usd_micros), func.sum(HostEarning.diamonds),
         func.sum(unbilled_diamonds),
     ).where(*recognized).group_by(HostEarning.kind))).all()
-    quote = host_income_quote(country)
-
     def amount(diamonds, micros):
         return {'diamonds': diamonds, 'usd_micros': micros,
                 **({'local_minor': quote.minor_units(micros)} if quote else {})}
@@ -312,6 +310,42 @@ async def _direct_income_summary(db, user, recognized, country):
     }
 
 
+def _personal_income_summary(direct_by_kind, allocated_by_kind, quote):
+    # Use only the host's actual USD allocations, not the gross earning or
+    # guild's commission. Recompute local estimates after summing USD micros.
+    totals = {kind: row['usd_micros'] for kind, row in direct_by_kind.items()}
+    for kind, micros in allocated_by_kind:
+        key = kind if kind in _INCOME_KINDS else 'other'
+        totals[key] = totals.get(key, 0) + int(micros)
+
+    def amount(micros):
+        return {'usd_micros': micros,
+                **({'local_minor': quote.minor_units(micros)} if quote else {})}
+
+    return {'total': amount(sum(totals.values())),
+            'by_kind': {kind: amount(micros) for kind, micros in totals.items()}}
+
+
+@router.get('/call-income-preview')
+async def call_income_preview(response: Response, diamonds: Annotated[int, Query(ge=1000, le=100000)],
+                              user: User = Depends(current_user_readonly),
+                              db: AsyncSession = Depends(get_db_readonly, scope='function')):
+    response.headers['Cache-Control'] = 'no-store'
+    app = await db.scalar(select(HostApplication).where(host_party(user), HostApplication.status == 'active'))
+    if not app or not user.is_real or not user.is_anchor or user.is_review:
+        return ok(None)
+    config = await db.get(HostSettlementConfig, 1)
+    if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
+        return ok(None)
+    membership = await active_membership(db, user)
+    if membership is not None and membership.guild_commission_bps is None:
+        return ok(None)  # Historical guild pool is not the host's direct payout.
+    recruiting = app.recruiting_until is not None and app.recruiting_until > utcnow()
+    share = config.recruiting_call_share_bps if recruiting else config.call_share_bps
+    micros = share_micros(diamonds, config.diamonds_per_usd, share, config.net_revenue_bps)
+    return ok(host_income_amount(micros, await stored_host_income_quote(db, app.country)))
+
+
 @router.get('/income')
 async def income(response: Response, page: int = Query(1, ge=1, le=10000),
                  user: User = Depends(current_user_readonly),
@@ -336,8 +370,11 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
         else_=HostEarning.source_key,
     ).label('activity_key')
     data = {'currency': 'USD', 'view': view}
+    quote = await stored_host_income_quote(db, app.country) if view != 'payouts' else None
+    if quote:
+        data['fx'] = quote.metadata()
     if view in ('all', 'summary'):
-        data.update(await _direct_income_summary(db, user, recognized, app.country))
+        data.update(await _direct_income_summary(db, user, recognized, quote))
     earnings, payouts = [], []
     if view in ('all', 'earnings'):
         latest_at = func.max(HostEarning.recognized_at).label('recognized_at')
@@ -355,18 +392,22 @@ async def income(response: Response, page: int = Query(1, ge=1, le=10000),
             bill_filters.append(HostPayout.month == month)
         payouts = list(await db.scalars(select(HostPayout).where(*bill_filters).order_by(
             HostPayout.is_final.desc(), HostPayout.month.desc(), HostPayout.id.desc()).offset(offset).limit(limit)))
-    guild = await guild_income(db, user, activity_key, offset, view=view, kind=kind, month=month, month_range=month_range)
+    guild = await guild_income(db, user, activity_key, offset, view=view, kind=kind, month=month, month_range=month_range, quote=quote)
     guild_more = guild.pop('more') if guild else False
+    allocated_by_kind = guild.pop('_host_allocated_by_kind', ()) if guild else ()
+    if allocated_by_kind:
+        data['personal_summary'] = _personal_income_summary(data['summary']['by_kind'], allocated_by_kind, quote)
     return ok({**data,
                'more': len(earnings) == limit or len(payouts) == limit or guild_more,
                **({'guild': guild} if guild else {}),
                'earnings': [{'kind': row.kind, 'usd_micros': int(row.usd_micros), 'diamonds': int(row.diamonds),
+                             **({'local_minor': quote.minor_units(row.usd_micros)} if quote else {}),
                              'date': _recognized_date(row.recognized_at).strftime('%Y-%m-%d %H:%M:%S')}
                             for row in earnings[:_ACTIVITY_PAGE_SIZE]],
                'payouts': [_payout_response(row) for row in payouts[:_ACTIVITY_PAGE_SIZE]]})
 
 
-async def guild_income(db, user, activity_key, offset, *, view='all', kind=None, month=None, month_range=None):
+async def guild_income(db, user, activity_key, offset, *, view='all', kind=None, month=None, month_range=None, quote=None):
     current = await active_membership(db, user)
     if not current and not await db.scalar(select(HostGuildMembership.id).where(
         HostGuildMembership.host_account_id == user.id, HostGuildMembership.host_user_id == user.user_id,
@@ -378,15 +419,19 @@ async def guild_income(db, user, activity_key, offset, *, view='all', kind=None,
     data = {'current': {'name': (await db.get(HostGuild, current.guild_id)).name, 'mode': current.mode,
                         'commission_bps': current.guild_commission_bps} if current else None}
     if view in ('all', 'summary'):
-        total = await db.scalar(select(func.coalesce(func.sum(host_allocation.usd_micros), 0)).where(
-            host_allocation.recipient_kind == 'host', host_allocation.recipient_id == user.id,
-        ))
+        allocated_by_kind = (await db.execute(select(HostEarning.kind, func.sum(host_allocation.usd_micros))
+            .select_from(host_allocation).join(HostEarning, HostEarning.id == host_allocation.earning_id, isouter=True)
+            .where(host_allocation.recipient_kind == 'host', host_allocation.recipient_id == user.id)
+            .group_by(HostEarning.kind))).all()
+        total = sum(int(micros) for _, micros in allocated_by_kind)
         billed, pending = (await db.execute(select(
             func.coalesce(func.sum(statement.gross_cents), 0),
             func.coalesce(func.sum(case((statement.status != 'paid', statement.gross_cents), else_=0)), 0),
         ).where(*bill_filter))).one()
-        data.update({'unbilled_cents': int(total) // MICROS_PER_CENT - int(billed),
-                     'awaiting_payment_cents': int(pending)})
+        data.update({'_host_allocated_by_kind': allocated_by_kind,
+                     'unbilled_cents': total // MICROS_PER_CENT - int(billed),
+                     'awaiting_payment_cents': int(pending),
+                     **({'unbilled_local_minor': quote.minor_units(total - int(billed) * MICROS_PER_CENT)} if quote else {})})
     bills, ledger = [], []
     limit = _ACTIVITY_PAGE_SIZE + 1
     if view in ('all', 'payouts'):
@@ -417,6 +462,8 @@ async def guild_income(db, user, activity_key, offset, *, view='all', kind=None,
                          'status': b.status, 'net_cents': b.gross_cents - b.fee_cents if b.fee_cents is not None else None}
                         for b in bills[:_ACTIVITY_PAGE_SIZE]],
             'earnings': [{'kind': e.kind, 'guild_name': e.name, 'mode': e.mode, 'host_usd_micros': e.host_usd_micros,
+                          **({'local_minor': quote.minor_units(e.host_usd_micros)}
+                             if quote and e.host_usd_micros is not None else {}),
                           'date': _recognized_date(e.date).date().isoformat()}
                          for e in ledger[:_ACTIVITY_PAGE_SIZE]],
             'more': len(ledger) == limit or len(bills) == limit}

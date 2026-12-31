@@ -28,9 +28,9 @@ class RealtimeBilling(Base):
     # Snapshot at first charge; existing calls can still reverse credits already made.
     host_wallet_income_disabled = Column(Boolean, nullable=False, server_default=false())
     guild_membership_id = Column(Integer)  # Frozen at the first successful charge.
-    # Snapshot the settlement switch and client capability at first charge.
-    # Existing calls must not change behavior when the admin flips the switch.
+    # Retain the client capability flag for compatibility/telemetry only.
     card_income_supported = Column(Boolean, nullable=False, server_default=false())
+    # Freeze card income eligibility at first charge, including legacy calls.
     card_income_enabled = Column(Boolean, nullable=False, server_default=false())
     opened = Column(Boolean, nullable=False, default=False)
     finished = Column(Boolean, nullable=False, default=False)

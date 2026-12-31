@@ -204,8 +204,7 @@ class RealtimeCall:
     ended_by: str | None = None
     audit_reason: str = 'server_error'
     payment: MeterUpdate | None = None
-    # New clients opt into card-income UI/settlement semantics. Legacy clients
-    # omit this field and keep the historical host-free behavior.
+    # Legacy protocol field retained for telemetry, never used to decide card earnings.
     card_income_supported: bool = False
     pushed_until: int = 0
     payment_ack: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -368,10 +367,12 @@ class RealtimeCalls:
                     data['payment'] = call.payment.to_wire(call.price, call.is_match)
                 elif not call.appointment_id:
                     data['host_current_income'] = call.payment.host_current_income(call.price, call.is_match)
+                    if (amount := call.payment.host_current_income_amount()) is not None:
+                        data['host_current_income_money'] = amount
                     if (call.is_match and call.caller == call.payer
                             and call.payment.period == 1 and call.payment.free_seconds > 0
                             and (not call.payment.used_card or not call.payment.card_income_enabled)):
-                        # Diamond match admission and legacy card usage do not pay the host.
+                        # Diamond match admission and pre-change non-earning segments do not pay.
                         data['host_free_match_seconds'] = call.payment.free_seconds
                     elif call.payment.host_free_call_card:
                         data['host_free_call_card'] = True
@@ -648,6 +649,9 @@ class RealtimeCalls:
 
         async def publish_payment(payment):
             call.payment_ack.clear()
+            if call.payment is not None:
+                # Keep the first quote (including no quote) for the whole call.
+                payment = replace(payment, host_income_fx=call.payment.host_income_fx)
             call.payment = payment
             call.media_setup_resolved.set()
             self._publish(call)

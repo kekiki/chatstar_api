@@ -757,7 +757,9 @@ def test_gift_to_real_host_without_settlement_only_charges_sender(billing_api):
 
 def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
     billing_api.query('UPDATE app_users SET balance = 45 WHERE user_id = 10')
-    billing_api.query("INSERT INTO host_settlement_config (id, diamonds_per_usd, call_share_bps) VALUES (1, 1000, 6000)")
+    billing_api.query("""INSERT INTO host_settlement_config (id, diamonds_per_usd, gift_share_bps, net_revenue_bps)
+        VALUES (1, 5000, 6000, 8500)""")
+    assert billing_api.query('SELECT COUNT(*) FROM pay_orders') == [(0,)]
     billing_api.query("""INSERT INTO host_applications (account_id, user_id, country, languages, status, updated_at)
         SELECT id, user_id, 'Philippines', 'English', 'active', '2026-03-01' FROM app_users WHERE user_id=30""")
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 1})
@@ -766,7 +768,7 @@ def test_managed_host_gift_uses_spend_even_without_a_purchase(billing_api):
     response = billing_api.client.post('/api/user/sendGift', json={'gift_id': 1, 'user_id': 30, 'num': 2})
     assert response.status_code == 200 and response.json()['code'] == 200
     assert billing_api.query('SELECT diamonds, share_bps, net_revenue_bps, usd_micros, kind FROM host_earnings ORDER BY id') == [
-        (15, 5000, 10_000, 7500, 'gift'), (30, 3333, 7000, 6999, 'gift'),
+        (15, 6000, 8500, 1530, 'gift'), (30, 3333, 7000, 1400, 'gift'),
     ]
     assert billing_api.query('SELECT balance FROM app_users WHERE user_id=30') == [(0,)]
     assert billing_api.query('SELECT balance FROM app_users WHERE user_id=10') == [(0,)]

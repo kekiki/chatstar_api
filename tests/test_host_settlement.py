@@ -85,6 +85,9 @@ def test_share_micros_rounds_half_up(diamonds, rate, bps, expected):
 
 
 @pytest.mark.parametrize('diamonds,rate,share_bps,net_bps,expected', [
+    (2_400, 5000, 6000, 8500, 244_800),
+    (2_400, 5000, 7000, 8500, 285_600),
+    (3_600, 5000, 6000, 8500, 367_200),
     (10_000, 1000, 5000, 8500, 4_250_000),
     (10_000, 1000, 5000, 7000, 3_500_000),
     (10_000, 1000, 5000, 0, 0),
@@ -97,8 +100,10 @@ def test_share_micros_applies_net_revenue_before_rounding(diamonds, rate, share_
     assert share_micros(diamonds, rate, share_bps, net_bps) == expected
 
 
-@pytest.mark.parametrize('is_match,with_card,first_eligible', [(False, False, True), (False, True, False), (True, False, False), (True, True, False)])
-def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(monkeypatch, is_match, with_card, first_eligible):
+@pytest.mark.parametrize('is_match,with_card,first_diamonds', [
+    (False, False, 1000), (False, True, 1000), (True, False, 0), (True, True, 333),
+])
+def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(monkeypatch, is_match, with_card, first_diamonds):
     from app import realtime_billing as billing
     from app.database import Base
     from app.models import HostApplication, HostEarning, HostSettlementConfig, User
@@ -126,14 +131,20 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
             assert first is not None
             async with factory.begin() as db:
                 events = list(await db.scalars(select(HostEarning)))
-                assert len(events) == first_eligible
+                assert len(events) == int(first_diamonds > 0)
                 assert all(event.recognized_at is None for event in events)
                 cfg = await db.get(HostSettlementConfig, 1)
                 cfg.diamonds_per_usd, cfg.call_share_bps, cfg.net_revenue_bps = 2000, 3500, 8500
             assert await meter.acknowledge(call.id, 1)
             assert await meter.acknowledge(call.id, 1)
             monkeypatch.setattr(billing, 'now', lambda: first.paid_until)
-            assert (await meter.debit(call.id)).period == 2
+            renewed = await meter.debit(call.id)
+            assert renewed.period == 2
+            assert renewed.host_current_income_amount()['usd_micros'] == first_diamonds * 600
+            # The renewal captures today's terms; the acknowledged first
+            # segment keeps its original terms, including match proration.
+            view = billing.replace(renewed, applied_period=2, paid_until=first.paid_until)
+            assert view.host_current_income_amount()['usd_micros'] == first_diamonds * 600 + 148_750
             async with factory() as db:
                 second = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'call:test:2'))
                 assert (second.share_bps, second.net_revenue_bps, second.usd_micros, second.recognized_at) == (
@@ -142,9 +153,10 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
             await meter.finish(call.id, first.paid_until)  # The second debit never received an acknowledgement.
             async with factory() as db:
                 events = list(await db.scalars(select(HostEarning)))
-                assert len(events) == first_eligible
+                assert len(events) == int(first_diamonds > 0)
                 if events:
-                    assert events[0].recognized_at and events[0].usd_micros == 600_000
+                    assert events[0].recognized_at and events[0].diamonds == first_diamonds
+                    assert events[0].usd_micros == first_diamonds * 600
                     assert events[0].diamonds_per_usd == 1000
                     assert events[0].share_bps == 6000
                     assert events[0].net_revenue_bps == 10_000
@@ -605,7 +617,8 @@ def test_empty_legacy_config_upgrades_to_60_percent_without_history():
         assert db.execute(text('SELECT call_share_bps, gift_share_bps FROM host_settlement_config')).one() == (6000, 6000)
 
 
-def test_recruitment_period_uses_70_percent_and_then_regular_share(monkeypatch):
+@pytest.mark.parametrize('linked', [False, True])
+def test_recruitment_period_uses_70_percent_and_then_regular_share(monkeypatch, linked):
     from app.database import Base
     from app.host_settlement import record_earning
     from app.models import HostApplication, HostEarning, HostSettlementConfig, User
@@ -621,26 +634,31 @@ def test_recruitment_period_uses_70_percent_and_then_regular_share(monkeypatch):
             async with factory.begin() as db:
                 db.add_all([
                     User(id=12, user_id=102, balance=0, is_anchor=True, is_real=True),
-                    HostSettlementConfig(id=1, diamonds_per_usd=1000, call_share_bps=6000,
+                    HostSettlementConfig(id=1, diamonds_per_usd=5000, call_share_bps=6000,
                                          gift_share_bps=6000, recruiting_call_share_bps=7000,
-                                         recruiting_gift_share_bps=7000, net_revenue_bps=10000),
-                    HostApplication(account_id=12, user_id=102, country='US', languages='English',
+                                         recruiting_gift_share_bps=7000, net_revenue_bps=8500),
+                    HostApplication(account_id=9 if linked else 12, user_id=99 if linked else 102,
+                                    host_account_id=12 if linked else None, host_user_id=102 if linked else None,
+                                    country='US', languages='English',
                                     status='active', paypal_email='host@example.org', updated_at=at,
                                     recruiting_started_at=at, recruiting_until=at + dt.timedelta(days=90)),
                 ])
+                if linked:
+                    db.add(User(id=9, user_id=99))
                 host = await db.get(User, 12)
                 await record_earning(db, host, kind='gift', source_key='gift:recruiting',
-                                     diamonds=1000, recognized=True)
+                                     diamonds=2400, recognized=True)
                 await db.flush()
                 first = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'gift:recruiting'))
-                assert (first.share_bps, first.usd_micros) == (7000, 700_000)
-                app = await db.get(HostApplication, 12)
+                assert (first.diamonds_per_usd, first.net_revenue_bps, first.share_bps, first.usd_micros) == (5000, 8500, 7000, 285_600)
+                app = await db.get(HostApplication, 9 if linked else 12)
                 app.recruiting_until = at - dt.timedelta(seconds=1)
                 await record_earning(db, host, kind='gift', source_key='gift:regular',
-                                     diamonds=1000, recognized=True)
+                                     diamonds=2400, recognized=True)
                 await db.flush()
                 second = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'gift:regular'))
-                assert (second.share_bps, second.usd_micros) == (6000, 600_000)
+                assert first.usd_micros == 285_600  # Previously recognized earnings do not change.
+                assert (second.diamonds_per_usd, second.net_revenue_bps, second.share_bps, second.usd_micros) == (5000, 8500, 6000, 244_800)
         finally:
             await engine.dispose()
 

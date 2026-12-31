@@ -19,9 +19,11 @@ from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.private_playback import validate_private_playback_settings
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
+from app.routers import user_feedback
 from app.routers import acquisition, admin_presence, call_summary, discovery_operations, host_appointments, host_booking_schedule, host_signing
 from app.routers import android_restore, auth, chat, orders, paypal_checkout, users, gifts, tasks, social, transactions, calls, realtime_calls, rtdn, hosts
 from app.runtime_observability import monitor_runtime
+from app.host_income_fx_refresh import monitor_host_income_fx
 from app.host_settlement import monitor_host_settlements
 from app.host_appointments import monitor_appointments
 from app.security.android_restore import PACKAGE, fingerprints
@@ -57,6 +59,7 @@ async def lifespan(app: FastAPI):
         tasks = [asyncio.create_task(monitor()) for monitor in (
             ws_manager.monitor_sessions, presence_subscriptions.monitor, monitor_runtime, monitor_host_settlements,
             monitor_online_system_messages, monitor_upload_deletions, monitor_appointment_reminders,
+            monitor_host_income_fx,
         )]
         tasks.append(asyncio.create_task(monitor_appointments(lambda: host_appointments.rtc_healthy(client))))
         try:
@@ -133,6 +136,7 @@ api.include_router(auth.router)
 api.include_router(acquisition.router)
 api.include_router(android_restore.router)
 api.include_router(users.router)
+api.include_router(user_feedback.router)
 api.include_router(discovery_operations.router)
 api.include_router(host_booking_schedule.router)
 api.include_router(host_appointments.router)

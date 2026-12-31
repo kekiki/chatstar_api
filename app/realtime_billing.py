@@ -2,7 +2,7 @@
 import asyncio
 import datetime as dt
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy import select, update
 
@@ -11,13 +11,14 @@ from app.call_fees import (
     CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, MATCH_FREE_SECONDS, CallDebit, anchor_income, apply_call_debit, call_wallets,
     change_anchor_income, initial_debit, period_wallet_income, prorated_income, refund_call_debit,
 )
-from app.models import Call, CallAudit, HostSettlementConfig, RealtimeBilling
-from app.host_identity import are_paired, hosting_binding, login_binding
+from app.models import Call, CallAudit, HostApplication, HostEarning, HostGuildMembership, RealtimeBilling
+from app.host_identity import are_paired, host_party, hosting_binding, login_binding
+from app.host_income_fx import HostIncomeQuote, host_income_amount, stored_host_income_quote
 from app.host_guild import active_membership
 from app.host_appointments import finish_realtime, link_realtime
 from app.models.host_appointment import HostAppointment
 from app.host_settlement import (HOST_BLOCKED_STATES, adjust_call_earnings, discard_segment, host_status,
-                                 is_paused, recognize_segment, record_earning)
+                                 is_paused, recognize_segment, record_earning, share_micros)
 from app.models.task import TYPE_ACTIVE_CALL, TYPE_MATCH_TIMES
 from app.models.transaction import ASSET_CALL_CARD, ASSET_DIAMOND
 from app.routers.tasks import add_task_progress
@@ -27,6 +28,22 @@ from app.wallet import locked_wallet
 
 def now():
     return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+@dataclass(frozen=True)
+class HostSegmentRate:
+    diamonds: int
+    diamonds_per_usd: int
+    share_bps: int
+    net_revenue_bps: int
+
+    @classmethod
+    def from_earning(cls, earning):
+        return cls(earning.diamonds, earning.diamonds_per_usd, earning.share_bps, earning.net_revenue_bps)
+
+    def for_seconds(self, seconds):
+        return share_micros(prorated_income(self.diamonds, seconds), self.diamonds_per_usd,
+                            self.share_bps, self.net_revenue_bps)
 
 
 @dataclass(frozen=True)
@@ -40,6 +57,9 @@ class MeterUpdate:
     card_income_enabled: bool = False
     applied_period: int = field(default=0, compare=False)
     host_income_enabled: bool = True
+    completed_host_usd_micros: int | None = None
+    current_host_rate: HostSegmentRate | None = None
+    host_income_fx: HostIncomeQuote | None = None
 
     def to_wire(self, price, is_match):
         return {'remaining_ms': max(0, math.ceil((self.paid_until - now()).total_seconds() * 1000)),
@@ -70,12 +90,22 @@ class MeterUpdate:
             first = segment_income(1)
             income += prorated_income(first, self.free_seconds) - first
         if self.applied_period == self.period:
-            segment_seconds = self.free_seconds if self.period == 1 and self.free_seconds else 60
-            remaining = max(0.0, (self.paid_until - now()).total_seconds())
-            elapsed = min(segment_seconds, max(0.0, segment_seconds - remaining))
             income -= segment_income(self.period)
-            income += prorated_income(segment_income(self.period), elapsed)
+            income += prorated_income(segment_income(self.period), self._current_elapsed())
         return income
+
+    def _current_elapsed(self):
+        seconds = self.free_seconds if self.period == 1 and self.free_seconds else 60
+        remaining = max(0.0, (self.paid_until - now()).total_seconds())
+        return min(seconds, max(0.0, seconds - remaining))
+
+    def host_current_income_amount(self):
+        if self.completed_host_usd_micros is None:
+            return None
+        micros = self.completed_host_usd_micros
+        if self.current_host_rate is not None and self.applied_period == self.period:
+            micros += self.current_host_rate.for_seconds(self._current_elapsed())
+        return host_income_amount(micros, self.host_income_fx)
 
 
 class RealtimeMeter:
@@ -164,7 +194,7 @@ class RealtimeMeter:
             if row is None or row.finished:
                 return None
             if row.opened:
-                return self._snapshot(row)
+                return await self._income_snapshot(db, row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
             if (payer is None or anchor is None or await is_paused(db, anchor)
@@ -179,8 +209,7 @@ class RealtimeMeter:
             if debit is None:
                 return None
             started = now()
-            # For a host answering a call, the capability is learned after
-            # reservation. Snapshot it atomically with the first debit.
+            # Compatibility telemetry only; no longer controls card earnings.
             if card_income_supported is not None:
                 row.card_income_supported = card_income_supported
             call = Call(user_id=payer_id, anchor_id=anchor_id, url='',
@@ -203,16 +232,9 @@ class RealtimeMeter:
             if row.host_usd_managed:
                 membership = await active_membership(db, anchor)
                 row.guild_membership_id = membership.id if membership else None
-            settlement_card_income = await db.scalar(
-                select(HostSettlementConfig.card_income_enabled).where(HostSettlementConfig.id == 1)
-            )
-            # The switch is only applied when the host app explicitly supports
-            # the new protocol. Missing capability means the legacy behavior:
-            # card/match-card segments do not create host USD income.
-            row.card_income_enabled = bool(
-                row.host_usd_managed and settlement_card_income and
-                row.card_income_supported
-            )
+            # Freeze eligibility for this call. A confirmed card segment for an
+            # active settlement host pays regardless of client version.
+            row.card_income_enabled = row.host_usd_managed and debit.used_card
             income = (anchor_income(debit, row.price, is_match=row.is_match, first=True)
                       if row.credits_host_wallet else 0)
             await change_anchor_income(db, anchor, income, row.is_match)
@@ -221,14 +243,17 @@ class RealtimeMeter:
                     await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
                                          diamonds=debit.amount, recognized=False,
                                          guild_membership_id=row.guild_membership_id)
-                elif debit.used_card and row.card_income_enabled:
+                elif row.card_income_enabled:
                     await record_earning(db, anchor, kind='call', source_key=f'call:{session_id}:1',
                                          diamonds=row.price, recognized=False,
                                          guild_membership_id=row.guild_membership_id)
             wallets = [payer] if debit.amount else []
             if income:
                 wallets.append(anchor)
-            result = self._snapshot(row)
+            result = await self._income_snapshot(db, row)
+            if result.completed_host_usd_micros is not None:
+                country = await db.scalar(select(HostApplication.country).where(host_party(anchor)))
+                result = replace(result, host_income_fx=await stored_host_income_quote(db, country))
         await self._notify(*wallets)
         return result
 
@@ -242,7 +267,7 @@ class RealtimeMeter:
             if await self._booking(db, session_id) is not None:
                 return None  # A prepaid booking can never renew from the consumer wallet.
             if row.applied_period != row.billing_period or now() < row.paid_until:
-                return self._snapshot(row)
+                return await self._income_snapshot(db, row)
             payer_id, anchor_id = self._parties(row)
             payer, anchor = await call_wallets(db, payer_id, anchor_id)
             if payer is None or anchor is None or (payer.balance or 0) < row.price:
@@ -267,7 +292,7 @@ class RealtimeMeter:
                 await change_anchor_income(db, anchor, debit.amount, row.is_match)
             if debit.amount:
                 wallets = [payer, anchor] if row.credits_host_wallet else [payer]
-            result = self._snapshot(row)
+            result = await self._income_snapshot(db, row)
         await self._notify(*wallets)
         return result
 
@@ -416,11 +441,39 @@ class RealtimeMeter:
                              .values(finished=RealtimeBilling.finished))
         return await db.scalar(select(RealtimeBilling).where(RealtimeBilling.session_id == session_id).with_for_update())
 
+    async def _income_snapshot(self, db, row):
+        snapshot = self._snapshot(row)
+        if not row.host_usd_managed:
+            return snapshot
+        if row.guild_membership_id is not None:
+            membership = await db.get(HostGuildMembership, row.guild_membership_id)
+            if membership is None or membership.guild_commission_bps is None:
+                return snapshot  # Never show a legacy guild pool as the host's amount.
+        # Build only at billing boundaries, never on each client status poll.
+        # The same rate snapshots drive final settlement. Include completed
+        # acknowledged periods only; the current one is prorated after ack.
+        await db.flush()
+        prefix = f'call:{row.session_id}:'
+        current_key = f'{prefix}{snapshot.period}'
+        earned = (await db.scalars(select(HostEarning).where(
+            HostEarning.source_key.startswith(prefix, autoescape=True)
+        ))).all()
+        completed, current = 0, None
+        for earning in earned:
+            if earning.source_key == current_key:
+                current = HostSegmentRate.from_earning(earning)
+            elif earning.recognized_at is not None:
+                if earning.source_key == prefix + '1' and row.first_seconds != 60:
+                    completed += HostSegmentRate.from_earning(earning).for_seconds(row.first_seconds)
+                else:
+                    completed += earning.usd_micros
+        return replace(snapshot, completed_host_usd_micros=completed, current_host_rate=current)
+
     @staticmethod
     def _snapshot(row) -> MeterUpdate:
         used_card = row.first_asset != ASSET_DIAMOND
         period = row.billing_period or 1
-        # Managed hosts only earn on cards when the settlement switch permits it.
+        # Keep the no-income notice for zero-price and pre-change in-flight calls.
         host_free_call_card = (period == 1 and row.first_asset == ASSET_CALL_CARD
                                and ((row.host_usd_managed and not row.card_income_enabled)
                                     or row.price == 0))

@@ -25,9 +25,6 @@ class HostSettlementConfig(Base):
     recruiting_gift_share_bps = Column(Integer, CheckConstraint('recruiting_gift_share_bps BETWEEN 0 AND 10000'),
                                        nullable=False, server_default='7000')
     recruiting_days = Column(Integer, nullable=False, server_default='90')
-    # When enabled, supported clients let call/match cards create a one-minute
-    # call earning instead of treating the card segment as host-free.
-    card_income_enabled = Column(Boolean, nullable=False, server_default=false())
     last_closed_month = Column(String(7))
     agreement_version = Column(String(32))
     agreement_draft = deferred(Column(Text))

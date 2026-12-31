@@ -67,6 +67,8 @@ def test_income_summary_and_independent_filtered_history(monkeypatch):
                                        guild_membership_id=guild)
 
                 guild_earned = earning('guild:gift', 'gift', 4000, 4_000_000, after, guild=5)
+                guild_split = earning('guild:call', 'call', 1000, 750_000, before, guild=5)
+                guild_task = earning('guild:task', 'task', 120, 120_000, before, guild=5)
                 call = f'call:{"a" * 32}'
                 db.add_all([
                     earning('task:1', 'task', 200, 200_000, before),
@@ -76,7 +78,7 @@ def test_income_summary_and_independent_filtered_history(monkeypatch):
                     earning('adjustment:1', 'adjustment', -2, -1_000, before),
                     earning('call:pending', 'call', 1000, 1_000_000, None),
                     earning('gift:other', 'gift', 9999, 9_999_000, after, account_id=12),
-                    guild_earned,
+                    guild_earned, guild_split, guild_task,
                     *(earning(f'gift:{i}', 'gift', 10, 6_000, before) for i in range(26)),
                 ])
                 db.add(HostPayout(account_id=11, month='2026-04', gross_cents=30,
@@ -85,6 +87,14 @@ def test_income_summary_and_independent_filtered_history(monkeypatch):
                 await db.flush()
                 db.add(HostEarningAllocation(earning_id=guild_earned.id, recipient_kind='guild', recipient_id=7,
                                              paypal_email='guild@example.test', usd_micros=4_000_000, eligible_at=after))
+                db.add_all([
+                    HostEarningAllocation(earning_id=guild_split.id, recipient_kind='guild', recipient_id=7,
+                                          paypal_email='guild@example.test', usd_micros=300_000, eligible_at=before),
+                    HostEarningAllocation(earning_id=guild_split.id, recipient_kind='host', recipient_id=11,
+                                          paypal_email='host@example.test', usd_micros=450_000, eligible_at=before),
+                    HostEarningAllocation(earning_id=guild_task.id, recipient_kind='host', recipient_id=11,
+                                          paypal_email='host@example.test', usd_micros=120_000, eligible_at=before),
+                ])
             async with factory() as db:
                 user = SimpleNamespace(id=11, user_id=101)
 
@@ -103,19 +113,31 @@ def test_income_summary_and_independent_filtered_history(monkeypatch):
                     'refund': {'diamonds': -20, 'usd_micros': -10_000, 'local_minor': -50},
                     'other': {'diamonds': -2, 'usd_micros': -1_000, 'local_minor': -5},
                 }
-                assert summary['guild']['unbilled_cents'] == 0
+                assert summary['personal_summary'] == {
+                    'total': {'usd_micros': 1_165_000, 'local_minor': 5825},
+                    'by_kind': {
+                        'task': {'usd_micros': 320_000, 'local_minor': 1600},
+                        'call': {'usd_micros': 700_000, 'local_minor': 3500},
+                        'gift': {'usd_micros': 156_000, 'local_minor': 780},
+                        'refund': {'usd_micros': -10_000, 'local_minor': -50},
+                        'other': {'usd_micros': -1_000, 'local_minor': -5},
+                    },
+                }
+                assert summary['guild']['unbilled_cents'] == 57
+                assert '_host_allocated_by_kind' not in summary['guild']
                 assert summary['earnings'] == summary['payouts'] == []
                 assert summary['more'] is False
 
                 gifts = await data(view='earnings', kind='gift', month='2026-04')
                 assert len(gifts['earnings']) == 25 and gifts['more'] is True
-                assert gifts['payouts'] == [] and 'summary' not in gifts
+                assert gifts['payouts'] == [] and 'summary' not in gifts and 'personal_summary' not in gifts
                 tail = await data(view='earnings', kind='gift', month='2026-04', page=2)
                 assert len(tail['earnings']) == 1 and tail['more'] is False
                 assert not gifts['guild']['earnings']
                 may = await data(view='earnings', month='2026-05')
                 assert {entry['kind'] for entry in may['earnings']} == {'call', 'refund'}
-                assert next(row for row in may['earnings'] if row['kind'] == 'call')['diamonds'] == 400
+                call_row = next(row for row in may['earnings'] if row['kind'] == 'call')
+                assert (call_row['diamonds'], call_row['local_minor'], may['fx']['currency']) == (400, 1250, 'PHP')
                 assert (await data(view='earnings', kind='call', month='2026-04'))['earnings'] == []
                 assert may['guild']['earnings'][0]['host_usd_micros'] is None
 
@@ -123,6 +145,51 @@ def test_income_summary_and_independent_filtered_history(monkeypatch):
                 assert [bill['gross_cents'] for bill in bills['payouts']] == [30]
                 assert bills['currency'] == 'USD' and bills['more'] is False
                 assert bills['earnings'] == [] and 'summary' not in bills
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_call_income_preview_is_private_and_uses_settlement_terms(monkeypatch):
+    from fastapi import Response
+    from app.database import Base
+    from app.models import HostApplication, HostIncomeFxSnapshot, HostSettlementConfig
+    from app.routers.hosts import call_income_preview
+
+    now = dt.datetime.now(dt.timezone.utc)
+    monkeypatch.setenv('HOST_INCOME_FX_JSON', '{}')
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        factory = async_sessionmaker(engine)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            async with factory.begin() as db:
+                db.add(HostSettlementConfig(id=1, diamonds_per_usd=5000, net_revenue_bps=8500))
+                db.add(HostIncomeFxSnapshot(id=1, refreshed_at=now.replace(tzinfo=None),
+                                            quotes={'PHP': {'as_of': now.isoformat(), 'rate': '50'}}))
+                db.add(HostApplication(account_id=11, user_id=101, status='active', languages='English',
+                                       country='Philippines', updated_at=now.replace(tzinfo=None)))
+            async with factory.begin() as db:
+                user = SimpleNamespace(id=11, user_id=101, is_anchor=True, is_real=True, is_review=False, country='US')
+                response = Response()
+                result = await call_income_preview(response=response, diamonds=2400, user=user, db=db)
+                assert response.headers['cache-control'] == 'no-store'
+                assert result['data'] == {'usd_micros': 244_800, 'local_minor': 1224,
+                                          'fx': {'currency': 'PHP', 'fraction_digits': 2, 'updated_at': now.isoformat()}}
+                app = await db.get(HostApplication, 11)
+                app.recruiting_until = now.replace(tzinfo=None) + dt.timedelta(days=1)
+                result = await call_income_preview(response=Response(), diamonds=3000, user=user, db=db)
+                assert result['data']['usd_micros'] == 357_000
+                assert result['data']['local_minor'] == 1785
+                await db.delete(await db.get(HostIncomeFxSnapshot, 1))
+                await db.flush()
+                result = await call_income_preview(response=Response(), diamonds=2400, user=user, db=db)
+                assert result['data'] == {'usd_micros': 285_600}
+                user.id = 12
+                assert (await call_income_preview(response=Response(), diamonds=2400, user=user, db=db))['data'] is None
         finally:
             await engine.dispose()
 

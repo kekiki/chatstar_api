@@ -377,19 +377,6 @@ def _upgrade_host_rejection(sync_conn):
         sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} rejection_reason VARCHAR(500)'))
 
 
-def _upgrade_host_card_income(sync_conn):
-    from sqlalchemy import inspect, text
-
-    inspector = inspect(sync_conn)
-    columns = {column['name'] for column in inspector.get_columns('host_settlement_config')}
-    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
-    if 'card_income_enabled' not in columns:
-        sync_conn.execute(text(
-            f'ALTER TABLE host_settlement_config ADD COLUMN{guard} '
-            'card_income_enabled BOOLEAN NOT NULL DEFAULT FALSE'
-        ))
-
-
 def _upgrade_host_shares(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -646,7 +633,6 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_recruitment_terms)
         await conn.run_sync(_upgrade_host_guild_routing)
         await conn.run_sync(_upgrade_independent_guild_commission)
-        await conn.run_sync(_upgrade_host_card_income)
         await conn.run_sync(_upgrade_pay_orders)
         await conn.run_sync(_upgrade_app_users)
         await conn.run_sync(_upgrade_welcome_reward_notice)
