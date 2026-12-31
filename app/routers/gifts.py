@@ -85,7 +85,7 @@ async def send_gift(
         raise HTTPException(status_code=400, detail="Cannot send gift to yourself")
 
     gift = await db.get(Gift, data.gift_id)
-    if gift is None or not gift.enabled:
+    if gift is None:
         raise HTTPException(status_code=404, detail="Gift not found")
 
     audit = (await active_gift_audit(db, data.call_ref, user.user_id, data.user_id)
