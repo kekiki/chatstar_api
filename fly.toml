@@ -5,6 +5,7 @@ primary_region = "sin"
 dockerfile = "Dockerfile"
 
 [env]
+HOST_SIGNING_PUBLIC_URL = "https://api.chatstarapp.xyz/host-signing"
 PORT = "8080"
 LOG_FORMAT = "json"
 LOG_LEVEL = "INFO"

@@ -3123,3 +3123,76 @@ def test_booking_chat_card_reaches_online_host_after_commit(activity_api):
         ws.send_json({'action': 'ping'})
         assert ws.receive_json()['event'] != WS_EVENT_SEND_CHAT_MESSAGE
     assert api.query("SELECT is_delivered FROM chat_messages WHERE msg_no='booking-card'") == [(1,)]
+
+
+def test_avatar_moderation_keeps_default_until_next_upload_is_approved(activity_api, monkeypatch):
+    from app import config
+    from app.avatar_moderation import avatar_fingerprint
+    from app.models import AvatarModerationEvent, User, UserUpload
+    from sqlalchemy import select
+
+    api = activity_api
+    monkeypatch.setattr(config, 'R2_PUBLIC_DOMAIN', 'https://cdn.example.test')
+    monkeypatch.setattr(config, 'MEDIA_LEGACY_BASE_URLS', ('https://legacy.example.test',))
+    default = 'https://cdn.example.test/defaults/avatars/1_m.jpg'
+    removed = 'https://cdn.example.test/users/removed.jpg'
+    submitted = 'https://cdn.example.test/users/submitted.jpg'
+    head = AsyncMock(return_value={'ETag': '"v1"', 'ContentLength': 105})
+    monkeypatch.setattr('app.avatar_moderation.run_in_threadpool', head)
+    monkeypatch.setattr('app.avatar_moderation.get_r2_client', lambda: SimpleNamespace(
+        bucket_name=config.R2_BUCKET_NAME, r2_client=SimpleNamespace(head_object=object()),
+    ))
+    deliver = AsyncMock()
+    monkeypatch.setattr('app.avatar_moderation.deliver_pending_chat_messages', deliver)
+
+    async def setup():
+        async with api.sessions.begin() as db:
+            user = await db.scalar(select(User).where(User.user_id == 42))
+            other = await db.scalar(select(User).where(User.user_id == 43))
+            user.avatar = default
+            db.add_all([
+                AvatarModerationEvent(account_id=user.id, action='removed', reason='sexual_content', created_at=1,
+                                      fingerprint=avatar_fingerprint(removed), blocked_until=2_000_000_000),
+                UserUpload(bucket=config.R2_BUCKET_NAME, object_key='users/submitted.jpg', owner_account_id=user.id,
+                           private_storage=False),
+                UserUpload(bucket=config.R2_BUCKET_NAME, object_key='users/other.jpg', owner_account_id=other.id,
+                           private_storage=False),
+            ])
+    asyncio.run(setup())
+
+    def edit(avatar):
+        return api.client.post('/api/user/updateInfo', headers=api.headers, json={'avatar': avatar})
+
+    assert edit(submitted).status_code == 403
+    assert head.await_count == 0
+    monkeypatch.setattr('app.avatar_moderation.time', lambda: 2_000_000_001)
+    assert edit('https://legacy.example.test/users/removed.jpg').status_code == 422
+    assert edit('https://cdn.example.test/users/other.jpg').status_code == 422
+    assert edit('https://outside.example.test/new.jpg').status_code == 422
+    assert head.await_count == 0
+    response = edit(submitted)
+    assert response.status_code == 200, response.text
+    assert response.json()['data']['avatar'] == default
+    assert response.json()['data']['avatar_review_status'] == 'pending'
+    assert edit(submitted).status_code == 409
+    assert head.await_count == deliver.await_count == 1
+    assert api.query('SELECT action, candidate_key, candidate_etag FROM avatar_moderation_events ORDER BY id') == [
+        ('removed', None, None), ('submitted', 'users/submitted.jpg', '"v1"'),
+    ]
+    assert api.query('SELECT sender_id, receiver_id FROM chat_messages WHERE replay_on_reconnect') == [(999999, 42)]
+    assert api.client.get('/api/user/info', headers=api.headers).json()['data']['avatar'] == default
+    assert api.client.post('/api/user/updateInfo', headers=api.headers, json={'nickname': 'Still usable'}).status_code == 200
+
+
+def test_user_report_snapshots_the_avatar_before_a_later_edit(activity_api):
+    from app.avatar_moderation import avatar_fingerprint
+
+    api = activity_api
+    old = 'https://example.test/before.jpg'
+    newer = 'https://example.test/after.jpg'
+    headers = {'Authorization': f'Bearer {api.token(43)}'}
+    assert api.client.post('/api/user/updateInfo', headers=headers, json={'avatar': old}).status_code == 200
+    report = api.client.post('/api/user/report', headers=api.headers, json={'target_user_id': 43, 'reason': 'photo'})
+    assert report.status_code == 200, report.text
+    assert api.client.post('/api/user/updateInfo', headers=headers, json={'avatar': newer}).status_code == 200
+    assert api.query('SELECT fingerprint FROM avatar_report_snapshots') == [(avatar_fingerprint(old),)]

@@ -144,9 +144,9 @@ def test_rtc_cash_earned_only_after_ack_with_frozen_rate_and_no_diamond_credit(m
                 events = list(await db.scalars(select(HostEarning)))
                 assert len(events) == first_eligible
                 if events:
-                    assert events[0].recognized_at and events[0].usd_micros == 500_000
+                    assert events[0].recognized_at and events[0].usd_micros == 600_000
                     assert events[0].diamonds_per_usd == 1000
-                    assert events[0].share_bps == 5000
+                    assert events[0].share_bps == 6000
                     assert events[0].net_revenue_bps == 10_000
                 assert (await db.get(User, 12)).balance == 0
         finally:
@@ -197,7 +197,7 @@ def test_exiting_host_finishes_accruing_in_existing_call_but_cannot_open_another
                 # The second segment was purchased but had zero actual
                 # duration, so it must not create host income.
                 assert [(e.source_key, e.usd_micros) for e in events if e.recognized_at] == [
-                    ('call:existing:1', 500_000),
+                    ('call:existing:1', 600_000),
                 ]
                 assert (await db.get(User, 11)).balance == 1000
         finally:
@@ -261,7 +261,7 @@ def test_host_share_schema_upgrade_preserves_existing_config_and_earnings():
         db.execute(text('INSERT INTO host_earnings VALUES (1, 12345), (2, -12345)'))
         _upgrade_host_shares(db)
         assert db.execute(text('SELECT diamonds_per_usd, call_share_bps, gift_share_bps, net_revenue_bps '
-                               'FROM host_settlement_config')).one() == (750, 5000, 5000, 10_000)
+                               'FROM host_settlement_config')).one() == (750, 6000, 6000, 10_000)
         db.execute(text('UPDATE host_settlement_config SET call_share_bps = 2500, net_revenue_bps = 8500'))
         _upgrade_host_shares(db)
         assert db.execute(text('SELECT call_share_bps, net_revenue_bps FROM host_settlement_config')).one() == (2500, 8500)
@@ -547,15 +547,15 @@ def test_independent_commission_keeps_full_host_and_frozen_legacy_memberships(mo
                     .join(HostEarningAllocation, HostEarning.id == HostEarningAllocation.earning_id))).all())
                 assert amounts == {
                     ('gift:old', 'host'): 8_000_000, ('gift:old', 'guild'): 2_000_000,
-                    ('gift:new', 'host'): 20_000_000, ('gift:new', 'guild'): 2_000_000,
-                    ('booking:one', 'host'): 20_000_000, ('booking:one', 'guild'): 2_000_000,
-                    ('call:rtc:1', 'host'): 10_000_000, ('call:rtc:1', 'guild'): 1_000_000,
+                    ('gift:new', 'host'): 20_000_000, ('gift:new', 'guild'): 4_000_000,
+                    ('booking:one', 'host'): 20_000_000, ('booking:one', 'guild'): 4_000_000,
+                    ('call:rtc:1', 'host'): 10_000_000, ('call:rtc:1', 'guild'): 2_000_000,
                 }
                 close_at = dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc)
-                assert await close_month(db, close_at) == 1  # Guild below the $10 threshold.
+                assert await close_month(db, close_at) == 2  # Host and guild both clear the $10 threshold.
                 assert await close_month(db, close_at) == 0
-                statement = await db.scalar(select(GuildSettlementStatement))
-                assert (statement.recipient_kind, statement.gross_cents) == ('host', 5800)
+                statements = (await db.scalars(select(GuildSettlementStatement).order_by(GuildSettlementStatement.recipient_kind))).all()
+                assert [(s.recipient_kind, s.gross_cents) for s in statements] == [('guild', 1200), ('host', 5800)]
         finally:
             await engine.dispose()
 
@@ -591,3 +591,57 @@ def test_guild_commission_sqlite_upgrade_keeps_existing_row_and_enforces_terms()
                 conn.execute(text('UPDATE host_guild_memberships SET guild_commission_bps = NULL WHERE id = 8'))
     finally:
         engine.dispose()
+
+
+
+def test_empty_legacy_config_upgrades_to_60_percent_without_history():
+    from app.database import _upgrade_host_shares
+
+    with create_engine('sqlite://').begin() as db:
+        db.execute(text('CREATE TABLE host_settlement_config (id INT PRIMARY KEY, diamonds_per_usd INT, call_share_bps INT NOT NULL DEFAULT 5000, gift_share_bps INT NOT NULL DEFAULT 5000, net_revenue_bps INT NOT NULL DEFAULT 10000)'))
+        db.execute(text('CREATE TABLE host_earnings (id INT PRIMARY KEY, usd_micros BIGINT)'))
+        db.execute(text('INSERT INTO host_settlement_config VALUES (1, 1000, 5000, 5000, 10000)'))
+        _upgrade_host_shares(db)
+        assert db.execute(text('SELECT call_share_bps, gift_share_bps FROM host_settlement_config')).one() == (6000, 6000)
+
+
+def test_recruitment_period_uses_70_percent_and_then_regular_share(monkeypatch):
+    from app.database import Base
+    from app.host_settlement import record_earning
+    from app.models import HostApplication, HostEarning, HostSettlementConfig, User
+
+    async def run():
+        engine = create_async_engine('sqlite+aiosqlite://')
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine)
+            at = dt.datetime(2026, 6, 1)
+            monkeypatch.setattr('app.host_settlement.utcnow', lambda: at)
+            async with factory.begin() as db:
+                db.add_all([
+                    User(id=12, user_id=102, balance=0, is_anchor=True, is_real=True),
+                    HostSettlementConfig(id=1, diamonds_per_usd=1000, call_share_bps=6000,
+                                         gift_share_bps=6000, recruiting_call_share_bps=7000,
+                                         recruiting_gift_share_bps=7000, net_revenue_bps=10000),
+                    HostApplication(account_id=12, user_id=102, country='US', languages='English',
+                                    status='active', paypal_email='host@example.org', updated_at=at,
+                                    recruiting_started_at=at, recruiting_until=at + dt.timedelta(days=90)),
+                ])
+                host = await db.get(User, 12)
+                await record_earning(db, host, kind='gift', source_key='gift:recruiting',
+                                     diamonds=1000, recognized=True)
+                await db.flush()
+                first = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'gift:recruiting'))
+                assert (first.share_bps, first.usd_micros) == (7000, 700_000)
+                app = await db.get(HostApplication, 12)
+                app.recruiting_until = at - dt.timedelta(seconds=1)
+                await record_earning(db, host, kind='gift', source_key='gift:regular',
+                                     diamonds=1000, recognized=True)
+                await db.flush()
+                second = await db.scalar(select(HostEarning).where(HostEarning.source_key == 'gift:regular'))
+                assert (second.share_bps, second.usd_micros) == (6000, 600_000)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())

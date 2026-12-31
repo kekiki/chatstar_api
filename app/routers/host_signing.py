@@ -34,8 +34,8 @@ HEADERS = {
 }
 CONSENTS = {
     'personal': {
-        'en': 'I have read and agree to this agreement. I confirm my PayPal email and intend to sign electronically using my typed name.',
-        'zh': '我已阅读并同意本协议，确认填写的是本人的 PayPal 收款邮箱，并同意以输入的姓名进行电子签署。',
+        'en': 'I have read and agree to this agreement and intend to sign electronically using my typed name. I understand that payout details will be collected separately before payment.',
+        'zh': '我已阅读并同意本协议，并同意以输入的姓名进行电子签署。我了解收款方式将在付款前另行收集。',
     },
     'guild': {
         'en': 'I have read and agree to this agreement. I confirm I am authorized to represent the named guild and intend to sign electronically using my typed name.',
@@ -80,7 +80,6 @@ class InvitationRequest(BaseModel):
 class SignRequest(InvitationRequest):
     sha256: Annotated[str, StringConstraints(pattern=r'^[a-f0-9]{64}$')]
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
-    paypal_email: Annotated[str, StringConstraints(strip_whitespace=True, max_length=254)] | None = None
     language: Literal['en', 'zh']
     accepted: StrictBool
 
@@ -191,7 +190,7 @@ async def signing_status(payload: InvitationRequest, db: ReadDB, config: Browser
     return signing_data(invite)
 
 
-async def accept_personal(db, invite, paypal, at):
+async def accept_personal(db, invite, at):
     user = await locked_wallet(db, invite.user_id)
     app = await db.get(HostApplication, invite.subject_id, with_for_update=True)
     if (not user or user.id != invite.subject_id or user.is_anchor or user.is_review or not app
@@ -209,7 +208,7 @@ async def accept_personal(db, invite, paypal, at):
                                        sha256=agreement.sha256, accepted_at=at))
     elif record.sha256 != agreement.sha256:
         raise HTTPException(409, 'agreement_changed')
-    app.paypal_email, app.paypal_agreement_version, app.updated_at = paypal, agreement.version, at
+    app.updated_at = at
 
 
 @router.post('/accept')
@@ -224,13 +223,8 @@ async def accept(payload: SignRequest, db: DB, config: Browser):
     if not payload.name.isprintable() or normalized_name(payload.name) != normalized_name(invite.signer_name):
         raise HTTPException(422, 'name_mismatch')
     if invite.kind == 'personal':
-        if not payload.paypal_email or not re_email(payload.paypal_email):
-            raise HTTPException(422, 'paypal_required')
-        await accept_personal(db, invite, payload.paypal_email, at)
-        invite.signed_paypal_email = payload.paypal_email
+        await accept_personal(db, invite, at)
     else:
-        if payload.paypal_email is not None:
-            raise HTTPException(422, 'invalid_input')
         await lock_host_close(db)
         agreement = await db.scalar(select(GuildSigningAgreement).order_by(GuildSigningAgreement.id.desc()).limit(1))
         if not agreement or agreement.version != invite.agreement_version or agreement.sha256 != invite.agreement_sha256:
@@ -239,10 +233,6 @@ async def accept(payload: SignRequest, db: DB, config: Browser):
         if not guild or guild.name != invite.party:
             raise HTTPException(409, 'application_changed')
     invite.signed_at, invite.signed_name = at, payload.name
-    invite.consent_version, invite.consent_text = 'v1', CONSENTS[invite.kind][payload.language]
+    invite.consent_version = 'v2' if invite.kind == 'personal' else 'v1'
+    invite.consent_text = CONSENTS[invite.kind][payload.language]
     return {'reference': 'CS-' + invite.id.upper(), 'signed_at': iso(at)}
-
-
-def re_email(value):
-    import re
-    return bool(re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+', value))

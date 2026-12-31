@@ -167,6 +167,17 @@ def _upgrade_user_app_version(sync_conn):
             sync_conn.execute(text(f'ALTER TABLE app_users ADD COLUMN{guard} {name} {definition}'))
 
 
+def _upgrade_user_login_time(sync_conn):
+    from sqlalchemy import inspect, text
+
+    columns = {column['name'] for column in inspect(sync_conn).get_columns('app_users')}
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    if 'last_login_time' not in columns:
+        sync_conn.execute(text(
+            f'ALTER TABLE app_users ADD COLUMN{guard} last_login_time BIGINT'
+        ))
+
+
 def _upgrade_call_billing(sync_conn):
     from sqlalchemy import inspect, text
 
@@ -386,7 +397,12 @@ def _upgrade_host_shares(sync_conn):
     inspector = inspect(sync_conn)
     # Old earnings used no net-revenue adjustment, so backfill only the factor (100%).
     for table, defaults in (
-        ('host_settlement_config', {'call_share_bps': 5000, 'gift_share_bps': 5000, 'net_revenue_bps': 10000}),
+        # A newly created/empty installation starts at the approved 60% regular
+        # host share. Existing earnings keep their historical 50% snapshot; the
+        # guarded backfill below never rewrites a live config with history.
+        ('host_settlement_config', {'call_share_bps': 6000, 'gift_share_bps': 6000, 'net_revenue_bps': 10000}),
+        # Rows added to a legacy earnings table need a conservative historical
+        # value because their original contract cannot be reconstructed.
         ('host_earnings', {'share_bps': 5000, 'net_revenue_bps': 10000}),
     ):
         columns = {column['name'] for column in inspector.get_columns(table)}
@@ -394,6 +410,43 @@ def _upgrade_host_shares(sync_conn):
             if name not in columns:
                 sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} '
                                        f'INTEGER NOT NULL DEFAULT {default} CHECK ({name} BETWEEN 0 AND 10000)'))
+
+    # Fresh databases created before the 60%/70% launch decision can have the
+    # old 50% singleton row. Upgrade it only when no earning exists yet; once
+    # there is history, leave the operator's configured rate untouched so this
+    # migration cannot silently change an active contract.
+    if inspector.has_table('host_settlement_config') and inspector.has_table('host_earnings'):
+        has_history = sync_conn.execute(text('SELECT 1 FROM host_earnings LIMIT 1')).first()
+        if not has_history:
+            sync_conn.execute(text('''UPDATE host_settlement_config
+                SET call_share_bps = 6000, gift_share_bps = 6000
+                WHERE id = 1 AND call_share_bps = 5000 AND gift_share_bps = 5000'''))
+
+
+def _upgrade_host_recruitment_terms(sync_conn):
+    """Add separate recruitment-period rates and an immutable per-host window."""
+    from sqlalchemy import inspect, text
+
+    guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
+    inspector = inspect(sync_conn)
+    config_columns = {column['name'] for column in inspector.get_columns('host_settlement_config')}
+    for name, definition in {
+        'recruiting_call_share_bps': "INTEGER NOT NULL DEFAULT 7000 CHECK (recruiting_call_share_bps BETWEEN 0 AND 10000)",
+        'recruiting_gift_share_bps': "INTEGER NOT NULL DEFAULT 7000 CHECK (recruiting_gift_share_bps BETWEEN 0 AND 10000)",
+        'recruiting_days': 'INTEGER NOT NULL DEFAULT 90',
+    }.items():
+        if name not in config_columns:
+            sync_conn.execute(text(f'ALTER TABLE host_settlement_config ADD COLUMN{guard} {name} {definition}'))
+
+    application_columns = {column['name'] for column in inspector.get_columns('host_applications')}
+    for name, definition in {
+        'recruiting_started_at': 'TIMESTAMP',
+        'recruiting_until': 'TIMESTAMP',
+    }.items():
+        if name not in application_columns:
+            sync_conn.execute(text(f'ALTER TABLE host_applications ADD COLUMN{guard} {name} {definition}'))
+    sync_conn.execute(text('CREATE INDEX IF NOT EXISTS ix_host_applications_recruiting_until '
+                           'ON host_applications (recruiting_until)'))
 
 
 def _upgrade_package_payment_channels(sync_conn):
@@ -590,6 +643,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_host_identity)
         await conn.run_sync(_upgrade_host_rejection)
         await conn.run_sync(_upgrade_host_shares)
+        await conn.run_sync(_upgrade_host_recruitment_terms)
         await conn.run_sync(_upgrade_host_guild_routing)
         await conn.run_sync(_upgrade_independent_guild_commission)
         await conn.run_sync(_upgrade_host_card_income)
@@ -601,6 +655,7 @@ async def init_db_tables():
         await conn.run_sync(_upgrade_user_login_credentials)
         await conn.run_sync(_upgrade_user_device_login)
         await conn.run_sync(_upgrade_user_app_version)
+        await conn.run_sync(_upgrade_user_login_time)
         await conn.run_sync(_upgrade_chat_message_replay)
         await conn.run_sync(_upgrade_call_billing)
         await conn.run_sync(_upgrade_media_playback)

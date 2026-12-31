@@ -1,138 +1,84 @@
-# ChatStar 公会合作框架协议（agency-v1 草案）
+# ChatStar Guild Cooperation Agreement
 
-> **使用说明**：本协议约束 ChatStar 与公会主体/授权代表之间的合作，不代替旗下每一位主播的个人主播协议或公会加入确认。将方括号内容替换后可作为网页签约正文；正式上线前应由公司注册地、公会主要经营地及主播主要所在地律师审核，尤其是劳动关系、税务、支付、内容监管、未成年人和跨境数据条款。
+## 1. Parties
 
-## 一、协议双方
+**Platform operator:** **NI LINGQI**, an individual operating the ChatStar platform ("ChatStar", "Platform", "we" or "us").
 
-甲方：**[公司法定名称]**，注册地：**[国家/地区]**，注册地址：**[地址]**。
+**Guild:** the guild identified in the private invitation ("Guild", "you"). The invitation record supplies the guild name and the authorized representative record. The person signing confirms that they are authorized to bind the Guild.
 
-乙方：**[公会法定名称/经营主体名称]**，注册地：**[国家/地区]**，注册地址：**[地址]**，登记/注册号：**[编号]**。
+This Agreement governs the Guild's recruitment and management cooperation with ChatStar. It does not, by itself, bind any individual host to join the Guild.
 
-乙方授权代表：**[代表姓名]**，职务：**[职务]**，联系邮箱：**[邮箱]**。
+## 2. Relationship and scope
 
-甲乙双方就乙方为 ChatStar 招募、管理和服务主播，以及相关收入结算合作事宜，达成本协议。
+1. ChatStar provides software, matching, content distribution, billing, trust and safety, customer support and settlement services.
+2. The Guild is an independent business partner, not ChatStar's employee, agent, franchisee or legal representative. The Guild is responsible for its own staff, taxes, permissions and operating costs.
+3. The Guild may recruit and manage hosts only through the processes and permissions made available by ChatStar. It may not transfer, sublicense or subcontract its management rights without ChatStar's written approval.
 
-## 二、公会主体、资质与授权
+## 3. Host consent and qualification
 
-1. 乙方保证其是真实、合法存续并有权签署本协议的主体；授权代表已经取得签署本协议、提交资料、接受通知及接收结算款项的完整授权。
-2. 乙方应向甲方提供主体证明、授权证明、实际控制人资料、收款账户、税务或合规资料，以及甲方合理要求的其他材料。资料发生变化时，乙方应在 **5 个工作日** 内通知甲方。
-3. 乙方保证其招募、管理或代表的每一位主播均为真实身份，已达到其所在地适用法律规定的法定成年年龄，并已按甲方要求完成身份和年龄核验。乙方应留存主播身份核验、授权、培训、处罚和退出记录，甲方有权在合理范围内抽查或审计。
-4. 乙方应保证每位主播确实属于乙方签约、授权或实际管理范围，或者由乙方承担与该主播招募、培训、内容管理和违规处置有关的管理责任。乙方不得虚构主播关系、冒用主播身份或在未取得主播本人确认的情况下主张公会分成。
-5. 乙方代表签署本协议只证明乙方同意本公会框架合作，不代表任何旗下主播已经同意加入乙方，也不授权乙方代替主播签署个人主播协议、确认年龄、身份、收款账户或公会加入意愿。
-6. 每位主播必须本人完成 ChatStar 个人主播协议及/或公会加入确认。没有主播本人有效确认，甲方不会将该主播的收入转为乙方可代收或可分配收入。
+1. The Guild must ensure that each host is a real person who is at least 18 and of legal adult age where they live, has completed required identity and age checks, and has personally agreed to the Guild relationship before the Guild is attached to that host's account.
+2. A Guild signature is not a substitute for the host's separate personal agreement or host-join confirmation. No guild commission is payable for a host without a valid recorded relationship.
+3. The Guild must keep reasonable records of host consent, identity/age review, training and disciplinary action and provide them to ChatStar when reasonably requested.
 
-## 三、合作内容与禁止分包
+## 4. Host safety and prohibited conduct
 
-1. 乙方可在甲方允许的范围内开展主播招募、培训、排班建议、内容指导、客服协助和主播关系维护。
-2. 乙方不得以甲方名义对外承诺固定收入、保底订单、固定流量、见面、恋爱关系、移民/签证、贷款、投资回报或其他未经甲方书面确认的事项。
-3. 未经甲方事先书面同意，乙方不得将本协议项下的招募、培训、主播管理、内容审核、结算分配或合规责任转包、转委托、转让给其他公会、代理、个人或第三方。乙方不得以“合作公会”“下级公会”等形式二次转包。
-4. 即使甲方书面同意第三方参与，乙方仍对该第三方及其人员的行为承担连带的合同责任，并应确保其接受不低于本协议的合规和保密义务。
-5. 乙方不得要求主播绕过 ChatStar 私下收款、向用户索取额外费用、转移用户至其他平台或参与刷量、虚假互动、诱导退款、洗钱及其他违规行为。
-6. 乙方不得招募或管理未成年人从事本协议项下主播服务，不得容忍性剥削、胁迫、人口贩运、骚扰、歧视或侵犯隐私的行为。
+The Guild must not train, encourage or tolerate:
 
-## 四、公会分成结构
+- illegal, fraudulent, harassing, hateful, sexual or exploitative content, including sexual content involving a minor;
+- fake personas, false promises of a relationship or meeting, pressure for excessive spending or deceptive scripts;
+- requests to move payment off ChatStar, private transfers, offline transactions or unauthorised contact collection;
+- metric manipulation, fake activity, self-gifting, refund abuse, chargeback abuse or collusion;
+- retaliation, coercion or unsafe working conditions for hosts.
 
-1. **当前推荐默认分配**：对已完成主播本人公会加入确认、已确认且可结算的公会主播收入净额：
-   - 主播：**60%**；
-   - 公会：**10%**；
-   - 甲方平台：**30%**。招募期内，主播比例提高为 **70%**，公会仍为 **10%**，甲方平台为 **20%**。
-2. 公会主播本人的分成比例不得低于同一时期、同一业务类型的个人主播分成比例。当前个人主播默认分成比例为 60% 时，公会主播至少也为 60%；招募期内个人主播比例为 70% 时，公会主播也按 70% 计算。公会 10% 始终由甲方平台份额让渡承担，不得从主播分成中再次扣除。
-3. 上述比例按本协议第五条定义的**收入净额**计算，而不是按用户支付的毛额计算。公会 10% 已包含在平台分配结构中，乙方不得再从主播收入中重复收取同名公会费。
-4. 若主播未完成本人有效的公会加入确认，默认按个人主播协议结算，乙方不产生公会分成；甲方可以将该主播的收入直接按个人主播结算规则处理。
-5. 甲方可按活动、国家/地区、主播等级或业务类型设置书面费率表或奖励方案，但不得将公会主播的基础分成降至低于同期个人主播基础分成。费率变更只适用于生效后产生的收入，不追溯调整已经确认的计费段、礼物或结算单。
-6. 如甲方与乙方另行签署书面费率附件，该附件应明确主播比例、公会比例、平台比例、适用主播范围、生效日、收入净额口径、退款/拒付冲正规则和终止后的尾款处理；附件与本条不一致的，以较晚签署且明确覆盖本条的附件为准。
+The Guild must maintain a practical review, training, warning and escalation process. Response-rate or online-time targets never override safety or compliance.
 
-## 五、收入净额、价格和服务器记录
+## 5. Net Revenue and server records
 
-1. ChatStar 的钻石价格、通话价格、礼物价格、折扣、免费额度、卡券规则和可结算项目由甲方平台配置。
-2. 实际结算以甲方服务器记录的有效计费结果为准。若客户端显示价格与服务器返回价格不一致，以服务器返回并写入计费记录的价格为准，不需要再次向用户确认。
-3. **收入净额**是指与主播服务对应的用户实际支付金额，扣除下列项目后的可分配金额：
-   - 支付渠道、收单机构、应用商店或其他收款渠道实际收取的支付处理手续费；
-   - 退款、拒付、撤销、支付渠道追回、重复入账及欺诈交易金额；
-   - 依法或支付渠道规则必须暂缓、扣除或退回的金额；
-   - 因主播、公会或第三方违反平台规则而被认定为不可结算的金额。
-4. 结算单应尽可能展示收入净额的计算项目、适用汇率、支付渠道费用、退款/拒付/冲正及最终可分配金额。甲方可以使用平台当期钻石兑美元配置及渠道净收入系数实现上述扣除；渠道净收入系数包含适用的支付处理成本。
-5. 退款、拒付、支付渠道追回、重复入账、违反规则产生的收益以及争议金额，可从当期或后续结算中冲正、暂缓或扣除。付款后发生的冲正，乙方应返还不足部分，或授权甲方从后续应付款中扣除。
+1. **Net Revenue** means the user payment attributable to eligible calls and gifts after actual payment-processing, app-store and collection fees, refunds, chargebacks, reversals, processor recoveries, duplicate entries, fraud and amounts that must be withheld or returned under payment rules or law.
+2. Confirmed server records control. If a client display differs from a valid server response, the server response controls and does not create duplicate settlement.
+3. Revenue from fraud, collusion, false information, off-platform payment or a rule violation is not eligible. ChatStar may reverse, hold or deduct disputed amounts.
 
-## 六、结算周期、固定付款日与提现方式
+ChatStar records eligible diamond usage in USD at the platform conversion rate and applies a payment-channel net-revenue factor for accounting purposes. This factor is an estimate, not proof of the fee on a particular purchase. Verified refunds, chargebacks and other reversals attributable to eligible activity may be reconciled separately without deducting an amount twice.
 
-1. 结算周期为自然月，按 **亚洲/上海时区**计算：每月 1 日 00:00:00 至该月最后一日 23:59:59。固定付款日为**次月 10 日**；如因支付渠道、法定假日、风控审核或不可抗力无法完成付款，甲方应在原因消除后尽快处理。
-2. 甲方在次月生成结算单。每个收款主体须完成身份、主体、税务（如适用）及收款账户核验；未完成核验的，甲方可暂缓付款，但不改变已记录的收入净额。
-3. 平台可根据收款人所在国家/地区、身份核验结果、支付渠道可用性及合规要求，支持 PayPal、银行转账、本地钱包或其他经甲方批准的提现方式。平台不保证所有方式在所有国家/地区均可用；具体可用方式、到账币种、汇率、渠道手续费和最低提现金额，以结算页面和结算单为准。
-4. 公会达到付款条件后，甲方可将公会应得金额支付至乙方核验的企业账户或其他经甲方书面认可的收款方式。乙方不得使用他人账户，也不得要求用户向个人账户支付公会收入。
-5. 累计应付金额低于 **10 美元** 的，结转至后续账期。收款方式的提现费、收款账户费、兑换费及依法应由收款方承担的税费，按结算单或适用法律处理；甲方另行书面承担的费用除外。
-6. 非美元收款时，甲方可按结算单列明的适用汇率换算；汇率波动、收款机构兑换价差和中间行费用由结算单按实际情况列明。
-7. 乙方应在结算单发布后 **7 日** 内提出书面异议，并列明账期、主播、交易或项目。逾期不影响乙方依法主张明显错误，但甲方可将已确认结算单作为初步结算依据。
+## 6. Guild share and host share
 
-## 七、奖励规则
+1. During the regular period, the host receives **60% of Net Revenue** and the Guild receives **10% of Net Revenue**. The remaining 30% is retained by ChatStar.
+2. During the host recruitment period, the host receives **70% of Net Revenue** and the Guild receives **10% of Net Revenue**. The remaining 20% is retained by ChatStar.
+3. The Guild's 10% is paid from ChatStar's share and must never be deducted from the host's 60% or 70% share.
+4. The recruitment period starts when the host is signed and activated and lasts **90 days**. Each earning records the rate that applied when it was created; later rate changes do not recalculate it.
+5. The settlement period is the calendar month. The scheduled payment date is the **10th day of the following month**, subject to payment-channel availability, compliance review, holidays and force majeure.
+6. PayPal, bank transfer, local wallet or another approved method may be offered. Guild and host payout details may be collected separately before onboarding or payment, as applicable, so they are not required to sign this Agreement.
 
-1. 甲方可以另行发布公会阶段奖励或招募奖励方案。没有书面发布的，不视为乙方当然享有奖励。
-2. 奖励条件可以综合考虑有效新增主播、主播本人完成签约和加入确认、应答率、服务质量、合规评分、投诉率、培训完成率、留存率及其他质量指标；不得仅以流水或在线时长作为唯一条件。
-3. 应答率、在线时长、排班或流水目标不得以牺牲内容合规、用户安全、主播休息、真实互动或法律规定的权利为代价。存在重大违规、虚假数据、诱导充值、私下收款或未成年人风险的，甲方可取消未发放奖励并按本协议处理。
-4. 奖励方案应写明适用期间、计算方式、发放条件、审计口径、取消或冲正情形和发放时间。
+## 7. Guild duties after a violation
 
-## 八、公会主播管理与合规义务
+After receiving a ChatStar notice, the Guild must act within the stated time by warning, retraining, restricting, suspending or removing the host as appropriate and must report the action when requested.
 
-1. 乙方应建立内部主播准入审核、身份/年龄核验、培训、内容预警、投诉处理和违规处置机制，并保证其人员了解 ChatStar 平台规则、个人协议、收入净额口径、退款冲正、隐私要求和退出流程。
-2. 乙方及其人员不得提供、培训或诱导主播使用虚假人设、虚假身份、诱导大额充值、诈骗、承诺见面、承诺恋爱关系、色情或擦边话术，不得索要或交换用户联系方式，不得安排线下交易、线下邀约或绕过平台收款。
-3. 乙方收到甲方违规通知后，应在通知载明的期限内完成核查、警告、培训、限制、停播或解约等必要处置，并向甲方反馈处理结果。涉及未成年人、色情、诈骗、洗钱、暴力威胁或其他重大风险的，乙方应立即停止相关行为并配合甲方调查。
-4. 乙方应保存主播身份核验、授权、培训签到或确认、内容审核、预警、投诉和处罚记录，保存期限不少于适用法律要求的期限；甲方有权在合理通知后审计与本协议相关的记录。
-5. 应答率、在线时长、排班等运营指标不能以牺牲合规为代价。主播拒绝违规话术、拒绝私下交易或向甲方举报风险，不得成为乙方报复、降权、扣款或解除合作的理由。
-6. 乙方应及时处理主播投诉，不得威胁、骚扰、扣留证件、限制依法退出或扣留主播依法应得的款项。
+ChatStar may apply proportionate measures, including a warning, loss of a Guild incentive, temporary suspension of new host onboarding, hold of a disputed amount, termination of the Guild relationship and recovery of losses. Serious red lines, including child sexual exploitation, trafficking, fraud, scams, sexual services or deliberate off-platform payment, may result in immediate termination and reporting to law enforcement or regulators.
 
-## 九、违规处罚
+## 8. Responsibility and indemnity
 
-在适用法律允许的范围内，甲方可根据违规性质、主观过错、影响范围、整改情况和历史记录采取以下一项或多项措施：
+The Guild is responsible for its own conduct and for the reasonable management failures of people it recruits or controls. To the extent permitted by law, the Guild must reimburse NI LINGQI for actual losses, payment reversals, platform penalties, claims and reasonable investigation or legal costs caused by the Guild's breach or a host-management failure. This is an internal allocation of responsibility and does not remove any non-waivable duty of the Platform.
 
-1. **轻度违规**：警告、限期整改、强制培训、暂停部分功能，或扣除部分尚未发放的公会奖励；不得任意扣除主播本人已确认且无争议的分成。
-2. **中度违规**：暂停新增主播准入、暂停招募或部分运营权限、冻结与争议相关的部分公会结算，直至完成调查和整改。
-3. **重度违规**：立即暂停或终止合作、停止新增绑定、冻结或取消未结算的公会奖励，并追偿因乙方或其人员造成的实际损失。
-4. **重大红线**：涉及儿童性虐待材料（CSAM）、色情交易、诈骗、人口贩运、洗钱、严重安全威胁或其他违法行为的，甲方可立即解约、永久限制相关账户，保留报警、配合调查、索赔和追偿的权利。
-5. 对无争议的主播本人收入，甲方应尽量与公会处罚金额分开处理；但法律、支付渠道或风控要求必须暂缓的除外。
+The Guild must cooperate with law enforcement, regulators, payment providers and ChatStar in investigations and must not destroy, alter or hide relevant records.
 
-## 十、责任划分、赔偿与警方配合
+## 9. Confidentiality, data and brand
 
-1. 乙方应对其自身及其代表、员工、代理人、招募人员、下级服务人员和旗下主播在公会管理范围内的违法、欺诈、虚假承诺、诱导充值、侵犯隐私、侵犯知识产权、骚扰、未成年人风险、私下收款或其他违规行为承担相应责任。
-2. 因乙方或其管理范围内人员的行为导致用户索赔、支付冻结或追回、平台罚款、监管调查、应用下架、账户损失、数据事件、第三方索赔或合理法律费用的，乙方应在适用法律允许的范围内赔偿甲方实际发生的损失，并配合甲方处理争议。
-3. 乙方应配合所在地警方、监管机构、支付机构和甲方的调查、取证、身份核验和材料保存，不得销毁、篡改或隐匿相关记录。
-4. 甲方是技术、内容分发、支付和结算服务提供方，不代表放任、批准或保证乙方及主播的任何行为。该表述不构成甲方对依法不得排除的监管、消费者、数据安全或其他法定义务的绝对免责；乙方仍可依据本条承担内部追责和赔偿责任。
+The Guild may use ChatStar materials only to recruit and manage ChatStar hosts under this Agreement. It must protect non-public pricing, matching, risk, user, operational and settlement information and must not export or sell host data. ChatStar may retain the minimum records needed for operation, audit, safety, dispute handling and legal compliance.
 
-## 十一、知识产权、数据、保密与退出
+The Guild may not imply that it is NI LINGQI, ChatStar, ChatStar's employee or an exclusive official representative. After termination, it must stop using ChatStar's non-public materials and access.
 
-1. 甲方授予乙方在合作期间、仅为招募和管理 ChatStar 主播所必需的、可撤销、非独家的品牌和宣传资料使用许可。乙方不得暗示其是甲方员工、代理人、投资人或官方唯一代表。
-2. 乙方对自行制作的招募、培训和运营资料保留权利，但应保证其不侵犯第三方权利，并授权甲方为合规调查、争议处理和平台运营而保存必要副本。
-3. 双方仅可为招募、主播管理、结算、客服、风控、争议解决和法律合规处理必要的个人信息，不得公开出售或非法共享主播资料。甲方可按法律和平台规则留存签约、绑定、价格、计费、退款、结算、聊天及处罚记录。
-4. 乙方应对平台匹配、风控、定价、用户画像、运营数据、未公开产品信息和商业条款保密。未经甲方书面同意，乙方不得向竞品或无关第三方披露、复制或用于本协议之外的目的。
-5. 合作终止后，乙方不得继续使用甲方品牌、后台权限或未公开资料；应按甲方要求返还或删除其持有的平台资料，但法律、争议处理、审计和合规要求必须保留的除外。
-6. 乙方不得将平台主播资料批量带走、导出或用于竞品招募。任何竞业或限制性义务仅在适用法律允许、必要且合理的范围内执行，不排除主播依法选择合作对象的权利。
+## 10. Termination
 
-## 十二、隐私、记录和电子签署
+1. Either party may end the cooperation by written notice. Confirmed revenue, refunds, chargebacks, disputes, confidentiality, data retention and settlement obligations survive termination.
+2. ChatStar may immediately suspend or terminate for serious breach, fraud, off-platform payment, unsafe conduct, loss of authority, money-laundering risk, minor-safety risk, refusal to investigate or legal requirement.
+3. Termination does not automatically cancel a host's personal agreement or erase an individual host's signing record. Any continuing Guild share requires a valid host relationship and settlement record.
 
-1. 乙方同意本协议以电子记录和电子签名方式签署。签署姓名、职务、签署时间、专属链接、协议版本、正文哈希值、IP/设备信息及服务器日志可作为签署和授权的证据。
-2. 甲方可保存主体核验、授权、签署、主播绑定、价格快照、计费、礼物、退款、结算和沟通日志，作为履约、审计和争议处理证据。
+## 11. Electronic signing
 
-## 十三、暂停和终止
+The private invitation, the typed authorized-representative name, the acceptance checkbox, the Guild name, agreement version, agreement hash, timestamp and recorded acceptance statement form the electronic signing record. The representative signs by typing the invited name and confirming acceptance. ChatStar collects any required payout and verification records separately.
 
-1. 本协议自授权代表完成电子签署之日起生效，有效期为 **[12 个月/持续有效]**。
-2. 任一方可提前 **30 日** 书面通知终止合作。终止后，乙方不得新招募或新增公会主播绑定，但已确认收入、退款、拒付、争议和结算义务继续适用本协议。
-3. 甲方可在乙方主体失效、授权失效、严重违规、欺诈、私下收款、主播安全风险、洗钱风险、未成年人风险、拒不整改、拒不配合调查或法律要求时立即暂停或终止合作。
-4. 终止不自动解除主播与甲方之间的个人协议，也不改变主播已经完成的个人签署记录。公会是否继续取得既有主播的公会分成，以主播个人加入确认、有效的公会关系和结算记录为准。
+## 12. Disputes and entire agreement
 
-## 十四、适用法律和争议解决
+The parties should first try to resolve a dispute through the ChatStar support contact for 15 days. Nothing removes a mandatory right to a court, regulator or other legally available forum.
 
-本协议适用 **[公司注册地法律]**。双方应先通过 **[邮箱/客服渠道]** 协商 **15 日**；协商不成的，提交 **[法院/仲裁机构及地点]** 解决。若适用法律赋予主播、用户或乙方不可放弃的强制性保护，本条不排除该等权利。
-
-## 十五、其他
-
-1. 本协议、平台规则、适用于公会的费率/奖励附件、主播个人签署记录和公会加入确认记录构成双方完整合作文件。
-2. 任何费率、主播名单、提现方式或公会收款账户的变更，应在后台或书面记录中留痕；不得用口头约定替代。
-3. 甲方不得通过后台配置追溯改变已确认收入的收入净额、分成或结算单；协议更新应采用新版本并保留历史签署记录。
-4. 本协议任何条款无效，不影响其他条款效力；双方应以最接近原商业目的且合法的条款替代。
-5. 乙方授权代表勾选“我已阅读并同意”、输入姓名并提交，即表示其有权并有意签署本协议。
-
-**公会名称：** [签署时填写]
-**授权代表：** [签署时填写]
-**职务：** [签署时填写]
-**首选提现方式及账户：** [签署时填写]
-**签署日期：** [系统自动记录]
-**协议版本：** agency-v1
+This Agreement, the ChatStar rules, applicable rate schedules and electronic signing record are the complete cooperation terms. If a provision is invalid, the remaining provisions continue and the invalid provision is replaced only to the extent legally necessary.

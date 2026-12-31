@@ -13,7 +13,8 @@ from app.call_summary import participant_audit
 from app.models.call_summary import CallReport
 from app.host_identity import are_paired
 from app.database import get_db, get_db_readonly
-from app.models import User, UserFollow, UserLike, UserBlock, UserReport
+from app.avatar_moderation import avatar_fingerprint
+from app.models import AvatarReportSnapshot, User, UserFollow, UserLike, UserBlock, UserReport
 from app.schemas import ReportUserRequest, TargetUserRequest
 from app.security import current_user, current_user_readonly
 from app.routers.tasks import add_task_progress
@@ -293,8 +294,12 @@ async def report_user(
             raise HTTPException(404, 'Call not found')
     report = UserReport(user_id=user.user_id, report_user_id=target_user_id, reason=reason)
     db.add(report)
-    if audit is not None:
+    fingerprint = avatar_fingerprint(target.avatar)
+    if audit is not None or fingerprint:
         await db.flush()
+    if fingerprint:
+        db.add(AvatarReportSnapshot(report_id=report.id, fingerprint=fingerprint))
+    if audit is not None:
         db.add(CallReport(report_id=report.id, audit_id=audit.id))
     return {"code": 200, "msg": "success"}
 

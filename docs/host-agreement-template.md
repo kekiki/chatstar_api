@@ -1,93 +1,77 @@
-# ChatStar 个人主播合作协议（host-v1 草案）
+# ChatStar Individual Host Cooperation Agreement
 
-> **使用说明**：将方括号内容替换后即可作为网页签约正文。正式上线前，应由公司注册地及主播主要所在地律师审核，尤其是劳动关系、税务、未成年人、内容监管和跨境付款条款。
+## 1. Parties
 
-## 一、协议双方
+**Platform operator:** **NI LINGQI**, an individual operating the ChatStar platform ("ChatStar", "Platform", "we" or "us").
 
-甲方：**[公司法定名称]**，注册地：**[国家/地区]**，注册地址：**[地址]**。
+**Host:** the individual identified by the private ChatStar invitation and the ChatStar account linked to that invitation ("Host", "you"). The invitation record, rather than a repeated manual form, supplies the ChatStar user ID and contact email.
 
-乙方：**[主播姓名]**，ChatStar 用户 ID：**[用户 ID]**，居住国家/地区：**[国家/地区]**，联系邮箱：**[邮箱]**。
+By signing electronically, the Host agrees to provide compliant host services on ChatStar under this Agreement.
 
-甲乙双方就乙方通过 ChatStar 平台提供主播互动服务及相关内容合作事宜，达成本协议。
+## 2. Relationship
 
-## 二、合作性质
+1. ChatStar provides software, accounts, matching, content distribution, billing, trust and safety, customer support and settlement services.
+2. Unless mandatory law says otherwise, this is an independent service relationship. It is not employment, a partnership, agency, franchise or an exclusive engagement. The Host chooses when and where to provide services and is responsible for applicable taxes, insurance and personal expenses.
+3. Nothing in this Agreement excludes rights or duties that cannot legally be excluded.
 
-1. 甲方提供 ChatStar 软件、账户系统、内容分发、计费、风控、客户支持和结算服务；乙方按照本协议使用平台并提供合规的主播互动服务。
-2. 除适用法律另有强制规定外，双方的合作不构成劳动合同、合伙、代理、特许经营或甲方对乙方的独家雇佣。乙方自行安排可提供服务的时间和地点，并自行承担依法应承担的税费、保险及其他费用。
-3. 本条关于合作性质的约定不排除任何法域依据实际控制程度、工作方式和双方实际履行情况作出不同认定。
+## 3. Host services and safety
 
-## 三、主播服务与合规
+1. The Host may provide the video, voice, chat, recorded-content interaction, gift interaction and other services enabled by ChatStar.
+2. The Host must not move a ChatStar transaction off-platform, request private payment, arrange an offline meeting, promise a relationship or meeting, or solicit personal contact details for an off-platform transaction.
+3. The Host must not provide illegal, fraudulent, harassing, hateful, sexual or exploitative content, sexual content involving a minor, privacy or intellectual-property violations, impersonation, manipulation of metrics, fake activity, refund abuse or collusion.
+4. The Host must not use deceptive personas, false promises or pressure for excessive spending. Performance targets never override safety, compliance or the Host's non-waivable legal rights.
+5. The Host confirms that they are at least 18 and of legal adult age where they live and will complete reasonable identity, age, payout and compliance checks when required. The Host must keep material information accurate.
 
-1. 乙方可在 ChatStar 内提供经甲方开放的实时视频、语音、聊天、录播内容互动、礼物互动及其他主播服务。
-2. 乙方不得要求用户绕过 ChatStar 私下收款、私下交易或转移至其他平台完成本应在 ChatStar 内完成的服务，不得索要用户联系方式或安排线下交易、见面或邀约。
-3. 乙方不得提供违法、欺诈、骚扰、仇恨、色情、剥削未成年人、侵犯他人隐私或知识产权的内容，不得冒用他人身份，不得操纵互动数据、刷量、诱导退款或与用户串通套取收益。
-4. 乙方不得使用虚假人设、虚假承诺、诱导大额充值、承诺见面或恋爱关系等话术。应答率、在线时长和收入目标不能以牺牲合规、用户安全或乙方依法享有的权利为代价。
-5. 乙方确认签约时已年满 18 周岁或达到其所在地适用法律规定的法定成年年龄，并会按甲方要求完成身份、年龄、收款账户及其他合规核验。乙方资料发生变化时，应及时更新。
+## 4. Prices and server records
 
-## 四、价格、收入净额和服务器记录
+1. ChatStar sets and displays diamond prices, call prices, gift prices, discounts, free allowances, cards and eligible settlement items in the Platform.
+2. Confirmed server records control settlement. If a client screen, cache or displayed call price differs from the valid server response, the server response controls; no duplicate or higher settlement is created from a display error.
+3. **Net Revenue** means the user payment attributable to the service after actual payment-processing, app-store and collection fees, refunds, chargebacks, reversals, processor recoveries, duplicate entries, fraud and amounts that must be withheld or returned under payment rules or law.
+4. Revenue caused by fraud, false information, metric manipulation, collusion or a rule violation is not eligible. ChatStar may reverse, hold or deduct disputed amounts from a current or later settlement.
+5. Settlement statements should show the Net Revenue basis, exchange rate, fees, refunds, reversals and final eligible amount where reasonably available.
 
-1. ChatStar 的钻石价格、通话价格、礼物价格、折扣、免费额度、卡券规则及可结算项目由甲方在平台内配置并向用户展示。
-2. 实际结算以甲方服务器记录的已确认计费结果为准。若客户端展示价格、通话页面价格、缓存数据或其他页面信息与服务器返回的有效价格不一致，以服务器记录为准，乙方同意不因此要求按较高或较低的页面价格重复结算。
-3. **收入净额**是指与乙方服务对应的用户实际支付金额，扣除支付渠道、收单机构、应用商店或其他收款渠道实际收取的支付处理手续费，以及退款、拒付、撤销、支付渠道追回、重复入账、欺诈交易和依法或依据支付渠道规则必须暂缓、扣除或退回的金额后的可分配金额。
-4. 因乙方违反平台规则、提供虚假资料、操纵互动或与用户串通产生的收益，不计入可结算收入。甲方可从当期或后续结算中冲正、暂缓或扣除争议金额。
-5. 结算单应尽可能展示收入净额计算项目、适用汇率、支付渠道费用、退款/拒付/冲正和最终可分配金额。具体以服务器记录和结算单为准。
+## 5. Revenue share and payment
 
-## 五、分成和付款
+1. During the regular period, the Host receives **60% of Net Revenue** attributable to eligible calls and gifts. ChatStar retains 40% for platform operation, technology, customer acquisition, support, trust and safety and administration.
+2. During the recruitment period, the Host receives **70% of Net Revenue**. The recruitment period starts when the Host is signed and activated and lasts **90 days**, unless a later written rate schedule states a different period.
+3. If the Host joins a guild under a valid separate guild arrangement, the Host's share is not reduced below the applicable personal-host rate. Any guild share is paid from the Platform's share and is not deducted again from the Host's share.
+4. A rate change applies only to services recorded after its effective time. It does not recalculate confirmed call segments, gifts or issued statements.
+5. The settlement period is the calendar month. The scheduled payment date is the **10th day of the following month**, subject to payment-channel availability, compliance review, holidays and force majeure.
+6. PayPal, bank transfer, local wallet or another approved method may be offered by ChatStar. Payout details are collected separately before activation or payment, as applicable, and are not required to sign this Agreement.
+7. Minimum payout thresholds, currency conversion, intermediary fees and withholding are shown in the applicable settlement record. ChatStar may delay payment until required verification is complete.
 
-1. **当前推荐默认比例**：个人主播获得收入净额的 **60%**，甲方保留 **40%** 作为平台服务、技术、获客、客服、风控及运营收入。除非双方另有书面确认，通话和礼物均使用该比例。
-2. 如乙方本人完成有效的公会加入确认，乙方的主播分成仍不得低于同一时期个人主播标准；公会分成由平台份额让渡承担，不得从乙方主播分成中再次扣除。招募期暂定为乙方签署并开通主播权限之日起 90 日，招募期内个人主播分成提高至 **70%**；平台应在签署或后台费率配置中明确实际生效日和结束日。
-3. 甲方可针对特定活动、主播等级或内容类型发布单独的书面费率表。费率变更只适用于变更生效后产生的收入，不追溯调整已经确认的计费段、礼物或已出具的结算单。
-4. 结算周期为自然月，按亚洲/上海时区计算。固定付款日为**次月 10 日**；如因支付渠道、法定假日、风控审核或不可抗力无法完成付款，甲方应在原因消除后尽快处理。
-5. 平台可根据乙方所在国家/地区、身份核验结果、支付渠道可用性及合规要求，支持 PayPal、银行转账、本地钱包或其他经甲方批准的提现方式。平台不保证所有方式在所有国家/地区均可用；具体可用方式、到账币种、汇率、渠道手续费和最低提现金额，以结算页面和结算单为准。
-6. 累计应付金额低于 **10 美元** 的，结转至后续账期。收款方式的提现费、收款账户费、兑换费及依法应由乙方承担的税费，按结算单或适用法律处理；甲方另行书面承担的费用除外。
-7. 非美元收款时，甲方可按结算单列明的适用汇率换算；汇率波动、收款机构兑换价差和中间行费用由结算单按实际情况列明。
-8. 因乙方提供错误、受限或不属于乙方的收款账户导致付款失败、冻结或退回的，甲方可暂停付款，待乙方完成更正和核验后重新处理。
-9. 乙方应在结算单发布后 **7 日** 内提出书面异议，并列明账期、交易或项目。付款后发生的退款、拒付或结算错误，甲方可在后续账期冲正；不足部分乙方应返还或授权甲方从后续应付款中扣除。
+ChatStar records eligible diamond usage in USD at the platform conversion rate and applies a payment-channel net-revenue factor for accounting purposes. This factor is an estimate, not proof of the fee on a particular purchase. Verified refunds, chargebacks and other reversals attributable to eligible activity may be reconciled separately without deducting an amount twice.
 
-## 六、平台规则和处理措施
+## 6. Content and intellectual property
 
-1. 甲方可为安全、合规、支付、用户体验和系统稳定目的，对内容、账户、通话、礼物和收益进行审核、记录、限制或延迟结算。
-2. 发生涉嫌欺诈、未成年人风险、洗钱、绕过平台收款、严重违规或支付争议时，甲方可立即限制相关功能、冻结争议金额并要求乙方补充材料。
-3. 轻度违规可采取警告、限期整改、培训或限制部分功能；严重或重复违规可暂停、冻结争议金额、终止合作，涉及儿童性虐待材料（CSAM）、色情交易、诈骗、洗钱或其他违法行为的，甲方可立即解约并保留报警、索赔和追偿权利。
-4. 甲方采取限制措施时，应在法律允许范围内向乙方说明原因。对无争议的已确认收入，甲方不因一般账户限制而无故永久扣留，但法律、支付渠道或风控要求必须暂缓的除外。
+1. The Host keeps rights in their original content, subject to the rights granted below and applicable law.
+2. The Host grants ChatStar a non-exclusive, worldwide, royalty-free licence during the cooperation to host, transmit, display, moderate, adapt technically and promote Host content within ChatStar and its official marketing channels.
+3. The Host must have the rights and permissions needed for submitted content and must not upload another person's private or protected material without permission.
+4. ChatStar may remove, restrict or stop distributing content that violates this Agreement, Platform rules, law or a third party's rights.
 
-## 七、知识产权和内容授权
+## 7. Host rules and records
 
-1. 乙方保留其在签约前已拥有的姓名、肖像、表演、视频、音频、文字及其他内容的权利。
-2. 在合作期间及相关内容仍被用户合法访问、结算或争议处理所必需的期限内，乙方授予甲方全球范围、非独家、免版税、可转授权给技术服务商的许可，用于存储、编码、展示、播放、分发、推广、审核、风控、客服和留存结算证据。
-3. 甲方不得超出平台运营和本协议目的出售乙方的独立商业作品，除非另行取得乙方书面授权。
-4. 乙方保证其提交的内容不侵犯第三方权利；因乙方内容导致第三方索赔、平台处罚或损失的，乙方应依法承担相应责任。
+The Host must follow the current ChatStar rules, safety notices and reasonable moderation instructions. ChatStar may retain account, agreement, price, call, gift, refund, settlement, moderation and communication records for operation, audit, safety, dispute handling and legal compliance.
 
-## 八、隐私、记录和电子签署
+## 8. Suspension and termination
 
-1. 甲方可处理乙方为开户、身份核验、签约、结算、客服、风控、争议解决和法律合规所提供的个人信息。
-2. 甲方可保存与服务和结算有关的日志、价格快照、通话状态、礼物记录、退款记录、签署记录及协议正文快照。涉及录音、录像或屏幕记录时，甲方应按适用法律和平台规则进行提示和处理。
-3. 乙方同意使用电子协议和电子签名。签署姓名、签署时间、签署链接、协议版本、协议正文哈希值、IP/设备信息及服务器日志可作为证明签署和协议版本的记录。
+1. ChatStar may pause or terminate access for serious or repeated violations, fraud, off-platform payment, safety risk, money-laundering risk, minor-safety risk, false information, refusal to cooperate with an investigation or legal requirement.
+2. Either party may end the cooperation by written notice. Confirmed revenue, refunds, chargebacks, disputes, confidentiality and settlement obligations survive termination.
+3. Termination does not erase records or alter already confirmed settlement calculations.
 
-## 九、期限、退出和终止
+## 9. Confidentiality and data
 
-1. 本协议自乙方完成电子签署之日起生效，除非一方按本条终止，否则持续有效。
-2. 任一方可提前 **7 日** 书面通知终止合作。乙方终止后不得新建可结算服务，但已确认的收入、退款、拒付、争议和结算义务继续适用本协议。
-3. 甲方可在严重违规、欺诈、违法风险、身份或收款资料无法核验、平台业务停止或法律要求时立即终止或暂停合作。
-4. 乙方退出或终止后，甲方按适用法律和平台规则保留必要的身份、签约、聊天、计费、退款、争议和合规记录；乙方可依法申请访问或更正其个人信息，但不得要求删除法律或争议处理必须保留的记录。
-5. 终止不影响终止前已经产生的付款、冲正、保密、知识产权许可、争议解决及责任条款。
+The Host must keep non-public pricing, matching, safety, risk, user and operational information confidential and use it only for this cooperation. Each party may process the minimum information reasonably needed for hosting, settlement, support, safety, dispute resolution and legal compliance.
 
-## 十、责任限制
+## 10. Electronic signing
 
-在适用法律允许的最大范围内，甲方不保证乙方获得任何最低收入、固定订单量或持续曝光。因网络、支付渠道、第三方服务、不可抗力或用户行为导致的间接损失，按适用法律处理；任何责任限制不适用于欺诈、故意不当行为、依法不得限制的责任或乙方应向第三方承担的侵权责任。
+1. The private invitation, the typed name, the acceptance checkbox, the agreement version, the agreement hash, the timestamp and the recorded acceptance statement form the electronic signing record.
+2. The signing page automatically records the ChatStar account, invitation, version and time. The Host only needs to type the invited signer name and accept this Agreement.
 
-## 十一、适用法律和争议解决
+## 11. Governing law and disputes
 
-本协议适用 **[公司注册地法律]**。因本协议产生的争议，双方应先通过 **[邮箱/客服渠道]** 协商 **15 日**；协商不成的，提交 **[法院/仲裁机构及地点]** 解决。若适用法律赋予乙方不可放弃的消费者、劳动或其他保护，本条不排除该等强制性权利。
+The parties should first try to resolve a dispute through the ChatStar support contact for 15 days. Nothing in this clause removes a mandatory right to a court, regulator or other legally available forum.
 
-## 十二、其他
+## 12. Entire agreement
 
-1. 本协议及甲方发布并明确适用于乙方的费率表、平台规则和公会加入确认记录构成双方完整约定。
-2. 甲方不得通过后台配置追溯改变已确认收入的收入净额、分成或结算单；协议更新应采用新版本并保留历史签署记录。
-3. 本协议任何条款无效，不影响其他条款效力；双方应以最接近原商业目的且合法的条款替代。
-4. 本协议可通过 ChatStar 专属网页签署。乙方勾选“我已阅读并同意”、输入本人姓名并提交，即表示有意签署本协议。
-
-**乙方姓名：** [签署时填写]
-**乙方首选提现方式及账户：** [签署时填写]
-**签署日期：** [系统自动记录]
-**协议版本：** host-v1
+This Agreement, the current ChatStar rules, any applicable rate schedule and the electronic signing record are the complete cooperation terms. If a provision is invalid, the remaining provisions continue and the invalid provision is replaced only to the extent legally necessary.

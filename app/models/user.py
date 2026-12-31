@@ -35,6 +35,8 @@ class User(Base):
     last_app_version = Column(String(64))
     last_app_build_number = Column(String(64))
     last_app_version_reported_at = Column(BigInteger)
+    # Successful login time, independent from the version report endpoint.
+    last_login_time = Column(BigInteger)
     birthday = Column(Integer, default=lambda: int(datetime.datetime.now().timestamp() - 86400 * 365 * 25))
     password = Column(String(255))
     login_session_id = Column(String(32))

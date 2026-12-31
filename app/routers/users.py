@@ -21,6 +21,7 @@ from uuid import uuid4
 from app.account_deletion import remove_account
 from app.activity import schedule_user_activity
 from app.ai_settings import get_ai_settings
+from app.avatar_moderation import set_profile_avatar
 from app.call_fees import call_price, initial_debit
 from app.chat_delivery import is_ai_anchor
 from app.client_app_version import record_client_app_version
@@ -113,7 +114,7 @@ async def report_app_version(request: Request, authorization: str | None = Heade
 
 
 @router.post("/user/updateInfo")
-async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(current_user),
+async def update_user_info(data: UpdateUserInfoRequest, background_tasks: BackgroundTasks, user: User = Depends(current_user),
                            db: AsyncSession = Depends(get_db, scope="function")):
     """Update current user information."""
     country = None
@@ -134,8 +135,7 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
     if data.add_tag is not None or data.remove_tag is not None:
         await _edit_profile_tag(db, user, data.add_tag, data.remove_tag)
 
-    if data.avatar:
-        user.avatar = data.avatar
+    avatar_status = await set_profile_avatar(db, user, data.avatar, background_tasks) if data.avatar else None
     if data.nickname:
         user.nickname = data.nickname
     if data.birthday:
@@ -159,6 +159,7 @@ async def update_user_info(data: UpdateUserInfoRequest, user: User = Depends(cur
     return {"code": 200, "data": user.to_dict() | {
         "online_status": statuses[user.user_id], "do_not_disturb_until": user.do_not_disturb_until,
         **await identity_flags(db, user),
+        **({"avatar_review_status": avatar_status} if avatar_status else {}),
     }}
 
 class AlbumOrder(BaseModel):

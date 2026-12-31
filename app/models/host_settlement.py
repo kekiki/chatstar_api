@@ -12,11 +12,19 @@ class HostSettlementConfig(Base):
     recruiting = Column(Boolean, nullable=False, server_default=false())
     diamonds_per_usd = Column(Integer)
     call_share_bps = Column(Integer, CheckConstraint('call_share_bps BETWEEN 0 AND 10000'),
-                            nullable=False, server_default='5000')
+                            nullable=False, server_default='6000')
     gift_share_bps = Column(Integer, CheckConstraint('gift_share_bps BETWEEN 0 AND 10000'),
-                            nullable=False, server_default='5000')
+                            nullable=False, server_default='6000')
     net_revenue_bps = Column(Integer, CheckConstraint('net_revenue_bps BETWEEN 0 AND 10000'),
                              nullable=False, server_default='10000')
+    # Recruitment terms are deliberately separate from the regular share. A host
+    # gets the recruitment rate only while HostApplication.recruiting_until is
+    # still in the future; each earning snapshots the selected rate.
+    recruiting_call_share_bps = Column(Integer, CheckConstraint('recruiting_call_share_bps BETWEEN 0 AND 10000'),
+                                       nullable=False, server_default='7000')
+    recruiting_gift_share_bps = Column(Integer, CheckConstraint('recruiting_gift_share_bps BETWEEN 0 AND 10000'),
+                                       nullable=False, server_default='7000')
+    recruiting_days = Column(Integer, nullable=False, server_default='90')
     # When enabled, supported clients let call/match cards create a one-minute
     # call earning instead of treating the card segment as host-free.
     card_income_enabled = Column(Boolean, nullable=False, server_default=false())
@@ -45,6 +53,8 @@ class HostApplication(Base):
     updated_at = Column(DateTime, nullable=False)
     reviewed_by = Column(String(128))
     exit_requested_at = Column(DateTime)
+    recruiting_started_at = Column(DateTime)
+    recruiting_until = Column(DateTime, index=True)
 
 
 class HostAgreement(Base):

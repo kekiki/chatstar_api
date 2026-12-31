@@ -99,11 +99,24 @@ async def record_earning(db, anchor, *, kind, source_key, diamonds, recognized,
         share_bps = net_revenue_bps = 10_000
     else:
         share = {'call': HostSettlementConfig.call_share_bps, 'gift': HostSettlementConfig.gift_share_bps}[kind]
-        config = (await db.execute(select(HostSettlementConfig.diamonds_per_usd, share, HostSettlementConfig.net_revenue_bps)
-                                   .where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
+        config = (await db.execute(select(
+            HostSettlementConfig.diamonds_per_usd,
+            share,
+            HostSettlementConfig.net_revenue_bps,
+            HostSettlementConfig.recruiting_call_share_bps,
+            HostSettlementConfig.recruiting_gift_share_bps,
+        ).where(HostSettlementConfig.id == 1).with_for_update(read=True))).one_or_none()
         if not config or not config.diamonds_per_usd or config.diamonds_per_usd <= 0:
             raise RuntimeError('An active host has no settlement conversion rate')
-        rate, share_bps, net_revenue_bps = config
+        rate, share_bps, net_revenue_bps = config[:3]
+        recruitment_share = (config.recruiting_call_share_bps if kind == 'call'
+                             else config.recruiting_gift_share_bps)
+        recruitment_until = await db.scalar(select(HostApplication.recruiting_until).where(
+            host_party(anchor), HostApplication.status.in_(HOST_INCOME_STATES),
+            HostApplication.recruiting_until > utcnow(),
+        ).limit(1))
+        if recruitment_until is not None:
+            share_bps = recruitment_share
     membership = await active_membership(db, anchor) if kind in ('gift', 'task') else None
     if kind == 'task' and membership and membership.guild_commission_bps is None:
         # Legacy guild terms never receive or route task rewards.

@@ -20,8 +20,17 @@ def allocate(db, earning, membership, eligible_at):
     if membership.guild_commission_bps is not None:
         payable('host', earning.account_id, membership.host_paypal, earning.usd_micros)
         # Platform-funded task rewards are host-only, including daily online time.
+        # For paid calls/gifts the guild commission is a share of the *same net
+        # revenue base* as the host share. ``earning.usd_micros`` already stores
+        # the host's 60%/70% amount, so calculating the commission from it would
+        # accidentally turn a 10% guild term into 6%/7% of net revenue.
         if earning.kind in ('call', 'gift'):
-            commission = (earning.usd_micros * membership.guild_commission_bps + 5000) // 10_000
+            divisor = earning.diamonds_per_usd * 100
+            net_revenue = (earning.diamonds * 10_000 * earning.net_revenue_bps + divisor // 2) // divisor
+            commission = (net_revenue * membership.guild_commission_bps + 5000) // 10_000
+            # Never create payables above the net-revenue base if an invalid
+            # contract is entered. Valid 60%/10% and 70%/10% terms never hit it.
+            commission = min(commission, max(0, net_revenue - earning.usd_micros))
             if commission:
                 payable('guild', membership.guild_id, membership.guild_paypal, commission)
         return

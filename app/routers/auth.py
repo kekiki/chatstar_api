@@ -5,6 +5,7 @@ Authentication routes: register and login.
 import asyncio
 import logging
 import random
+from time import time
 from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
@@ -311,6 +312,17 @@ async def _login_response(request: Request, db: AsyncSession, source: LoginSourc
 
     # Store with the login account even if the session opens as the linked host.
     record_client_app_version(owner, request.headers.get("user-agent", ""))
+    owner.last_login_time = int(time())
+    if target is not owner:
+        # The admin anchor list represents the profile that receives the
+        # session. Mirror the login snapshot there as well; the credential
+        # owner remains the canonical account for authentication.
+        target.last_login_time = owner.last_login_time
+        target.last_app_version = owner.last_app_version
+        target.last_app_build_number = owner.last_app_build_number
+        target.last_app_version_reported_at = owner.last_app_version_reported_at
+        if not target.package_name:
+            target.package_name = owner.package_name
     revoked = clear_identity_sessions(owner, host)
     session_id = uuid4().hex
     target.login_session_id = session_id

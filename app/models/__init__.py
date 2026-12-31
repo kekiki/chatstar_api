@@ -37,3 +37,5 @@ from .host_guild import GuildSettlementStatement, HostEarningAllocation, HostGui
 __all__ = ["AISettings", "HostAppointment", "HostBookingSlot", "AndroidAcquisition", "User", "Order", "Product", "AppList", "AppNewUserReward", "BlackWhiteUser", "BlackWhiteIp", "BlackWhiteDevice", "UserFollow", "UserLike", "Media", "UserUpload", "AppReview", "Gift", "GiftCharge", "GiftRecord", "GiftRefund", "Task", "TaskRecord", "ChatMessage", "ChatHistoryRule", "UserBlock", "UserReport", "Transaction", "Call", "CallAudit", "CallAuditTransaction", "RealtimeBilling", "SimulatedBilling", "DailyUserActivity", "DeviceWelcomeReward", "AndroidRestoreChallengeUse", "AndroidRestoreCredential", "GuildSigningAgreement", "HostSigningInvitation", "HostAgreement", "HostAgreementAcceptance", "HostApplication", "HostEarning", "HostPayout", "HostSettlementConfig", "GuildSettlementStatement", "HostEarningAllocation", "HostGuild", "HostGuildMembership", "HostPersonalReactivation"]
 
 from .call_summary import CallFeedback, CallGift, CallReport, CallReviewInvitation
+
+from .avatar_moderation import AvatarModerationEvent, AvatarReportSnapshot

@@ -109,18 +109,18 @@ def test_personal_link_shows_agreement_and_saves_evidence(signing):
     assert post('code').status_code == 404
     assert post('verify', code='123456').status_code == 404
     assert post('accept', **signature(record, accepted=False)).json()['detail'] == 'consent_required'
-    assert post('accept', **signature(record, name='Other', paypal_email='payout@example.org')).json()['detail'] == 'name_mismatch'
-    assert post('accept', **signature(record)).json()['detail'] == 'paypal_required'
-    result = post('accept', **signature(record, language='zh', paypal_email='payout@example.org'))
+    assert post('accept', **signature(record, name='Other')).json()['detail'] == 'name_mismatch'
+    result = post('accept', **signature(record, language='zh'))
     assert result.status_code == 200 and result.json()['reference'] == 'CS-PERSONAL'
     assert result.headers['cache-control'] == 'no-store'
-    assert post('accept', **signature(record, paypal_email='payout@example.org')).status_code == 409
+    assert post('accept', **signature(record)).status_code == 409
     assert post('status').json() == {'status': 'signed'}
     invite, app, user, acceptance = signing['snapshot']()
     assert invite.signed_name == 'Test Name' and invite.agreement_body == record['body']
-    assert invite.consent_text == record['consent']['zh']
+    assert invite.consent_text == record['consent']['zh'] and invite.consent_version == 'v2'
+    assert invite.signed_paypal_email is None and 'paypal' not in page.text.lower()
     assert app.status == 'approved' and not user.is_anchor
-    assert (app.paypal_email, app.paypal_agreement_version) == ('payout@example.org', 'host-v1')
+    assert (app.paypal_email, app.paypal_agreement_version) == (None, None)
     assert acceptance.sha256 == record['sha256']
 
 
