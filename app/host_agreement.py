@@ -5,7 +5,9 @@ from sqlalchemy import select
 
 from app.models import HostAgreement, HostAgreementAcceptance, HostSettlementConfig
 
-VERSION_PATTERN = r'^v[1-9][0-9]{0,7}$'
+# New releases use the explicit host prefix. The legacy ``vN`` form remains
+# readable so existing acceptance records and old clients are not invalidated.
+VERSION_PATTERN = r'^(?:host-v[1-9][0-9]{0,7}|v[1-9][0-9]{0,7})$'
 PUBLIC_URL = 'https://chatstarapp.xyz/host-agreement/'
 
 

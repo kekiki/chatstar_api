@@ -26,7 +26,7 @@ def activity_api(tmp_path, monkeypatch, request):
 
     from app import activity, database
     from app.models import AppList, User
-    from app.routers import admin_presence, auth, calls, chat, hosts, social, tasks, users
+    from app.routers import admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, users
     from app.security import create_token
 
     path = tmp_path / "activity.sqlite"
@@ -70,7 +70,7 @@ def activity_api(tmp_path, monkeypatch, request):
         return create_token({"sub": str(user_id), "sid": "fixture"})
 
     app = FastAPI(lifespan=lifespan)
-    for router in (admin_presence, auth, calls, chat, hosts, social, tasks, users):
+    for router in (admin_presence, auth, call_summary, calls, chat, gifts, hosts, social, tasks, users):
         app.include_router(router.router)
     with TestClient(app, client=("2001:db8::42", 12345)) as client:
         yield SimpleNamespace(client=client, activity=activity, clock=clock, query=query, rows=rows, sessions=sessions,
@@ -143,6 +143,57 @@ def test_user_country_filter_matches_english_legacy_and_country_code(activity_ap
         data = response.json()["data"]
         assert data["total"] == len(expected)
         assert {user["user_id"] for user in data["items"]} == expected
+
+
+def test_get_users_prioritizes_preferred_profile_region_without_filtering(activity_api, monkeypatch):
+    from app import presence
+    from app.models import User
+    from app.routers import users
+
+    api = activity_api
+    monkeypatch.setattr(users, 'time', lambda: 1_800_000_000)
+    monkeypatch.setattr(users, 'random', SimpleNamespace(shuffle=list.reverse))
+    monkeypatch.setattr(presence.ws_manager, 'is_session_online',
+                        lambda uid, sid: uid in {43, 44} and sid == 'fixture')
+    api.query('UPDATE app_users SET is_real=1 WHERE user_id=43')
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([User(user_id=uid, is_anchor=True, is_real=True, country=country,
+                             login_session_id='fixture') for uid, country in [
+                (44, ' 印度 '), (45, ' in '), (46, 'Brazil'), (47, 'NG'),
+                (48, 'FR'), (49, 'AE'), (50, 'Unknown'),
+            ]])
+
+    api.client.portal.call(seed)
+
+    def get_page(**params):
+        response = api.client.get('/api/user/getUsers', headers=api.headers, params=params)
+        assert response.status_code == 200, response.text
+        data = response.json()['data']
+        return data, [item['user_id'] for item in data['items']]
+
+    all_ids = set(range(43, 51))
+    _, recommended = get_page()
+    assert set(recommended[:2]) == {43, 44}
+    for region, expected in [
+        ('asian', {44, 45, 49}), ('latino', {46}), ('african', {47}),
+        ('europe', {48}), ('arab', {49}), ('indian', {44, 45}),
+    ]:
+        data, ordered = get_page(preferred_region=region)
+        assert data['total'] == len(all_ids)
+        assert set(ordered) == all_ids
+        assert set(ordered[:len(expected)]) == expected
+
+    # The preferred region takes precedence, with online status ordering within
+    # each group. Other regions follow across pages without missing or repeated IDs.
+    pages = [get_page(preferred_region='indian', page_size=1, page=page)
+             for page in range(1, len(all_ids) + 1)]
+    assert all(data['total_pages'] == len(all_ids) for data, _ in pages)
+    paged = [uid for _, ids in pages for uid in ids]
+    assert paged[:3] == [44, 45, 43]
+    assert len(paged) == len(all_ids) and set(paged) == all_ids
+    assert get_page(preferred_region='indian', country='US')[1] == [43]
 
 
 def test_get_users_prioritizes_connected_anchors_and_does_not_advertise_push_only(activity_api, monkeypatch):
@@ -1649,6 +1700,47 @@ def test_vip_filtered_match_keeps_real_host_priority_and_uses_same_filters_for_a
     assert api.query('SELECT match_card_num FROM app_users WHERE user_id=42') == [(1,)]
 
 
+@pytest.mark.parametrize('is_vip', [False, True])
+def test_anchor_match_applies_age_and_region_but_ignores_style(activity_api, monkeypatch, is_vip):
+    from time import time
+
+    from app.realtime_calls import LiveKitConfig, RealtimeCalls
+    from app.routers import realtime_calls
+
+    api = activity_api
+    api.client.app.include_router(realtime_calls.router)
+    api.client.app.dependency_overrides[realtime_calls.config] = lambda: LiveKitConfig('', '', '', None)
+    store = RealtimeCalls(notify=AsyncMock(return_value=1), meter=AsyncMock())
+    monkeypatch.setattr(realtime_calls, 'sessions', store)
+    monkeypatch.setattr(realtime_calls.ws_manager, 'online_user_ids', lambda: {42, 44, 45})
+    monkeypatch.setattr(realtime_calls.android_push, 'project_id', lambda: None)
+    api.query('UPDATE app_users SET is_real=1, call_price=600, vip_expire_time=? WHERE user_id=43',
+              (int(time()) + 3600 if is_vip else 0,))
+    api.query("UPDATE app_users SET balance=1000, age=30, country='MX', tags='casual' WHERE user_id=42")
+    api.query("""INSERT INTO app_users (user_id, is_anchor, balance, age, country, tags, login_session_id)
+                 VALUES (44, 0, 1000, 40, 'MX', 'show', 'fixture'),
+                        (45, 0, 1000, 30, 'US', 'show', 'fixture')""")
+
+    path = '/api/call/realtime'
+    headers = {'Authorization': f'Bearer {api.token(43)}',
+               'X-ChatStar-Call-Client': '087a4772-131f-450a-b99d-58446316bcff'}
+    filters = {'age_min': 25, 'age_max': 35, 'region': 'latino', 'style': 'show'}
+
+    def match(**overrides):
+        return api.client.post(path, headers=headers, json={
+            'mode': 'match', 'billing_version': 3, 'match_filters': filters | overrides,
+        })
+
+    assert match(age_max=29).json()['data'] == {'state': 'no_match'}
+    assert match(region='indian').json()['data'] == {'state': 'no_match'}
+    response = match()
+    assert response.status_code == 200, response.text
+    call = response.json()['data']
+    assert call['state'] == 'ringing' and call['peer_id'] == 42
+    assert api.client.post(f"{path}/{call['call_id']}", headers=headers,
+                           json={'action': 'end', 'billing_version': 3}).json()['data']['state'] == 'canceled'
+
+
 def test_rematch_rotates_real_hosts_even_before_end_audit_commits(activity_api, monkeypatch):
     from sqlalchemy import select
     from app.call_fees import CALL_TYPE_MATCH
@@ -1994,7 +2086,7 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
     def submit(data):
         return client.post('/api/host/apply', headers=headers, json=data)
 
-    consent = {'version': 'v1', 'sha256': api.client.portal.call(publish, 'v1'), 'accepted': True}
+    consent = {'version': 'host-v1', 'sha256': api.client.portal.call(publish, 'host-v1'), 'accepted': True}
     base = {'country': 'Peru', 'languages': 'Spanish', 'contact_email': 'a@example.org',
             'adult': True, 'paypal_email': 'usd@example.org'}
     data = base | {'agreement': consent}
@@ -2008,10 +2100,10 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
 
     assert submit(data).json()['data']['status'] == 'pending'
     assert submit(data | {'paypal_email': 'other@example.org'}).json()['data']['status'] == 'pending'
-    assert api.query('SELECT user_id, version, sha256 FROM host_agreement_acceptances') == [(42, 'v1', consent['sha256'])]
-    assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [('usd@example.org', 'v1')]
+    assert api.query('SELECT user_id, version, sha256 FROM host_agreement_acceptances') == [(42, 'host-v1', consent['sha256'])]
+    assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [('usd@example.org', 'host-v1')]
     overview = client.get('/api/host', headers=headers).json()['data']
-    assert overview['agreement_acceptance']['version'] == 'v1'
+    assert overview['agreement_acceptance']['version'] == 'host-v1'
     assert overview['paypal_on_file'] is True and overview['already_host'] is False
     assert 'usd@example.org' not in str(overview)
     assert client.post('/api/host/agreement/accept', headers=headers, json=consent).status_code == 409
@@ -2019,11 +2111,11 @@ def test_one_step_host_application_records_current_consent_and_payout_email(acti
 
     assert client.post('/api/host/withdraw', headers=headers).json()['data']['status'] == 'withdrawn'
     assert api.query('SELECT paypal_email, paypal_agreement_version FROM host_applications') == [(None, None)]
-    digest = api.client.portal.call(publish, 'v2')
+    digest = api.client.portal.call(publish, 'host-v2')
     assert submit(data).status_code == 409
-    current_data = data | {'agreement': consent | {'version': 'v2', 'sha256': digest}}
+    current_data = data | {'agreement': consent | {'version': 'host-v2', 'sha256': digest}}
     assert submit(current_data).json()['data']['status'] == 'pending'
-    assert api.query('SELECT paypal_agreement_version FROM host_applications') == [('v2',)]
+    assert api.query('SELECT paypal_agreement_version FROM host_applications') == [('host-v2',)]
 
     api.query("UPDATE host_applications SET status = 'rejected', rejection_reason = ? WHERE user_id = 42",
               ('Please verify your payout email.',))
@@ -2936,6 +3028,41 @@ def test_aib_candidate_skips_unavailable_real_host(callable_aib_host, monkeypatc
         )
         assert response.status_code == 200, response.text
         assert response.json()["data"] is None
+
+
+def test_aib_candidate_weights_each_simulated_host_once(activity_api, monkeypatch):
+    from app.models import Media, User
+    from app.routers import users
+
+    api = activity_api
+
+    async def seed():
+        async with api.sessions.begin() as db:
+            db.add_all([
+                User(user_id=44, is_anchor=True, welcome_reward_notice={"diamonds": 100}),
+                User(user_id=45, is_anchor=True),
+                User(user_id=46, is_anchor=True),
+                Media(user_id=44, url="https://example.test/first.mp4", is_video=True, video_type=1),
+                Media(user_id=44, url="https://example.test/second.mp4", is_video=True, video_type=1),
+                Media(user_id=45, object_key="uploads/call.mp4", is_video=True, video_type=1),
+                Media(user_id=46, url="", object_key="", is_video=True, video_type=1),
+                Media(user_id=46, url="https://example.test/live.mp4", is_video=True, video_type=2),
+            ])
+
+    def choose(candidates):
+        assert sorted((candidate.user_id, mode) for candidate, mode in candidates) == [(44, "aib"), (45, "aib")]
+        return next(entry for entry in candidates if entry[0].user_id == 44)
+
+    api.client.portal.call(seed)
+    monkeypatch.setattr(users, "random", SimpleNamespace(choice=choose))
+    response = api.client.post(
+        "/api/user/getAibCandidate",
+        json={"supports_realtime": False, "call_protocol": 3},
+        headers=api.headers,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["user_id"] == 44
+    assert response.json()["data"]["mode"] == "aib"
 
 
 def test_aib_candidate_legacy_capability_excludes_realtime_hosts(activity_api):

@@ -19,7 +19,7 @@ from app.config import ENV_MODE, HOST, PORT
 from app.database import init_db_tables
 from app.private_playback import validate_private_playback_settings
 from app.logging_config import RequestLoggingMiddleware, configure_logging, log_event, log_validation_error
-from app.routers import acquisition, admin_presence, discovery_operations, host_appointments, host_booking_schedule
+from app.routers import acquisition, admin_presence, call_summary, discovery_operations, host_appointments, host_booking_schedule, host_signing
 from app.routers import android_restore, auth, chat, orders, paypal_checkout, users, gifts, tasks, social, transactions, calls, realtime_calls, rtdn, hosts
 from app.runtime_observability import monitor_runtime
 from app.host_settlement import monitor_host_settlements
@@ -141,11 +141,13 @@ api.include_router(paypal_checkout.router)
 api.include_router(gifts.router)
 api.include_router(hosts.router)
 api.include_router(hosts.public_router)
+api.include_router(host_signing.router)
 api.include_router(tasks.router)
 api.include_router(chat.router)
 api.include_router(social.router)
 api.include_router(transactions.router)
 api.include_router(calls.router)
+api.include_router(call_summary.router)
 api.include_router(realtime_calls.router)
 api.include_router(rtdn.router)
 api.include_router(admin_presence.router)

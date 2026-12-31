@@ -623,7 +623,8 @@ def test_user_direct_call_never_pushes_host_or_opens_billing(signaling, monkeypa
     asyncio.run(scenario())
 
 
-def test_user_direct_call_requires_new_quote_before_ringing(signaling):
+@pytest.mark.parametrize('quote', [{}, {'expected_call_price': 750}], ids=['server-price', 'matching-quote'])
+def test_user_direct_call_uses_server_price_before_ringing(signaling, quote):
     app, store, socket, _, db = signaling
     db.scalar.return_value.call_price = 750
 
@@ -638,7 +639,7 @@ def test_user_direct_call_requires_new_quote_before_ringing(signaling):
             socket.assert_not_awaited()
             store.meter.reserve.assert_not_awaited()
 
-            accepted = await client.post(path, headers=caller, json=payload | {'expected_call_price': 750})
+            accepted = await client.post(path, headers=caller, json=payload | quote)
             data = accepted.json()['data']
             assert data['state'] == 'ringing' and store.calls[data['call_id']].price == 750
             competing = await client.post(path, headers=headers(3), json=payload)

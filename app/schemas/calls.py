@@ -7,6 +7,7 @@ from app.match_filters import MatchFilters
 class CreateCallRequest(BaseModel):
     call_type: int
     peer_id: Optional[int] = None        # int 通话类型
+    media_id: Optional[int] = None       # Party 预录视频指定素材
     match_filters: MatchFilters | None = None
 
 class RenewCallRequest(BaseModel):

@@ -6,7 +6,8 @@ from app.host_appointments import redact_deleted_appointments
 from app.host_guild import active_membership
 from app.host_settlement import HOST_INCOME_STATES, has_unfinished_call, host_status, lock_host_close, utcnow
 from app.models import (
-    AndroidAcquisition, Call, ChatHistoryRule, ChatMessage, DailyUserActivity, HostApplication, Media, TaskRecord,
+    AndroidAcquisition, Call, CallAudit, CallFeedback, CallReviewInvitation, ChatHistoryRule, ChatMessage,
+    DailyUserActivity, HostApplication, Media, TaskRecord,
     User, UserBlock, UserFollow, UserLike, UserReport,
 )
 from app.models.task import DailyTaskOnlineTime
@@ -76,6 +77,10 @@ async def remove_account(db, user, host):
     await db.execute(delete(ChatMessage).where(ChatMessage.sender_id.in_(actor_ids) | ChatMessage.receiver_id.in_(actor_ids)))
     await db.execute(delete(Call).where(Call.user_id.in_(actor_ids) | Call.anchor_id.in_(actor_ids)))
     await db.execute(delete(TaskRecord).where(TaskRecord.user_id.in_(actor_ids)))
+    await db.execute(delete(CallFeedback).where(CallFeedback.audit_id.in_(
+        select(CallAudit.id).where(CallAudit.user_id.in_(actor_ids)),
+    )))
+    await db.execute(delete(CallReviewInvitation).where(CallReviewInvitation.user_id.in_(actor_ids)))
     await db.execute(delete(UserReport).where(UserReport.user_id.in_(actor_ids) | UserReport.report_user_id.in_(actor_ids)))
 
     revoked = clear_identity_sessions(*identities)

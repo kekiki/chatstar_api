@@ -11,7 +11,7 @@ from app.call_fees import (
     CALL_TYPE_AIB, CALL_TYPE_CALL, CALL_TYPE_LIVE, CALL_TYPE_MATCH, CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH,
     MATCH_FREE_SECONDS, RTC_CALL_TYPES, SIMULATED_CALL_TYPES,
     CallDebit, anchor_income, apply_call_debit, call_price as whole_price, call_wallets, change_anchor_income,
-    initial_debit, live_call_price, prorated_income, refund_call_debit,
+    initial_debit, prorated_income, refund_call_debit,
 )
 from app.chat_delivery import is_ai_anchor
 from app.logging_config import log_event
@@ -20,6 +20,8 @@ from app.match_rotation import recent_skipped_match_peers
 from app.media_playback import managed_object_key, protected_video_key
 from app.private_playback import sign_private_playback_url
 from app.presence import get_user_online_statuses
+from app.party import (get_party_settings, recorded_call_price, recorded_is_free_for_viewer,
+                      recorded_settings_for_media)
 from app.schemas import CreateCallRequest, RenewCallRequest, HangupCallRequest
 from app.models import User, Call, CallAudit, Media, RealtimeBilling, SimulatedBilling
 from app.models.transaction import ASSET_DIAMOND, TRANSACTION_LIVE, TRANSACTION_REFUND
@@ -354,60 +356,72 @@ async def createCall(
     elif data.call_type == CALL_TYPE_LIVE:
         if await are_paired(db, user.user_id, data.peer_id):
             raise HTTPException(400, 'Cannot call between your own identities')
-        result = await db.execute(select(User).where(User.user_id == data.peer_id))
-        anchor = result.scalar_one_or_none()
+        anchor = await db.scalar(select(User).where(User.user_id == data.peer_id))
         if not anchor:
             raise HTTPException(status_code=404, detail="User not found")
+        if anchor.is_real:
+            raise HTTPException(status_code=409, detail="Real-time call is required")
 
-        sales_enabled = config.LEGACY_LIVE_TICKET_SALES_ENABLED
+        party_settings = await get_party_settings(db, user.package_name)
+        if not party_settings["enabled"] or not party_settings["show_recorded"]:
+            raise HTTPException(status_code=410, detail="Recorded Party is unavailable")
+        if is_ai_anchor(anchor) and not (await get_ai_settings(db)).anchors_online:
+            raise HTTPException(status_code=409, detail="Anchor is offline")
+
         recent_calls = select(Call).where(
             Call.user_id == user.user_id,
             Call.anchor_id == data.peer_id,
             Call.call_type == CALL_TYPE_LIVE,
             Call.created_time > _legacy_live_cutoff(),
         )
-        if not sales_enabled:
-            recent_calls = recent_calls.where(Call.is_paid.is_(True))
         result = await db.execute(recent_calls.order_by(Call.created_time.desc()).limit(1))
-        call = result.scalar_one_or_none()
-        if call and (snapshot_key := call.protected_object_key):
+        recent_call = result.scalar_one_or_none()
+        # Selecting another Party video must create a new playback session so
+        # its own pricing override is honored.
+        if recent_call is not None and data.media_id is not None and recent_call.media_id != data.media_id:
+            recent_call = None
+        if recent_call and (snapshot_key := recent_call.protected_object_key):
             if user.is_anchor or not anchor.is_anchor or user.user_id == anchor.user_id:
                 raise HTTPException(status_code=403, detail="Private live playback is unavailable")
-            selected = await db.get(Media, call.media_id) if call.media_id is not None else None
-            # A snapshot can only be signed while the current media still allows previews
-            # and still references that exact private object.
+            selected = await db.get(Media, recent_call.media_id) if recent_call.media_id is not None else None
             if (not _allows_private_live_preview(selected, user, anchor)
                     or selected.protected_object_key != snapshot_key):
-                call = None
-        if call:
-            if call.legacy_call_price is None:
-                call.legacy_call_price = anchor.call_price
+                recent_call = None
+        if recent_call:
+            pricing = recorded_settings_for_media(party_settings, recent_call.media_id)
+            is_free = recorded_is_free_for_viewer(user, pricing)
             return {
                 "code": 200,
-                "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price)},
+                "data": _playback_data(recent_call, response) | {
+                    'call_price': recent_call.legacy_call_price or recorded_call_price(anchor.call_price, pricing),
+                    'free_seconds': 0 if is_free else pricing["free_seconds"],
+                    'is_paid': bool(is_free or recent_call.is_paid),
+                },
             }
 
-        if not sales_enabled:
-            raise _legacy_live_retired()
-        if is_ai_anchor(anchor) and not (await get_ai_settings(db)).anchors_online:
-            raise HTTPException(status_code=409, detail="Anchor is offline")
-
-        free_seconds = 30
-        media_result = await db.execute(select(Media).where(Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video == True, _video_available()))
+        media_query = select(Media).where(
+            Media.user_id == data.peer_id, Media.video_type != 0, Media.is_video.is_(True), _video_available(),
+        )
+        if data.media_id is not None:
+            media_query = media_query.where(Media.id == data.media_id)
+        media_result = await db.execute(media_query)
         medias = [media for media in media_result.scalars() if (
             (not media.private_storage and not media.protected_object_key)
             or (media.protected_object_key and _allows_private_live_preview(media, user, anchor))
         )]
-        if len(medias) <= 0:
+        if not medias:
             raise HTTPException(status_code=400, detail="Create live call failed")
 
-        media = random.choice(medias)
+        media = medias[0] if data.media_id is not None else random.choice(medias)
+        pricing = recorded_settings_for_media(party_settings, media.id)
+        is_free = recorded_is_free_for_viewer(user, pricing)
+        price = recorded_call_price(anchor.call_price, pricing)
         call = Call(
             user_id=user.user_id,
             anchor_id=media.user_id,
             **_playback_source(media),
             call_type=data.call_type,
-            legacy_call_price=anchor.call_price,
+            legacy_call_price=price,
         )
         db.add(call)
         if is_ai_anchor(anchor):
@@ -419,7 +433,13 @@ async def createCall(
 
         return {
             "code": 200,
-            "data": _playback_data(call, response) | {'call_price': live_call_price(call.legacy_call_price), 'free_seconds': free_seconds},
+            "data": _playback_data(call, response) | {
+                'call_price': price,
+                'free_seconds': 0 if is_free else pricing["free_seconds"],
+                # This is a viewer entitlement flag. The persisted call remains unpaid
+                # so ending a free playback can never trigger a refund.
+                'is_paid': bool(is_free),
+            },
         }
     
     else:
@@ -489,9 +509,6 @@ async def renewCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
-    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
-        # Honor paid access without another charge or extending its window.
-        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended or billing.billing_period == 0:
@@ -535,11 +552,17 @@ async def renewCall(
         raise HTTPException(status_code=404, detail="Anchor not found")
         
     if call.call_type == CALL_TYPE_LIVE:
+        party_settings = await get_party_settings(db, user.package_name)
+        pricing = recorded_settings_for_media(party_settings, call.media_id)
+        if recorded_is_free_for_viewer(user, pricing) or (call.legacy_call_price or 0) <= 0:
+            return {"code": 200, "data": {}}
+        if call.is_paid:
+            return {"code": 200, "data": {}}
         await locked_wallet(db, user.user_id)
-        if (call.updated_time - call.created_time).total_seconds() < 30:
-            if call.legacy_call_price is None:
-                call.legacy_call_price = anchor.call_price
-            live_price = live_call_price(call.legacy_call_price)
+        free_seconds = max(0, int(pricing.get("free_seconds", 30)))
+        elapsed = (call.updated_time - call.created_time).total_seconds()
+        if free_seconds <= 0 or elapsed >= free_seconds:
+            live_price = call.legacy_call_price or recorded_call_price(anchor.call_price, pricing)
             if (user.balance or 0) >= live_price:
                 user.balance = (user.balance or 0) - live_price
                 await add_transaction(user, -live_price, asset_type=ASSET_DIAMOND, transaction_type=TRANSACTION_LIVE, db=db)
@@ -601,9 +624,6 @@ async def startCall(
     db: AsyncSession = Depends(get_db, scope="function")
 ):
     call = await _get_owned_call(db, data.call_id, user.user_id)
-    if call.call_type == CALL_TYPE_LIVE and not config.LEGACY_LIVE_TICKET_SALES_ENABLED:
-        # Honor paid access without another charge or extending its window.
-        return _legacy_live_paid_access(call)
     billing = await db.get(SimulatedBilling, call.id)
     if billing is not None:
         if call.is_ended:

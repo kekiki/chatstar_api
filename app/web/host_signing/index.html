@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>ChatStar · Agreement signing</title>
+    <link rel="stylesheet" href="/host-signing/style.css">
+    <script defer src="/host-signing/page.js"></script>
+</head>
+<body>
+<header class="header">
+    <span class="brand">ChatStar</span>
+    <button id="language" class="text-button" type="button">简体中文</button>
+</header>
+<main>
+    <section class="card" aria-labelledby="page-title">
+        <div class="eyebrow" data-copy="private">Private signing</div>
+        <h1 id="page-title" data-copy="title">Sign your agreement</h1>
+        <p id="message" tabindex="-1" role="status" aria-live="polite" data-copy="loading">Checking your invitation…</p>
+        <noscript>Enable JavaScript to sign. 请启用 JavaScript 后签约。</noscript>
+        <div id="agreement-step" hidden>
+            <p class="notice" data-copy="ready">Review the agreement and check the details below before signing.</p>
+            <h2 id="agreement-title"></h2>
+            <dl id="details"></dl>
+            <div id="body" tabindex="0" role="region" aria-labelledby="agreement-title" dir="auto"></div>
+            <form id="accept">
+                <label for="name" data-copy="name">Type your full name to sign</label>
+                <input id="name" required maxlength="120" autocomplete="name" dir="auto">
+                <div id="paypal-row" hidden>
+                    <label for="paypal" data-copy="paypal">Your PayPal email</label>
+                    <input id="paypal" type="email" maxlength="254" autocomplete="email">
+                </div>
+                <label class="consent"><input id="agree" type="checkbox" required><span id="consent-text"></span></label>
+                <button type="submit" data-copy="sign">Sign agreement</button>
+            </form>
+        </div>
+        <p id="reference" class="reference" hidden></p>
+    </section>
+    <p class="footer" data-copy="footer">Only use the private ChatStar link sent to you. Do not forward it to anyone else.</p>
+</main>
+</body>
+</html>

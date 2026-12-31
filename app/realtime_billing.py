@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 from app import database
 from app.call_fees import (
     CALL_TYPE_RTC, CALL_TYPE_RTC_MATCH, MATCH_FREE_SECONDS, CallDebit, anchor_income, apply_call_debit, call_wallets,
-    change_anchor_income, initial_debit, prorated_income, refund_call_debit,
+    change_anchor_income, initial_debit, period_wallet_income, prorated_income, refund_call_debit,
 )
 from app.models import Call, CallAudit, HostSettlementConfig, RealtimeBilling
 from app.host_identity import are_paired, hosting_binding, login_binding
@@ -324,17 +324,10 @@ class RealtimeMeter:
                 if row.host_usd_managed:
                     await adjust_call_earnings(db, session_id, first_seconds, duration)
                 elif row.credits_host_wallet:
-                    credited = 0
-                    target = 0
-                    first_debit = self._first_debit(row)
-                    for period in range(1, (row.billing_period or 0) + 1):
-                        base = (anchor_income(first_debit, row.price, is_match=row.is_match, first=True)
-                                if period == 1 else row.price)
-                        segment_start = 0 if period == 1 else first_seconds + (period - 2) * 60
-                        segment_limit = first_seconds if period == 1 else 60
-                        segment_seconds = min(segment_limit, max(0, duration - segment_start))
-                        credited += base
-                        target += prorated_income(base, segment_seconds)
+                    credited, target = period_wallet_income(
+                        self._first_debit(row), row.price, is_match=row.is_match,
+                        periods=row.billing_period or 0, first_seconds=first_seconds, duration=duration,
+                    )
                     if target != credited:
                         anchor = await locked_wallet(db, anchor_id)
                         if anchor is not None:

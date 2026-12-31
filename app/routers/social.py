@@ -5,9 +5,12 @@ Social interaction routes: follow, block, like, report, and list endpoints.
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import desc, func, select
 
+from app.call_summary import participant_audit
+from app.models.call_summary import CallReport
 from app.host_identity import are_paired
 from app.database import get_db, get_db_readonly
 from app.models import User, UserFollow, UserLike, UserBlock, UserReport
@@ -264,9 +267,13 @@ async def unlike_user(
 
 # ===================== Report =====================
 
+class ReportWithCall(ReportUserRequest):
+    call_ref: Optional[str] = Field(default=None, max_length=40)
+
+
 @router.post("/user/report")
 async def report_user(
-    data: Optional[ReportUserRequest] = None,
+    data: Optional[ReportWithCall] = None,
     target_user_id: Optional[int] = Query(default=None, description="User ID to report"),
     reason: str = Query(default="", max_length=255, description="Report reason"),
     user: User = Depends(current_user),
@@ -279,7 +286,16 @@ async def report_user(
     target = await _get_target_user(db, user, target_user_id)
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    db.add(UserReport(user_id=user.user_id, report_user_id=target_user_id, reason=reason))
+    audit = None
+    if data and data.call_ref:
+        audit = await participant_audit(db, data.call_ref, user.user_id)
+        if target_user_id not in (audit.user_id, audit.anchor_id):
+            raise HTTPException(404, 'Call not found')
+    report = UserReport(user_id=user.user_id, report_user_id=target_user_id, reason=reason)
+    db.add(report)
+    if audit is not None:
+        await db.flush()
+        db.add(CallReport(report_id=report.id, audit_id=audit.id))
     return {"code": 200, "msg": "success"}
 
 

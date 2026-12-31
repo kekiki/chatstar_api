@@ -323,11 +323,27 @@ def _upgrade_host_agreement(sync_conn):
 
     guard = ' IF NOT EXISTS' if sync_conn.dialect.name == 'postgresql' else ''
     inspector = inspect(sync_conn)
-    for table, name, definition in (('host_settlement_config', 'agreement_version', 'VARCHAR(9)'),
-                                    ('host_settlement_config', 'agreement_draft', 'TEXT'),
-                                    ('host_applications', 'paypal_agreement_version', 'VARCHAR(9)')):
+    additions = (
+        ('host_settlement_config', 'agreement_version', 'VARCHAR(32)'),
+        ('host_settlement_config', 'agreement_draft', 'TEXT'),
+        ('host_applications', 'paypal_agreement_version', 'VARCHAR(32)'),
+    )
+    for table, name, definition in additions:
         if name not in {column['name'] for column in inspector.get_columns(table)}:
             sync_conn.execute(text(f'ALTER TABLE {table} ADD COLUMN{guard} {name} {definition}'))
+
+    # ``create_all`` does not widen columns that were created by an older
+    # release. PostgreSQL enforces VARCHAR lengths, so explicitly widen every
+    # agreement-version column there. SQLite treats VARCHAR(n) as TEXT and
+    # therefore needs no table rebuild for this additive change.
+    if sync_conn.dialect.name == 'postgresql':
+        for table, name in (
+            ('host_settlement_config', 'agreement_version'),
+            ('host_applications', 'paypal_agreement_version'),
+            ('host_agreements', 'version'),
+            ('host_agreement_acceptances', 'version'),
+        ):
+            sync_conn.execute(text(f'ALTER TABLE {table} ALTER COLUMN {name} TYPE VARCHAR(32)'))
 
 
 def _upgrade_host_identity(sync_conn):

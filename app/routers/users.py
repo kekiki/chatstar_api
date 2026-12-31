@@ -4,7 +4,7 @@ User information routes.
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, Query, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select, delete, or_
+from sqlalchemy import false, func, select, delete, or_
 from sqlalchemy.orm import load_only
 from pydantic import BaseModel, StrictInt
 from starlette.datastructures import UploadFile
@@ -34,11 +34,13 @@ from app.logging_config import log_event
 from app.localized_text import LANGUAGE_HEADER
 from app.online_status import BUSY, LIVE, OFFLINE, ONLINE, PUSH_REACHABLE
 from app.presence import get_user_online_statuses
+from app.party import get_party_settings
 from app.profile_album import (
     ALBUM_UPLOAD_LIMIT, album_filter, album_items, album_media_dict, album_order,
     lock_album_owner, remember_existing_album_item, reorder_album, store_album_upload,
 )
 from app.profile_languages import PROFILE_LANGUAGES
+from app.profile_regions import ProfileRegion, profile_region_matches
 from app.models import HostApplication, Media, User, UserFollow, UserLike, GiftRecord, Gift, UserUpload
 from app.schemas import GoogleAttribution, GoogleTranslateRequest, DeleteAccountWithAccountPasswordRequest, SetPasswordRequest, UpdateFirebaseTokenRequest, UpdateUserInfoRequest
 from app.security import current_user, current_user_readonly, get_hash, verify_password
@@ -306,6 +308,21 @@ async def translate(data: GoogleTranslateRequest, user: User = Depends(current_u
     res = await translator.translate(data.text, tl=data.target_language)
     return {"code": 200, "data": res}
 
+@router.get("/party/config")
+async def party_config(
+    user: User = Depends(current_user_readonly),
+    db: AsyncSession = Depends(get_db_readonly, scope="function"),
+):
+    """Return the public Party switch without exposing per-video overrides."""
+    settings = await get_party_settings(db, user.package_name)
+    visible = bool(settings["enabled"] and not user.is_anchor and not user.is_review)
+    return {"code": 200, "data": {
+        "enabled": visible,
+        "show_real_online": bool(settings["show_real_online"]),
+        "show_recorded": bool(settings["show_recorded"]),
+    }}
+
+
 @router.get("/user/getUsers")
 async def get_users(
     response: Response,
@@ -315,11 +332,19 @@ async def get_users(
         default="like_count", description="Legacy parameter; results are randomized within presence groups"
     ),
     country: Optional[str] = Query(default=None, description="Filter by country"),
+    preferred_region: ProfileRegion | None = Query(
+        default=None, description="Rank this profile region first without filtering out others",
+    ),
     language_code: Optional[str] = Query(default=None, description="Filter by language code"),
     is_live: Optional[bool] = Query(default=None, description="Filter by is live"),
     page: int = Query(default=1, ge=1, description="Page number"),
     page_size: int = Query(default=20, ge=1, le=100, description="Items per page"),
 ):
+    party_settings = await get_party_settings(db, user.package_name) if is_live else None
+    if is_live and (user.is_anchor or user.is_review or not party_settings["enabled"]):
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"code": 200, "data": {"items": [], "total": 0, "page": page,
+                "page_size": page_size, "total_pages": 0}}
     conds = [User.is_anchor == False] if user.is_anchor else [User.is_anchor == True]
     conds.append(~paired_user_filter(user.user_id, User.user_id))
     # Final settlement may clear is_anchor; don't rediscover the account as a regular user.
@@ -336,16 +361,17 @@ async def get_users(
     has_live_media = select(Media.id).where(
         Media.user_id == User.user_id, Media.is_video.is_(True), Media.video_type != 0,
     ).exists()
-    candidates = (await db.execute(select(User, has_live_media).options(load_only(
+    in_preferred_region = profile_region_matches(preferred_region) if preferred_region else false()
+    candidates = (await db.execute(select(User, has_live_media, in_preferred_region).options(load_only(
         User.user_id, User.is_anchor, User.is_real, User.fans_count,
         User.firebase_token, User.login_session_id, User.do_not_disturb_until,
     )).where(*conds))).all()
     statuses = await get_user_online_statuses(
-        db, [candidate for candidate, _ in candidates],
-        live_media_user_ids={candidate.user_id for candidate, has_media in candidates if has_media},
+        db, [candidate for candidate, _, _ in candidates],
+        live_media_user_ids={candidate.user_id for candidate, has_media, _ in candidates if has_media},
     )
     connected_online_ids = {
-        candidate.user_id for candidate, _ in candidates
+        candidate.user_id for candidate, _, _ in candidates
         if statuses[candidate.user_id] == ONLINE and not is_ai_anchor(candidate)
     }
 
@@ -357,12 +383,27 @@ async def get_users(
             return 1
         return 3 if status == OFFLINE else 2
 
-    # A viewer-specific daily random rank keeps page membership stable across
-    # requests as long as the matching users and their presence groups don't change.
+    preferred_ids = {candidate.user_id for candidate, _, preferred in candidates if preferred}
+
+    def discovery_group(uid: int) -> tuple[bool, int]:
+        return uid not in preferred_ids, presence_group(uid)
+
+    # A viewer-specific daily random rank keeps page membership stable while
+    # the eligible users and their region and presence groups stay the same.
     seed = f"{user.user_id}:{int(time()) // 86400}:".encode()
+    candidate_by_id = {candidate.user_id: candidate for candidate, _, _ in candidates}
+
+    def party_visible(uid: int, status: int) -> bool:
+        if not is_live:
+            return True
+        candidate = candidate_by_id[uid]
+        if candidate.is_real:
+            return bool(party_settings["show_real_online"] and status == ONLINE)
+        return bool(party_settings["show_recorded"] and status in (ONLINE, LIVE))
+
     ordered_ids = sorted(
-        (uid for uid, status in statuses.items() if not is_live or status == LIVE),
-        key=lambda uid: (presence_group(uid), blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
+        (uid for uid, status in statuses.items() if party_visible(uid, status)),
+        key=lambda uid: (*discovery_group(uid), blake2b(seed + str(uid).encode(), digest_size=8).digest(), uid),
     )
     total = len(ordered_ids)
     offset = (page - 1) * page_size
@@ -381,7 +422,7 @@ async def get_users(
 
     # Refreshes can reshuffle a page without moving users across page boundaries.
     random.shuffle(anchor_user_ids)
-    anchor_user_ids.sort(key=presence_group)
+    anchor_user_ids.sort(key=discovery_group)
     anchors_by_id = {anchor.user_id: anchor for anchor in await db.scalars(
         select(User).where(User.user_id.in_(anchor_user_ids))
     )}
@@ -408,6 +449,14 @@ async def get_users(
     media_map: dict[int, list] = {}
     for media in media_result.scalars().all():
         media_map.setdefault(media.user_id, []).append(media)
+    party_media_map: dict[int, Media] = {}
+    if is_live:
+        party_result = await db.execute(select(Media).where(
+            Media.user_id.in_(anchor_user_ids), Media.is_video.is_(True), Media.video_type != 0,
+            or_(Media.url != "", Media.object_key != ""),
+        ).order_by(Media.id))
+        for media in party_result.scalars().all():
+            party_media_map.setdefault(media.user_id, media)
 
     viewer_is_vip = user.is_vip
     items = []
@@ -419,8 +468,12 @@ async def get_users(
         anchor_dict["is_hot"] = anchor.fans_count > 100
         anchor_dict["is_new"] = anchor.created_time is not None and anchor.created_time > int((datetime.datetime.now() - datetime.timedelta(days=90)).timestamp())
 
+        media_items = media_map.get(anchor.user_id, [])
         anchor_dict["media_list"] = [album_media_dict(m, can_view_vip=viewer_is_vip)
-                                     for m in media_map.get(anchor.user_id, [])]
+                                     for m in media_items]
+        if is_live:
+            anchor_dict["party_media_id"] = (party_media_map.get(anchor.user_id).id
+                                             if party_media_map.get(anchor.user_id) is not None else None)
 
         anchor_dict["online_status"] = statuses[anchor.user_id]
 
@@ -597,19 +650,20 @@ async def get_aib_candidate(
     Protocol 3 treats no eligible candidate as a normal, empty response.
     The original /user/getAibUser endpoint remains integer-only for old clients.
     """
-    normal_query = (
-        select(User)
-        .join(Media, Media.user_id == User.user_id)
-        .where(
-            User.user_id != user.user_id,
-            User.is_anchor.is_(True),
-            User.is_real.is_(False),
-            Media.video_type == 1,
-            Media.is_video.is_(True),
-            or_(Media.url != "", Media.object_key != ""),
-            not_managed_host(User),
-        )
-        .distinct()
+    # EXISTS keeps one row per user without comparing PostgreSQL JSON columns
+    # (e.g. welcome_reward_notice) using SELECT DISTINCT.
+    has_aib_media = select(Media.id).where(
+        Media.user_id == User.user_id,
+        Media.video_type == 1,
+        Media.is_video.is_(True),
+        or_(Media.url != "", Media.object_key != ""),
+    ).exists()
+    normal_query = select(User).where(
+        User.user_id != user.user_id,
+        User.is_anchor.is_(True),
+        User.is_real.is_(False),
+        has_aib_media,
+        not_managed_host(User),
     )
     if data.peer_id is not None:
         normal_query = normal_query.where(User.user_id == data.peer_id)

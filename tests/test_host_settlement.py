@@ -335,10 +335,10 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
             assert client.get('/api/host').json()['data']['recruiting'] is False
             empty = client.get('/host-agreement/')
             assert empty.status_code == 404 and empty.headers['Cache-Control'] == 'no-store'
-            digest = asyncio.run(publish('v1', 'Host agreement v1'))
-            consent = {'version': 'v1', 'sha256': digest, 'accepted': True}
-            response = client.get('/api/host/agreement/v1')
-            assert response.json()['data']['body'] == 'Host agreement v1'
+            digest = asyncio.run(publish('host-v1', 'Host agreement host-v1'))
+            consent = {'version': 'host-v1', 'sha256': digest, 'accepted': True}
+            response = client.get('/api/host/agreement/host-v1')
+            assert response.json()['data']['body'] == 'Host agreement host-v1'
             assert response.json()['data']['public_url'] == 'https://chatstarapp.xyz/host-agreement/'
             assert response.headers['Cache-Control'] == 'no-store'
             assert client.get('/api/host/income').status_code == 403
@@ -355,28 +355,28 @@ def test_recruitment_private_account_scoping_and_collects_paypal_after_approval(
             assert first.status_code == 200
             assert client.post('/api/host/agreement/accept', json=consent).json() == first.json()
             assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 200
-            new_body = 'Host agreement v2\nThis is plain text: <script>alert(1)</script>'
-            newer_digest = asyncio.run(publish('v2', new_body))
-            assert client.get('/api/host/agreement/v1').status_code == 404
-            assert client.get('/api/host/agreement/v1', headers={'account': '12'}).status_code == 404
-            assert client.get('/api/host/agreement/v2').json()['data']['body'] == new_body
+            new_body = 'Host agreement host-v2\nThis is plain text: <script>alert(1)</script>'
+            newer_digest = asyncio.run(publish('host-v2', new_body))
+            assert client.get('/api/host/agreement/host-v1').status_code == 404
+            assert client.get('/api/host/agreement/host-v1', headers={'account': '12'}).status_code == 404
+            assert client.get('/api/host/agreement/host-v2').json()['data']['body'] == new_body
             public = client.get('/host-agreement/')
             assert public.status_code == 200 and public.headers['Cache-Control'] == 'no-store'
-            assert 'Host agreement v2' in public.text and 'Host agreement v1' not in public.text
+            assert 'Host agreement host-v2' in public.text and 'Host agreement host-v1' not in public.text
             assert '<script>' not in public.text and '&lt;script&gt;alert(1)&lt;/script&gt;' in public.text
             assert client.get('/api/host').json()['data']['agreement_acceptance'] is None
             assert client.get('/api/host', headers={'account': '12'}).json()['data']['agreement_acceptance'] is None
             assert client.get('/api/host').json()['data']['paypal_on_file'] is False
             assert client.post('/api/host/agreement/accept', json=consent).status_code == 409
             assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 409
-            assert client.post('/api/host/agreement/accept', json=consent | {'version': 'v2', 'sha256': newer_digest}).status_code == 200
+            assert client.post('/api/host/agreement/accept', json=consent | {'version': 'host-v2', 'sha256': newer_digest}).status_code == 200
             assert client.post('/api/host/paypal', json={'email': 'usd@example.org'}).status_code == 200
 
             async def check_acceptances():
                 async with factory() as db:
                     records = (await db.scalars(select(HostAgreementAcceptance).order_by(HostAgreementAcceptance.version))).all()
                     assert [(r.account_id, r.user_id, r.version, r.sha256) for r in records] == [
-                        (11, 101, 'v2', newer_digest)]
+                        (11, 101, 'host-v2', newer_digest)]
 
             asyncio.run(check_acceptances())
             overview = client.get('/api/host').json()['data']

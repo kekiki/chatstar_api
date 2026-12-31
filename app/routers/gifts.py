@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.call_summary import active_gift_audit
+from app.models.call_summary import CallGift
 from app.ai_settings import get_ai_settings
 from app.host_identity import are_paired
 from app.chat_delivery import deliver_pending_chat_messages, gift_message_content, is_ai_anchor, store_chat_message
@@ -86,6 +88,8 @@ async def send_gift(
     if gift is None or not gift.enabled:
         raise HTTPException(status_code=404, detail="Gift not found")
 
+    audit = (await active_gift_audit(db, data.call_ref, user.user_id, data.user_id)
+             if data.call_ref else None)
     wallets = {}
     for wallet_id in sorted((user.user_id, data.user_id)):
         wallet = await locked_wallet(db, wallet_id)
@@ -144,6 +148,9 @@ async def send_gift(
     await db.flush()
     db.add(GiftCharge(gift_record_id=record.id, debit_transaction_id=debit.id, gift_name=gift.display_name(),
                       quantity=data.num, unit_diamonds=gift.gift_price))
+    if audit is not None:
+        db.add(CallGift(gift_record_id=record.id, audit_id=audit.id,
+                        wallet_income=total_cost if credits_receiver else 0))
     if request_message is not None:
         request_payload = request_message.content_data()
         request_payload["claimed"] = True

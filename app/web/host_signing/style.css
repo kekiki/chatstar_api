@@ -1,0 +1,28 @@
+:root { color-scheme: light; font-family: system-ui, sans-serif; background: #f4f6fb; color: #18233a; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.header { max-width: 50rem; margin: auto; padding: 1.2rem clamp(1rem, 4vw, 2rem); display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.brand { font-weight: 800; font-size: 1.3rem; letter-spacing: -.03em; }
+main { max-width: 50rem; margin: 0 auto; padding: 0 clamp(1rem, 4vw, 2rem) 2rem; }
+.card { background: #fff; padding: clamp(1.1rem, 4vw, 2.35rem); border: 1px solid #dce3f0; border-radius: 1.15rem; box-shadow: 0 12px 28px #1023490b; }
+h1 { margin: .3rem 0 .8rem; font-size: clamp(1.7rem, 4vw, 2.35rem); line-height: 1.13; }
+h2 { margin: 1.5rem 0 .5rem; font-size: 1.25rem; }
+p, dl, label, #body { line-height: 1.55; }
+.eyebrow, .footer, dt { color: #495875; font-size: .9rem; }
+.eyebrow { font-weight: 700; }
+.footer { text-align: center; padding: .25rem 1rem; }
+button { border: 1px solid transparent; border-radius: .65rem; padding: .65rem .95rem; background: #194dad; color: white; font: inherit; font-weight: 650; min-height: 44px; cursor: pointer; }
+button:disabled { opacity: .66; cursor: default; }
+.text-button { background: transparent; color: #194485; padding-inline: .2rem; }
+form, #paypal-row, dl { margin-block: 1rem; }
+label:not(.consent) { display: block; font-weight: 600; }
+input:not([type=checkbox]) { display: block; width: min(100%, 28rem); margin: .3rem 0 .85rem; background: white; color: inherit; border: 1px solid #8390a9; border-radius: .6rem; min-height: 44px; padding: .55rem .75rem; font: inherit; }
+:focus-visible { outline: 3px solid #406cda; outline-offset: 3px; }
+.consent { display: flex; align-items: flex-start; gap: .6rem; margin: 1rem 0; }
+.consent input { accent-color: #194dad; width: 1.2rem; height: 1.2rem; flex: 0 0 auto; margin: .18em 0 0; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .25rem 1rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+#body { white-space: pre-wrap; overflow-wrap: anywhere; max-height: min(62vh, 34rem); overflow: auto; background: #f6f8fc; border: 1px solid #dce3f0; border-radius: .65rem; padding: 1rem; }
+#message.error { color: #a62037; font-weight: 600; }
+.reference { overflow-wrap: anywhere; }
+[hidden] { display: none !important; }

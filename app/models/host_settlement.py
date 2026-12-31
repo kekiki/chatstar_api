@@ -21,7 +21,7 @@ class HostSettlementConfig(Base):
     # call earning instead of treating the card segment as host-free.
     card_income_enabled = Column(Boolean, nullable=False, server_default=false())
     last_closed_month = Column(String(7))
-    agreement_version = Column(String(9))
+    agreement_version = Column(String(32))
     agreement_draft = deferred(Column(Text))
 
 
@@ -39,7 +39,7 @@ class HostApplication(Base):
     languages = Column(String(120), nullable=False)
     contact_email = Column(String(254))
     paypal_email = Column(String(254))
-    paypal_agreement_version = Column(String(9))
+    paypal_agreement_version = Column(String(32))
     status = Column(String(16), nullable=False, index=True)
     rejection_reason = Column(String(500))
     updated_at = Column(DateTime, nullable=False)
@@ -50,7 +50,7 @@ class HostApplication(Base):
 class HostAgreement(Base):
     __tablename__ = 'host_agreements'
 
-    version = Column(String(9), primary_key=True)
+    version = Column(String(32), primary_key=True)
     body = Column(Text, nullable=False)
     sha256 = Column(String(64), nullable=False)
     published_at = Column(DateTime, nullable=False)
@@ -61,7 +61,7 @@ class HostAgreementAcceptance(Base):
 
     account_id = Column(Integer, primary_key=True, autoincrement=False)
     user_id = Column(Integer, primary_key=True, autoincrement=False)
-    version = Column(String(9), primary_key=True)
+    version = Column(String(32), primary_key=True)
     sha256 = Column(String(64), nullable=False)
     accepted_at = Column(DateTime, nullable=False)
 

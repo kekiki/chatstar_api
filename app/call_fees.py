@@ -41,6 +41,19 @@ def call_price(value) -> int:
     return int(value)
 
 
+def period_wallet_income(debit, price, *, is_match, periods, first_seconds, duration):
+    """Return (wallet credit before proration, final credit) for acknowledged RTC periods."""
+    credited = final = 0
+    for period in range(1, periods + 1):
+        first = period == 1
+        base = anchor_income(debit, price, is_match=is_match, first=True) if first else price
+        segment_start = 0 if first else first_seconds + (period - 2) * 60
+        segment_seconds = min(first_seconds if first else 60, max(0, duration - segment_start))
+        credited += base
+        final += prorated_income(base, segment_seconds)
+    return credited, final
+
+
 def live_call_price(base_price: int) -> int:
     """Live replay quote and charge: 1.2 times the base price, in whole diamonds."""
     return call_price(base_price) * 6 // 5
